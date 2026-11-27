@@ -1478,10 +1478,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 				if !inPlace {
 					u = reflect.New(v.Type())
 				}
-				um, ok := reflect.TypeAssert[encoding.TextUnmarshaler](u)
-				if !ok {
-					return errNoUnmarshaler(t)
-				}
+				um, _ := reflect.TypeAssert[encoding.TextUnmarshaler](u)
 				if err := um.UnmarshalText([]byte(val)); err != nil {
 					if inPlace {
 						v.SetZero()
@@ -1500,10 +1497,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 				// If the value implements the encoding.TextUnmarshaler interface
 				// apply UnmarshalText as the converter, binding it to the
 				// live value.
-				um, ok := reflect.TypeAssert[encoding.TextUnmarshaler](v)
-				if !ok {
-					return errNoUnmarshaler(t)
-				}
+				um, _ := reflect.TypeAssert[encoding.TextUnmarshaler](v)
 				if err := um.UnmarshalText([]byte(val)); err != nil {
 					return ConversionError{
 						Key:   path,
@@ -1532,14 +1526,6 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 		}
 	}
 	return nil
-}
-
-// errNoUnmarshaler reports a value of type t that the field's
-// encoding.TextUnmarshaler facts do not describe, as an array of unmarshalers
-// that a path ending at an index reaches: the facts are those of its element,
-// and nothing decodes the array itself.
-func errNoUnmarshaler(t reflect.Type) error {
-	return fmt.Errorf("schema: converter not found for %v", t)
 }
 
 type mapEntry struct {
