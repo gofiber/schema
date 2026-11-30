@@ -345,9 +345,11 @@ func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error
 // spells it.
 func (c *cache) otherSpelling(key string, info *structInfo) bool {
 	parts, err := c.parsePathInfo(key, info)
-	if err != nil {
-		return false
-	}
+	return err == nil && c.spelledOther(key, parts, info)
+}
+
+// spelledOther is otherSpelling for a key parsePathInfo resolved to parts.
+func (c *cache) spelledOther(key string, parts []pathPart, info *structInfo) bool {
 	if strings.IndexByte(key, '.') < 0 { // the field parsePathInfo found is the only segment
 		f := parts[len(parts)-1].field
 		return f.promotes() || f.tagged && key != f.alias
