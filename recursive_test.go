@@ -1044,13 +1044,8 @@ func TestEncodeEndsOnPointerCycles(t *testing.T) {
 		if !errors.As(err, &cyc) || err.Error() != want {
 			t.Errorf("%s: got error %v, want %s", name, err, want)
 		}
-		// The round is found before the way down is three times as deep as
-		// it is long, counted from where the trail starts, and a short one
-		// where it closes.
-		most := untrailed + 1 + 3*round
-		if round <= len(encodeTrail{}.last) {
-			most = untrailed + 1 + round
-		}
+		// Past the depth where cycles are looked for, one round finds it.
+		most := startDetectingCyclesAfter + 1 + round
 		if got := len(dst["n"]); got < round || got > most {
 			t.Errorf("%s: encoded %d structs for a round of %d, want at most %d", name, got, round, most)
 		}
@@ -1069,7 +1064,7 @@ func TestEncodeEndsOnPointerCycles(t *testing.T) {
 	outer.In.Up = outer
 	dst := map[string][]string{}
 	err := NewEncoder().Encode(outer, dst)
-	if cyc := new(*cycleError); !errors.As(err, cyc) || len(dst["o"]) > untrailed+4 {
+	if cyc := new(*cycleError); !errors.As(err, cyc) || len(dst["o"]) > startDetectingCyclesAfter+2 {
 		t.Errorf("through a struct value: got %v after %d structs", err, len(dst["o"]))
 	}
 
@@ -1083,14 +1078,13 @@ func TestEncodeEndsOnPointerCycles(t *testing.T) {
 		h.A, h.B, h.C = hubs[(i+1)%len(hubs)], hubs[(i+2)%len(hubs)], hubs[(i+3)%len(hubs)]
 	}
 	dst = map[string][]string{}
-	if err := NewEncoder().Encode(hubs[0], dst); !errors.As(err, new(*cycleError)) || len(dst["n"]) > untrailed+1+3*len(hubs) {
+	if err := NewEncoder().Encode(hubs[0], dst); !errors.As(err, new(*cycleError)) || len(dst["n"]) > startDetectingCyclesAfter+1+len(hubs) {
 		t.Errorf("several pointers back: got %v after %d structs", err, len(dst["n"]))
 	}
 }
 
 // A struct that is held twice but does not hold itself is encoded twice, as it
-// always was, and a chain of pointers is encoded to its end, however long: on
-// the trail as well, which only the structs encode is inside of are on.
+// always was, and a chain of pointers is encoded to its end, however long.
 func TestEncodeFollowsPointersThatDoNotLeadBack(t *testing.T) {
 	t.Parallel()
 
@@ -1103,11 +1097,10 @@ func TestEncodeFollowsPointersThatDoNotLeadBack(t *testing.T) {
 		t.Errorf("held twice: got %v, %v, want nil and two values", err, dst["n"])
 	}
 
-	// The same once the trail has started: a struct is off it again when
-	// encode has left it.
+	// The same past the depth where cycles are looked for.
 	leaf := &encodeHub{N: -1}
 	top := &encodeHub{A: leaf, B: leaf, C: leaf}
-	for range untrailed + 2 {
+	for range startDetectingCyclesAfter + 2 {
 		top = &encodeHub{A: top}
 	}
 	dst = map[string][]string{}
@@ -1122,16 +1115,16 @@ func TestEncodeFollowsPointersThatDoNotLeadBack(t *testing.T) {
 		t.Errorf("held three times, deep: got %v and %d values, want nil and 3", err, held)
 	}
 
-	// A pointer to the first field of a struct on the trail has its address,
-	// but leads to another struct, which does not hold the one on the trail.
+	// A pointer to the first field of a struct has its address, but leads to
+	// another struct.
 	var holder *encodeHolder
-	for i := range untrailed + 3 {
+	for i := range startDetectingCyclesAfter + 3 {
 		holder = &encodeHolder{First: encodeFirst{N: i}, Down: holder}
 		holder.Self = &holder.First
 	}
 	dst = map[string][]string{}
-	if err := NewEncoder().Encode(holder, dst); err != nil || len(dst["n"]) != 2*(untrailed+3) {
-		t.Errorf("pointer to a first field: got %v and %d values, want nil and %d", err, len(dst["n"]), 2*(untrailed+3))
+	if err := NewEncoder().Encode(holder, dst); err != nil || len(dst["n"]) != 2*(startDetectingCyclesAfter+3) {
+		t.Errorf("pointer to a first field: got %v and %d values, want nil and %d", err, len(dst["n"]), 2*(startDetectingCyclesAfter+3))
 	}
 
 	long := encodeChain(5000, -1)
