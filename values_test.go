@@ -568,6 +568,26 @@ func BenchmarkDecodeValues(b *testing.B) {
 			_ = d.DecodeValues(&u, keys, values, files) //nolint:errcheck // benchmark
 		}
 	})
+	// Fiber's binder setup: required fields, a key in another case, an unknown key.
+	var r struct {
+		Name  string `schema:"name,required"`
+		Email string `schema:"email,required"`
+		Addr  struct {
+			City string `schema:"city,required"`
+		} `schema:"addr"`
+		Age int `schema:"age"`
+	}
+	fiber := NewDecoder()
+	fiber.ZeroEmpty(true)
+	fiber.IgnoreUnknownKeys(true)
+	rKeys := []string{"name", "Email", "age", "addr.city", "extra"}
+	rValues := []string{"tom", "t@x.io", "42", "Berlin", "x"}
+	b.Run("required", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = fiber.DecodeValues(&r, rKeys, rValues) //nolint:errcheck // benchmark
+		}
+	})
 }
 
 // TestDecodeStackStateDoesNotAllocate pins that what a decode keeps from key
