@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -747,6 +748,16 @@ type onceOuter struct {
 	M  int        `schema:"m,default:3"`
 }
 
+// onceWrap holds by value a struct that points back to it.
+type onceWrap struct {
+	R onceWrapped `schema:"r"`
+}
+
+type onceWrapped struct {
+	W *onceWrap `schema:"w"`
+	V int       `schema:"v,default:1"`
+}
+
 // The defaults walk comes to a struct once, also where it is held in two
 // places: under a pointer and by value, under a pointer and behind an embedded
 // one, or behind two embedded ones. The walk that comes first sees the keys
@@ -838,6 +849,13 @@ func TestDefaultsWalkReachesEachStructOnce(t *testing.T) {
 	}
 	if outer.In.Leaf.V != 0 || outer.In.N != 0 || outer.M != 3 {
 		t.Errorf("with what it holds: got v=%d n=%d m=%d, want the zeros sent and the default 3", outer.In.Leaf.V, outer.In.N, outer.M)
+	}
+
+	// The destination, held by value in the struct its pointer leads to.
+	w := &onceWrap{}
+	w.R.W = w
+	if err := NewDecoder().Decode(&w.R, map[string][]string{"v": {"0"}}); err != nil || w.R.V != 0 {
+		t.Errorf("destination held by value: got %v, v=%d, want nil and the 0 sent", err, w.R.V)
 	}
 }
 
@@ -938,7 +956,7 @@ func TestPointedTypes(t *testing.T) {
 	info := c.get(reflect.TypeFor[pointedDest]())
 	set := c.pointedTypes(info)
 	want := []uintptr{typeAddr(reflect.TypeFor[pointedLeaf]()), typeAddr(reflect.TypeFor[pointedDest]())}
-	if !reflect.DeepEqual(set.types, want) {
+	if !slices.Equal(slices.Sorted(slices.Values(set.types)), slices.Sorted(slices.Values(want))) {
 		t.Errorf("got %d types %v, want those of pointedLeaf and pointedDest, %v", len(set.types), set.types, want)
 	}
 	if bits := typeBit(want[0]) | typeBit(want[1]); set.bits != bits {

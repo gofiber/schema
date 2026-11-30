@@ -864,14 +864,16 @@ type pointedSet struct {
 
 // pointedTypes returns the pointedSet of the struct info describes. A walk
 // that starts there can come to a struct a second time only through a
-// pointer, so only to a struct of one of these types: the others it need not
-// record. It is worked out when a walk first asks, as few do.
+// pointer, so only to a struct of one of these types, or to the destination
+// within a struct a pointer leads to: the others it need not record. It is
+// worked out when a walk first asks, as few do.
 func (c *cache) pointedTypes(info *structInfo) *pointedSet {
 	if p := info.pointed.Load(); p != nil {
 		return p
 	}
 	tag := c.aliasTag()
-	found := &pointedSet{}
+	root := typeAddr(info.typ)
+	found := &pointedSet{types: []uintptr{root}, bits: typeBit(root)}
 	visited := map[reflect.Type]bool{}
 	var visit func(reflect.Type)
 	visit = func(t reflect.Type) {
