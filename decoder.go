@@ -184,16 +184,17 @@ func (d *Decoder) DecodeValues(dst any, keys, values []string, files ...map[stri
 	if len(keys) != len(values) {
 		return errValuesLength
 	}
+	var fileMap map[string][]*multipart.FileHeader
 	if len(files) > 0 && len(files[0]) > 0 {
-		keys, values = withFileKeys(files[0], keys, values)
-		return d.decodeSource(dst, nil, newPairIndex(keys, values, len(files[0])), files[0])
+		fileMap = files[0]
+		keys, values = withFileKeys(fileMap, keys, values)
 	}
 	// The index is set up field by field where it lies. Go puts a literal for
 	// a variable whose address is taken, or a call's result, together
 	// elsewhere and copies it over, and the copy reads back in wide loads the
 	// words just stored in narrow ones, which stalls each load.
 	var p pairIndex
-	p.keys, p.values = keys, values
+	p.keys, p.values, p.files = keys, values, len(fileMap)
 	if n := len(keys); n <= maxScanPairs {
 		var next, last [maxScanPairs]int32
 		p.next, p.last = next[:n], last[:n]
@@ -205,7 +206,7 @@ func (d *Decoder) DecodeValues(dst any, keys, values []string, files ...map[stri
 		p.table, p.next, p.last = make([]int32, indexSize(n)), make([]int32, n), make([]int32, n)
 	}
 	p.index()
-	return d.decodeSource(dst, nil, &p, nil)
+	return d.decodeSource(dst, nil, &p, fileMap)
 }
 
 // withFileKeys returns the pairs DecodeValues decodes with files: the files'
@@ -248,13 +249,6 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 	t := v.Type()
 	rootInfo := d.cache.get(t)
 	var errs MultiError
-	if rootInfo.exact {
-		if pairs != nil {
-			pairs, errs = d.exactPairs(rootInfo, pairs)
-		} else {
-			m, errs = d.exactMap(rootInfo, m)
-		}
-	}
 	src := &source{m: m, pairs: pairs}
 	// Required-key bookkeeping rides along with the loop below so src is
 	// walked once: the direct lookups settle almost every group here, and
@@ -317,56 +311,6 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 	return nil
 }
 
-// exactPairs returns p without the pairs whose key ExactNames refuses, so that
-// no required check or default counts them either, and those keys as unknown.
-func (d *Decoder) exactPairs(info *structInfo, p *pairIndex) (*pairIndex, MultiError) {
-	first := slices.IndexFunc(p.keys, func(key string) bool { return d.cache.otherSpelling(key, info) })
-	if first < 0 {
-		return p, nil
-	}
-	errs := d.unknownKey(nil, p.keys[first])
-	keys, values, files := slices.Clone(p.keys[:first]), slices.Clone(p.values[:first]), min(first, p.files)
-	for i := first + 1; i < len(p.keys); i++ {
-		if d.cache.otherSpelling(p.keys[i], info) {
-			errs = d.unknownKey(errs, p.keys[i])
-			continue
-		}
-		if i < p.files {
-			files++
-		}
-		keys, values = append(keys, p.keys[i]), append(values, p.values[i])
-	}
-	return newPairIndex(keys, values, files), errs
-}
-
-// exactMap is exactPairs for a map, which it copies before it drops a key.
-func (d *Decoder) exactMap(info *structInfo, m map[string][]string) (map[string][]string, MultiError) {
-	var kept map[string][]string
-	var errs MultiError
-	for key := range m {
-		if d.cache.otherSpelling(key, info) {
-			if kept == nil {
-				// not maps.Clone, which would take m, and so Decode's merged map, to the heap
-				kept = make(map[string][]string, len(m))
-				maps.Copy(kept, m)
-			}
-			delete(kept, key)
-			errs = d.unknownKey(errs, key)
-		}
-	}
-	if kept == nil {
-		return m, nil
-	}
-	return kept, errs
-}
-
-func (d *Decoder) unknownKey(errs MultiError, key string) MultiError {
-	if d.ignoreUnknownKeys {
-		return errs
-	}
-	return appendError(errs, key, UnknownKeyError{Key: key})
-}
-
 // decodeKey decodes the values of one source key into v, the struct whose
 // metadata is rootInfo, and returns errs with any error it met added, and
 // pending less the required groups the key settles in satisfied.
@@ -374,7 +318,11 @@ func (d *Decoder) decodeKey(
 	v reflect.Value, rootInfo *structInfo, files map[string][]*multipart.FileHeader, grow *growTracker,
 	satisfied, decided []uint64, path string, values []string, errs MultiError, pending int,
 ) (MultiError, int) {
-	if parts, err := d.cache.parsePathInfo(path, rootInfo); err == nil {
+	parts, err := d.cache.parsePathInfo(path, rootInfo)
+	if err == nil && rootInfo.exact && d.cache.spelledOther(path, parts, rootInfo) {
+		err = errInvalidPath // a spelling ExactNames refuses names no field
+	}
+	if err == nil {
 		// Only an empty value can zero a required field, and only a key
 		// after one did can provide it again.
 		if decided != nil && (len(values) == 0 || values[len(values)-1] == "" || anyBit(decided)) {
@@ -962,6 +910,9 @@ func markProvidedByFoldedKey(c *cache, info *structInfo, key string, val []strin
 		lower = utils.UnsafeString(buf[:len(key)])
 	} else if lower = utilstrings.ToLower(key); lower == key && !info.requiredMixedCase {
 		return pending
+	}
+	if info.exact && c.otherSpelling(key, info) {
+		return pending // refused, so it provides nothing
 	}
 	pending = markProvidedReached(c, info, key, info.foldedRequiredPaths[lower], val, satisfied, pending)
 	parsed := false

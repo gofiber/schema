@@ -103,18 +103,6 @@ func pairHash(key string) uint64 { return maphash.String(pairSeed, key) }
 
 func pairHashBytes(key []byte) uint64 { return maphash.Bytes(pairSeed, key) }
 
-// newPairIndex indexes pairs in slices of its own, the first files of them
-// the keys of multipart files.
-func newPairIndex(keys, values []string, files int) *pairIndex {
-	n := len(keys)
-	p := &pairIndex{keys: keys, values: values, next: make([]int32, n), last: make([]int32, n), files: files}
-	if n > maxScanPairs {
-		p.table = make([]int32, indexSize(n))
-	}
-	p.index()
-	return p
-}
-
 // indexSize returns the table length that indexes n pairs.
 func indexSize(n int) int {
 	size := 2

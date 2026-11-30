@@ -141,6 +141,29 @@ func TestExactNamesOtherSpellingsAreUnknown(t *testing.T) {
 	}
 }
 
+// A key ExactNames refuses neither provides a required field nor holds a
+// default back.
+func TestExactNamesRefusedKeysSettleNothing(t *testing.T) {
+	t.Parallel()
+
+	type required struct {
+		Token string `schema:"token,required"`
+	}
+	type defaulted struct {
+		Lang string `schema:"lang,default:en"`
+	}
+	keys, values := splitPairs("TOKEN=x&Lang=fr")
+	d := NewDecoder()
+	d.ExactNames(true)
+	d.IgnoreUnknownKeys(true)
+
+	requireMissing(t, d.DecodeValues(&required{}, keys, values), "token")
+	var got defaulted
+	if err := d.DecodeValues(&got, keys, values); err != nil || got.Lang != "en" {
+		t.Fatalf("got %+v, %v, want the default", got, err)
+	}
+}
+
 // Both modes on one type and one decoder: a path one mode resolved and cached
 // must not answer the other.
 func TestExactNamesSharesNoPaths(t *testing.T) {
