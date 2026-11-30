@@ -448,6 +448,29 @@ func TestExactNamesRequiredOfAnotherField(t *testing.T) {
 	}
 }
 
+// The second of two fields with one tag is reached by no key under ExactNames,
+// so the struct its pointer holds takes its defaults.
+func TestExactNamesFieldNoKeyReaches(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		X string `schema:"x,default:dx"`
+	}
+	type root struct {
+		A *S `schema:"p"`
+		B *S `schema:"p"`
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	got := root{A: &S{}, B: &S{}}
+	if err := d.DecodeValues(&got, []string{"p.x"}, []string{"a"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.A.X != "a" || got.B.X != "dx" {
+		t.Fatalf("got A.X=%q B.X=%q, want a and dx", got.A.X, got.B.X)
+	}
+}
+
 // A key in another case below a required field without a name in its tag,
 // which takes any case, fills it.
 func TestExactNamesRequiredUntaggedParent(t *testing.T) {

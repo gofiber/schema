@@ -469,6 +469,29 @@ func TestDecodeValuesFileKeysOrder(t *testing.T) {
 	}
 }
 
+// Files and pairs past maxScanPairs go through the hashed index.
+func TestDecodeValuesFilesManyPairs(t *testing.T) {
+	t.Parallel()
+
+	type target struct {
+		Avatar *multipart.FileHeader `schema:"avatar"`
+		Name   string                `schema:"name"`
+		Tags   []string              `schema:"tags"`
+	}
+	file := &multipart.FileHeader{Filename: "a.png"}
+	keys, values := []string{"name"}, []string{"tom"}
+	for i := range maxScanPairs {
+		keys, values = append(keys, "tags"), append(values, strconv.Itoa(i))
+	}
+	var got target
+	if err := NewDecoder().DecodeValues(&got, keys, values, map[string][]*multipart.FileHeader{"avatar": {file}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Avatar != file || got.Name != "tom" || len(got.Tags) != maxScanPairs {
+		t.Fatalf("got %+v", got)
+	}
+}
+
 // A text value never fills a file field, and a file's key replaces the values
 // under it, as in Decode. A file of another spelling decodes before the pairs,
 // so it cannot zero a text field a pair sets.
