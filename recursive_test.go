@@ -1181,3 +1181,37 @@ func TestPointedTypesUseTheTagInfoWasBuiltWith(t *testing.T) {
 		t.Errorf("got types %v, want pointedLeaf's among them", set.types)
 	}
 }
+
+type encodeMark struct{}
+
+type encodeShared struct {
+	M encodeMark `schema:"m"`
+}
+
+type encodeClearing struct {
+	Down  *encodeClearing `schema:"down"`
+	First *encodeShared   `schema:"first"`
+	Again *encodeShared   `schema:"again"`
+}
+
+// An encoder that clears the pointer Encode came down leaves no struct
+// marked as entered past the depth where cycles are looked for.
+func TestEncodeForgetsAStructWhoseFieldWasCleared(t *testing.T) {
+	t.Parallel()
+
+	nodes := make([]encodeClearing, startDetectingCyclesAfter+1)
+	for i := range len(nodes) - 1 {
+		nodes[i].Down = &nodes[i+1]
+	}
+	last, shared := &nodes[len(nodes)-1], &encodeShared{}
+	last.First, last.Again = shared, shared
+	enc := NewEncoder()
+	enc.RegisterEncoder(encodeMark{}, func(reflect.Value) string {
+		last.First = nil
+		return "x"
+	})
+	dst := map[string][]string{}
+	if err := enc.Encode(&nodes[0], dst); err != nil || len(dst["m"]) != 2 {
+		t.Errorf("got %v and m=%v, want no error and two values", err, dst["m"])
+	}
+}

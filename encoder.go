@@ -348,8 +348,9 @@ type seenPtr struct {
 	t reflect.Type
 }
 
-// enter records ptr, a struct pointer followed past the depth where cycles are looked for.
-func (st *encodeState) enter(ptr reflect.Value) {
+// enter records ptr, a struct pointer followed past the depth where cycles are
+// looked for, and returns the key to delete on leaving it.
+func (st *encodeState) enter(ptr reflect.Value) seenPtr {
 	key := seenPtr{ptr.UnsafePointer(), ptr.Type()}
 	if _, ok := st.seen[key]; ok {
 		panic(&cycleError{via: ptr.Type()})
@@ -358,6 +359,7 @@ func (st *encodeState) enter(ptr reflect.Value) {
 		st.seen = map[seenPtr]struct{}{}
 	}
 	st.seen[key] = struct{}{}
+	return key
 }
 
 func (e *Encoder) encode(v reflect.Value, dst map[string][]string, st *encodeState) error {
@@ -411,12 +413,13 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string, st *encodeSta
 
 		// Encode struct pointer types if the field is a valid pointer and a struct.
 		if f.recurseStructPtr && !fieldValue.IsNil() {
+			var entered seenPtr // the field can change while encode is below it
 			if st.depth++; st.depth > startDetectingCyclesAfter {
-				st.enter(fieldValue)
+				entered = st.enter(fieldValue)
 			}
 			err := e.encode(fieldValue.Elem(), dst, st)
 			if st.depth--; st.depth >= startDetectingCyclesAfter {
-				delete(st.seen, seenPtr{fieldValue.UnsafePointer(), fieldValue.Type()})
+				delete(st.seen, entered)
 			}
 			if err != nil {
 				errs = setError(errs, fieldValue.Elem().Type().String(), err)
