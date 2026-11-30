@@ -454,9 +454,9 @@ func TestDecodeValuesFileKeysOrder(t *testing.T) {
 		"docs": {d1, d2}, "Docs": {d3},
 		"user.avatar": {u1}, "User.Avatar": {u2},
 	}
-	// The last key in sorted order wins: a single field takes its last header,
-	// and a slice its headers, replacing an earlier key's as text values do.
-	want := target{Avatar: second, User: user{Avatar: u1}, Docs: []*multipart.FileHeader{d1, d2}}
+	// The last key in sorted order wins: a single field takes its first header,
+	// as FormFile does, and a slice its headers, replacing an earlier key's.
+	want := target{Avatar: first, User: user{Avatar: u1}, Docs: []*multipart.FileHeader{d1, d2}}
 	d := NewDecoder()
 	for range 50 {
 		var got target
