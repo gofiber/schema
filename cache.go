@@ -1154,12 +1154,20 @@ func (c *cache) buildRequiredFields(info *structInfo) []requiredGroup {
 		// Fields promoted through an embedded pointer are required as through a value.
 		if ft := indirectType(field.typ); ft.Kind() == reflect.Struct && (ft == field.typ || field.isAnonymous) && !field.whole {
 			nested := c.get(ft)
-			for _, prefix := range info.requiredPaths(field) {
+			prefixes := info.requiredPaths(field)
+			for _, prefix := range prefixes {
 				nestedPrefix := prefix + "."
 				for _, group := range nested.requiredGroups {
 					requiredKey := field.canonicalAlias + "." + group.key
 					for _, nestedField := range group.fields {
 						add(requiredKey, nestedField.below(nestedPrefix))
+					}
+				}
+			}
+			if len(prefixes) == 0 { // no key reaches the struct, yet its fields stay required
+				for _, group := range nested.requiredGroups {
+					for _, nestedField := range group.fields {
+						add(field.canonicalAlias+"."+group.key, newFieldWithPaths(nestedField.fieldInfo, "", nil))
 					}
 				}
 			}

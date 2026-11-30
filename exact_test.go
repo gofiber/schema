@@ -448,6 +448,29 @@ func TestExactNamesRequiredOfAnotherField(t *testing.T) {
 	}
 }
 
+// A required field no key reaches under ExactNames, promoted from an embedded
+// struct but shadowed, stays required and is reported missing.
+func TestExactNamesShadowedRequiredStaysRequired(t *testing.T) {
+	t.Parallel()
+
+	type E struct {
+		Value string `schema:"v,required"`
+	}
+	type F struct {
+		E
+		Other string `schema:"v"`
+	}
+	for _, exact := range []bool{false, true} {
+		d := NewDecoder()
+		d.ExactNames(exact)
+		for _, keys := range [][]string{nil, {"v"}} {
+			values := make([]string, len(keys))
+			requireMissing(t, d.DecodeValues(&F{}, keys, values), "E.v")
+			requireMissing(t, d.Decode(&F{}, pairsMap(keys, values)), "E.v")
+		}
+	}
+}
+
 // The second of two fields with one tag is reached by no key under ExactNames,
 // so the struct its pointer holds takes its defaults.
 func TestExactNamesFieldNoKeyReaches(t *testing.T) {
