@@ -2,7 +2,7 @@ module github.com/gofiber/schema
 
 go 1.26.0
 
-require github.com/gofiber/utils/v2 v2.6.5
+require github.com/gofiber/utils/v2 v2.6.6
 
 require (
 	github.com/google/uuid v1.6.0 // indirect
