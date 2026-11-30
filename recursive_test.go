@@ -1161,3 +1161,23 @@ func TestEncodeFollowsPointersThatDoNotLeadBack(t *testing.T) {
 		t.Errorf("after a ring: got %v, %v", err, dst)
 	}
 }
+
+type pointedTagDest struct {
+	P *pointedLeaf `schema:"p" json:"-"`
+}
+
+// A tag set while a decode still holds the old structInfo leaves the pointer
+// scan on the tag that info was built with.
+func TestPointedTypesUseTheTagInfoWasBuiltWith(t *testing.T) {
+	t.Parallel()
+
+	c := newCache()
+	info := c.get(reflect.TypeFor[pointedTagDest]())
+	c.l.Lock()
+	c.tag = "json"
+	c.reset()
+	c.l.Unlock()
+	if set := c.pointedTypes(info); !slices.Contains(set.types, typeAddr(reflect.TypeFor[pointedLeaf]())) {
+		t.Errorf("got types %v, want pointedLeaf's among them", set.types)
+	}
+}

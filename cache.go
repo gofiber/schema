@@ -559,7 +559,7 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 	// under a consistent configuration and we don't churn the config lock
 	// per field.
 	tag := c.aliasTag()
-	info := &structInfo{typ: t}
+	info := &structInfo{typ: t, tag: tag}
 	// The setDefaults walk also allocates nil anonymous embedded pointers,
 	// so it can only be skipped when neither defaults nor such pointers
 	// exist anywhere in the tree. Settled first: what the defaults plan
@@ -871,7 +871,7 @@ func (c *cache) pointedTypes(info *structInfo) *pointedSet {
 	if p := info.pointed.Load(); p != nil {
 		return p
 	}
-	tag := c.aliasTag()
+	tag := info.tag
 	root := typeAddr(info.typ)
 	found := &pointedSet{types: []uintptr{root}, bits: typeBit(root)}
 	visited := map[reflect.Type]bool{}
@@ -1129,6 +1129,7 @@ func (c *cache) converter(t reflect.Type) *valueConverter {
 
 type structInfo struct {
 	typ                reflect.Type // the struct described
+	tag                string       // the alias tag it was built with
 	fields             []*fieldInfo
 	fieldsByName       map[string]*fieldInfo
 	anonymousPtrFields []int
