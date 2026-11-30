@@ -696,8 +696,9 @@ func (c *cache) buildDefaults(info *structInfo) defaultsPlan {
 		if len(f.index) > 1 && info.fieldsByName[info.key(f)] != f {
 			continue // shadowed promoted copy, reached through its embedded struct
 		}
+		names := info.names(f)
 		if f.def != nil {
-			add(f, f.index, f.alias)
+			add(f, f.index, names...)
 		}
 		k := f.typ.Kind()
 		structPtr := k == reflect.Pointer && f.typ.Elem().Kind() == reflect.Struct
@@ -711,17 +712,21 @@ func (c *cache) buildDefaults(info *structInfo) defaultsPlan {
 				}
 			}
 			for _, s := range child.steps {
-				var keys []string
-				if !info.exact || !f.promotes() { // ExactNames reaches no field through an embedded struct's name
-					keys = make([]string, len(s.keys))
-					for i, sk := range s.keys {
-						keys[i] = f.alias + "." + sk
+				keys := make([]string, 0, len(names)*len(s.keys))
+				for _, name := range names {
+					for _, sk := range s.keys {
+						keys = append(keys, name+"."+sk)
 					}
 				}
 				add(s.field, slices.Concat(f.index, s.index), keys...)
 			}
 		case structPtr:
-			add(f, f.index, f.alias+".") // walked when set, under its keys
+			for _, name := range names {
+				add(f, f.index, name+".") // walked when set, under its keys
+			}
+			if len(names) == 0 {
+				add(f, f.index) // walked under no key
+			}
 		}
 	}
 	for i := range p.steps {
@@ -1067,6 +1072,41 @@ func (i *structInfo) key(f *fieldInfo) string {
 	return f.aliasLower
 }
 
+// names returns the names a key reaches f by in i: its alias, or under
+// ExactNames the one name that reaches f, none for an embedded struct.
+func (i *structInfo) names(f *fieldInfo) []string {
+	if !i.exact {
+		return []string{f.alias}
+	}
+	if name, ok := i.exactName(f); ok {
+		return []string{name}
+	}
+	return nil
+}
+
+// requiredPaths is names plus, without ExactNames, the canonical alias.
+func (i *structInfo) requiredPaths(f *fieldInfo) []string {
+	if !i.exact {
+		return f.paths("")
+	}
+	return i.names(f)
+}
+
+// exactName returns the name ExactNames reaches f by in i: its alias, or for an
+// untagged field whose alias a tagged twin takes, its lower case.
+func (i *structInfo) exactName(f *fieldInfo) (string, bool) {
+	if f.promotes() {
+		return "", false
+	}
+	if i.get(f.alias) == f {
+		return f.alias, true
+	}
+	if !f.tagged && i.get(f.aliasLower) == f {
+		return f.aliasLower, true
+	}
+	return "", false
+}
+
 func (i *structInfo) get(alias string) *fieldInfo {
 	// fieldsByName is keyed by lowercase alias (or a tag as written, see key),
 	// so the raw probe settles an already-lowercase one without folding. A
@@ -1114,18 +1154,18 @@ func (c *cache) buildRequiredFields(info *structInfo) []requiredGroup {
 		// Fields promoted through an embedded pointer are required as through a value.
 		if ft := indirectType(field.typ); ft.Kind() == reflect.Struct && (ft == field.typ || field.isAnonymous) && !field.whole {
 			nested := c.get(ft)
-			for _, prefix := range field.paths("") {
+			for _, prefix := range info.requiredPaths(field) {
 				nestedPrefix := prefix + "."
 				for _, group := range nested.requiredGroups {
 					requiredKey := field.canonicalAlias + "." + group.key
 					for _, nestedField := range group.fields {
-						add(requiredKey, newFieldWithPrefix(nestedField.fieldInfo, nestedPrefix+nestedField.prefix))
+						add(requiredKey, nestedField.below(nestedPrefix))
 					}
 				}
 			}
 		}
 		if field.isRequired {
-			add(field.canonicalAlias, newFieldWithPrefix(field, ""))
+			add(field.canonicalAlias, newFieldWithPaths(field, "", info.requiredPaths(field)))
 		}
 	}
 	return groups

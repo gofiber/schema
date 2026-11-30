@@ -880,8 +880,7 @@ type fieldWithPrefix struct {
 	searchPathDots []string
 }
 
-func newFieldWithPrefix(f *fieldInfo, prefix string) fieldWithPrefix {
-	paths := f.paths(prefix)
+func newFieldWithPaths(f *fieldInfo, prefix string, paths []string) fieldWithPrefix {
 	dots := make([]string, len(paths))
 	for i, p := range paths {
 		dots[i] = p + "."
@@ -895,6 +894,15 @@ func newFieldWithPrefix(f *fieldInfo, prefix string) fieldWithPrefix {
 		searchPaths:    paths,
 		searchPathDots: dots,
 	}
+}
+
+// below returns f as the struct that holds f's struct under prefix sees it.
+func (f fieldWithPrefix) below(prefix string) fieldWithPrefix {
+	paths := make([]string, len(f.searchPathDots))
+	for i, dot := range f.searchPathDots {
+		paths[i] = prefix + dot[:len(dot)-1]
+	}
+	return newFieldWithPaths(f.fieldInfo, prefix+f.prefix, paths)
 }
 
 // directlyProvided reports whether any of the group's own paths carries a

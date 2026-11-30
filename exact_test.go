@@ -383,6 +383,71 @@ func TestExactNamesRequiredTwin(t *testing.T) {
 	}
 }
 
+// A key that reaches another field fills no required field and keeps no
+// default away, also through the name of an embedded struct a field shadows
+// or the Go name of an untagged field a tag takes.
+func TestExactNamesRequiredOfAnotherField(t *testing.T) {
+	t.Parallel()
+
+	type E struct {
+		Value string `schema:"v,required"`
+	}
+	type N struct {
+		Value string `schema:"v"`
+	}
+	type shadowed struct {
+		E
+		Named N `schema:"E"`
+	}
+	type lowerTag struct {
+		E
+		Named N `schema:"e"`
+	}
+	type untagged struct {
+		Token string `schema:",required"`
+		Other string `schema:"Token"`
+	}
+	for _, zeroEmpty := range []bool{false, true} {
+		d := NewDecoder()
+		d.ExactNames(true)
+		d.ZeroEmpty(zeroEmpty)
+		for _, tc := range []struct {
+			dst     func() any
+			pairs   string
+			missing []string
+		}{
+			{dst: func() any { return &shadowed{} }, pairs: "E.v=x", missing: []string{"E.v"}},
+			{dst: func() any { return &shadowed{} }, pairs: "v=x"},
+			{dst: func() any { return &shadowed{} }, pairs: "v=x&E.v="},
+			{dst: func() any { return &shadowed{} }, pairs: "E.v=&v=x"},
+			{dst: func() any { return &lowerTag{} }, pairs: "e.v=x", missing: []string{"E.v"}},
+			{dst: func() any { return &untagged{} }, pairs: "Token=x", missing: []string{"Token"}},
+			{dst: func() any { return &untagged{} }, pairs: "token=x"},
+			{dst: func() any { return &untagged{} }, pairs: "TOKEN=x"},
+		} {
+			keys, values := splitPairs(tc.pairs)
+			for _, err := range []error{d.DecodeValues(tc.dst(), keys, values), d.Decode(tc.dst(), pairsMap(keys, values))} {
+				if len(tc.missing) > 0 {
+					requireMissing(t, err, tc.missing...)
+				} else if err != nil {
+					t.Fatalf("zeroEmpty %v, %s: %v", zeroEmpty, tc.pairs, err)
+				}
+			}
+		}
+	}
+
+	type untaggedDefault struct {
+		Token string `schema:",default:d"`
+		Other string `schema:"Token"`
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	var got untaggedDefault
+	if err := d.DecodeValues(&got, []string{"Token"}, []string{"x"}); err != nil || got != (untaggedDefault{Token: "d", Other: "x"}) {
+		t.Fatalf("got %+v, %v, want the default beside the twin's value", got, err)
+	}
+}
+
 // A key in another case below a required field without a name in its tag,
 // which takes any case, fills it.
 func TestExactNamesRequiredUntaggedParent(t *testing.T) {
