@@ -4,6 +4,7 @@ import (
 	"errors"
 	"mime/multipart"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -15,6 +16,15 @@ func splitPairs(s string) (keys, values []string) { //nolint:nonamedreturns // t
 		keys, values = append(keys, key), append(values, value)
 	}
 	return keys, values
+}
+
+// pairsMap gathers pairs into the map Decode takes.
+func pairsMap(keys, values []string) map[string][]string {
+	m := make(map[string][]string, len(keys))
+	for i, key := range keys {
+		m[key] = append(m[key], values[i])
+	}
+	return m
 }
 
 // With ExactNames a tagged field matches its tags as written, joined by dots,
@@ -77,10 +87,7 @@ func TestExactNames(t *testing.T) {
 			d.ExactNames(true)
 			d.IgnoreUnknownKeys(true)
 			keys, values := splitPairs(tc.pairs)
-			src := map[string][]string{}
-			for i, key := range keys {
-				src[key] = append(src[key], values[i])
-			}
+			src := pairsMap(keys, values)
 			var viaValues, viaMap session
 			if err := d.DecodeValues(&viaValues, keys, values); err != nil {
 				t.Fatalf("unexpected error: %v", err)
@@ -199,5 +206,262 @@ func BenchmarkDecodeValuesExactNames(b *testing.B) {
 				_ = d.DecodeValues(&s, keys, values) //nolint:errcheck // benchmark
 			}
 		})
+	}
+}
+
+// Tags that differ only in case are two names under ExactNames, also when one
+// of them is promoted.
+func TestExactNamesCaseTwins(t *testing.T) {
+	t.Parallel()
+
+	type Inner struct {
+		ID string `schema:"ID"`
+	}
+	type twins struct {
+		Inner
+		Lower string `schema:"token"`
+		Upper string `schema:"Token"`
+		ID    string `schema:"id"`
+	}
+	type untagged struct {
+		Token string
+		Upper string `schema:"TOKEN"`
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	var u untagged
+	if keys, values := splitPairs("tOkEn=a&TOKEN=b"); d.DecodeValues(&u, keys, values) != nil || u != (untagged{Token: "a", Upper: "b"}) {
+		t.Fatalf("untagged twin: got %+v", u)
+	}
+	type below struct {
+		Inner struct {
+			Lower string `schema:"x"`
+			Upper string `schema:"X"`
+		}
+	}
+	var b below
+	if keys, values := splitPairs("INNER.X=b&inner.x=a"); d.DecodeValues(&b, keys, values) != nil || b.Inner.Lower != "a" || b.Inner.Upper != "b" {
+		t.Fatalf("twins below an untagged field: got %+v", b)
+	}
+
+	keys, values := splitPairs("token=a&Token=b&id=c&ID=d&TOKEN=x")
+	src := pairsMap(keys, values)
+	want := twins{Inner: Inner{ID: "d"}, Lower: "a", Upper: "b", ID: "c"}
+	var viaValues, viaMap twins
+	errValues, errMap := d.DecodeValues(&viaValues, keys, values), d.Decode(&viaMap, src)
+	for _, err := range []error{errValues, errMap} {
+		var multi MultiError
+		if !errors.As(err, &multi) || len(multi) != 1 || !errors.As(multi["TOKEN"], new(UnknownKeyError)) {
+			t.Fatalf("expected only TOKEN unknown, got %v", err)
+		}
+	}
+	if viaValues != want || viaMap != want {
+		t.Fatalf("DecodeValues decoded %+v, Decode %+v, want %+v", viaValues, viaMap, want)
+	}
+}
+
+// A key that ExactNames sends to another field leaves the default of the field
+// it would reach without ExactNames in place.
+func TestExactNamesDefaultOfAnotherField(t *testing.T) {
+	t.Parallel()
+
+	type E struct {
+		Value string `schema:"v,default:fallback"`
+	}
+	type N struct {
+		Value string `schema:"v"`
+	}
+	type F struct {
+		E
+		Named N `schema:"E"`
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	for _, tc := range []struct {
+		pairs string
+		want  F
+	}{
+		{pairs: "E.v=x", want: F{E: E{Value: "fallback"}, Named: N{Value: "x"}}},
+		{pairs: "v=", want: F{}},
+	} {
+		keys, values := splitPairs(tc.pairs)
+		var got F
+		if err := d.DecodeValues(&got, keys, values); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.pairs, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %+v, want %+v", tc.pairs, got, tc.want)
+		}
+	}
+}
+
+// A field ExactNames reaches by no key, a promoted one shadowed at the root,
+// still gets the defaults of the struct its pointer holds.
+func TestExactNamesDefaultsBehindAShadowedPointer(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		X string `schema:"x,default:dx"`
+	}
+	type E struct {
+		P *S `schema:"p"`
+	}
+	type root struct {
+		E
+		P string `schema:"p"`
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	got := root{E: E{P: &S{}}}
+	if err := d.DecodeValues(&got, []string{"p"}, []string{"v"}); err != nil {
+		t.Fatal(err)
+	}
+	if got.P != "v" || got.E.P.X != "dx" {
+		t.Fatalf("got %+v, P.X %q", got, got.E.P.X)
+	}
+}
+
+// A key in another case below an embedded pointer is unknown and fills no
+// required field, also where no precomputed path reaches.
+func TestExactNamesOtherSpellingBelowAPointer(t *testing.T) {
+	t.Parallel()
+
+	type Host struct {
+		Value string `schema:"__Host-token,required"`
+	}
+	type form struct {
+		*Host
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	for _, key := range []string{"Host.__host-token", "Host.__HOST-TOKEN"} {
+		var multi MultiError
+		if err := d.DecodeValues(&form{}, []string{key}, []string{"x"}); !errors.As(err, &multi) || !errors.As(multi[key], new(UnknownKeyError)) {
+			t.Fatalf("expected %s unknown, got %v", key, err)
+		}
+	}
+	d.IgnoreUnknownKeys(true)
+	requireMissing(t, d.DecodeValues(&form{}, []string{"Host.__host-token"}, []string{"x"}), "Host.__Host-token")
+}
+
+// A key fills only the required field it names, not a twin whose tag differs
+// only in case, also below a struct, and an empty one zeroes only its own.
+func TestExactNamesRequiredTwin(t *testing.T) {
+	t.Parallel()
+
+	type In struct {
+		X string `schema:"x"`
+	}
+	type form struct {
+		Lower string `schema:"token"`
+		Upper string `schema:"Token,required"`
+		A     In     `schema:"inner"`
+		B     In     `schema:"Inner,required"`
+	}
+	for _, zeroEmpty := range []bool{false, true} {
+		d := NewDecoder()
+		d.ExactNames(true)
+		d.ZeroEmpty(zeroEmpty)
+		for _, tc := range []struct {
+			pairs   string
+			missing []string
+		}{
+			{pairs: "token=a&inner.x=a", missing: []string{"Token", "Inner"}},
+			{pairs: "Token=b&Inner.x=b"},
+			{pairs: "Token=b&token=&Inner.x=b&inner.x="},
+			{pairs: "Token=&Inner.x=b", missing: []string{"Token"}},
+		} {
+			keys, values := splitPairs(tc.pairs)
+			for _, err := range []error{d.DecodeValues(&form{}, keys, values), d.Decode(&form{}, pairsMap(keys, values))} {
+				if len(tc.missing) > 0 {
+					requireMissing(t, err, tc.missing...)
+				} else if err != nil {
+					t.Fatalf("zeroEmpty %v, %s: %v", zeroEmpty, tc.pairs, err)
+				}
+			}
+		}
+	}
+}
+
+// A key in another case below a required field without a name in its tag,
+// which takes any case, fills it.
+func TestExactNamesRequiredUntaggedParent(t *testing.T) {
+	t.Parallel()
+
+	type Item struct {
+		Name string `schema:"name"`
+	}
+	type In struct {
+		X string `schema:"x"`
+	}
+	type form struct {
+		Items []Item            `schema:",required"`
+		Meta  map[string]string `schema:",required"`
+		Inner In                `schema:",required"`
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	keys, values := splitPairs("items.0.name=a&meta.k=b&inner.x=c")
+	var got form
+	if err := d.DecodeValues(&got, keys, values); err != nil {
+		t.Fatalf("DecodeValues: %v", err)
+	}
+	src := pairsMap(keys, values)
+	if err := d.Decode(&form{}, src); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(got.Items) != 1 || got.Items[0].Name != "a" || got.Meta["k"] != "b" || got.Inner.X != "c" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// The direct paths are capped, so twins are found from the fields, not from
+// the paths that made it under the cap.
+func TestExactNamesTwinsPastTheDirectPathCap(t *testing.T) {
+	t.Parallel()
+
+	fields := []reflect.StructField{
+		{Name: "Lower", Type: reflect.TypeFor[string](), Tag: `schema:"x"`},
+		{Name: "Upper", Type: reflect.TypeFor[string](), Tag: `schema:"X"`},
+	}
+	for i := range 2 * maxDirectPaths {
+		fields = append(fields, reflect.StructField{Name: "F" + strconv.Itoa(i), Type: reflect.TypeFor[string]()})
+	}
+	outer := reflect.StructOf([]reflect.StructField{{Name: "Inner", Type: reflect.StructOf(fields)}})
+	for range 20 { // the cap keeps the child's paths in map order
+		d := NewDecoder()
+		d.ExactNames(true)
+		v := reflect.New(outer)
+		if err := d.DecodeValues(v.Interface(), []string{"INNER.X", "inner.x"}, []string{"b", "a"}); err != nil {
+			t.Fatal(err)
+		}
+		if in := v.Elem().Field(0); in.Field(0).String() != "a" || in.Field(1).String() != "b" {
+			t.Fatalf("got Lower %q, Upper %q", in.Field(0).String(), in.Field(1).String())
+		}
+	}
+}
+
+// A tag longer than the keys folded on the stack is refused in another case too.
+func TestExactNamesLongTagInAnotherCase(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("Ab", maxDirectKeyLen)
+	inner := reflect.StructOf([]reflect.StructField{{Name: "V", Type: reflect.TypeFor[string](), Tag: reflect.StructTag(`schema:"` + long + `"`)}})
+	outer := reflect.StructOf([]reflect.StructField{{Name: "P", Type: reflect.PointerTo(inner), Tag: `schema:"p"`}})
+	d := NewDecoder()
+	d.ExactNames(true)
+	for _, key := range []string{"p." + strings.ToLower(long), "p." + strings.ToUpper(long)} {
+		var multi MultiError
+		if err := d.DecodeValues(reflect.New(outer).Interface(), []string{key}, []string{"v"}); !errors.As(err, &multi) || !errors.As(multi[key], new(UnknownKeyError)) {
+			t.Fatalf("expected %s unknown, got %v", key[:10], err)
+		}
+	}
+	v := reflect.New(outer)
+	if err := d.DecodeValues(v.Interface(), []string{"p." + long}, []string{"v"}); err != nil || v.Elem().Field(0).Elem().Field(0).String() != "v" {
+		t.Fatalf("as written: %v", err)
+	}
+	v = reflect.New(outer)
+	if err := NewDecoder().DecodeValues(v.Interface(), []string{"p." + strings.ToUpper(long)}, []string{"v"}); err != nil || v.Elem().Field(0).Elem().Field(0).String() != "v" {
+		t.Fatalf("folded without ExactNames: %v", err)
 	}
 }

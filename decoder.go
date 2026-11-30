@@ -40,6 +40,9 @@ var errAllocLimit = errors.New("schema: keys allocate past the per-call limit")
 // goes into is this package's own copy, so one slice serves every file key.
 var fileKeyValues = []string{""}
 
+// noKeys is the source below a field no key reaches.
+var noKeys source
+
 // NewDecoder returns a new Decoder.
 func NewDecoder() *Decoder {
 	return &Decoder{cache: newCache(), maxSize: defaultMaxSize}
@@ -372,7 +375,7 @@ func (d *Decoder) decodeKey(
 		// Only an empty value can zero a required field, and only a key
 		// after one did can provide it again.
 		if decided != nil && (len(values) == 0 || values[len(values)-1] == "" || anyBit(decided)) {
-			pending = markAssigned(rootInfo, path, values, satisfied, decided, pending)
+			pending = markAssigned(d.cache, rootInfo, path, values, satisfied, decided, pending)
 		}
 		if pending > 0 {
 			if i := strings.IndexByte(path, '.'); i >= 0 && len(values) > 0 {
@@ -482,17 +485,20 @@ func (d *Decoder) setDefaults(t reflect.Type, v reflect.Value, src *source, pref
 		if def == nil {
 			if !vCurrent.IsNil() {
 				// Mixed spellings would multiply per level, and recursive types nest without limit.
-				np, nl := prefix, long
+				np, nl, nsrc := prefix, long, src
 				// No key names more than maxPathDepth fields, so a deeper prefix could never match; a
 				// destination filled by another decoder can be far deeper, and each prefix would stay live.
-				if depth < maxPathDepth {
+				switch {
+				case len(s.keys) == 0:
+					nsrc = &noKeys // ExactNames reaches the field by no key
+				case depth < maxPathDepth:
 					np = prefix + s.keys[0]
 					nl = np
 					if long != prefix || len(s.keys) > 1 {
 						nl = long + s.keys[len(s.keys)-1]
 					}
 				}
-				errs = mergeErrors(errs, d.setDefaults(f.typ.Elem(), vCurrent.Elem(), src, np, nl, depth+1))
+				errs = mergeErrors(errs, d.setDefaults(f.typ.Elem(), vCurrent.Elem(), nsrc, np, nl, depth+1))
 			}
 			continue
 		}
@@ -659,7 +665,7 @@ func markProvidedByNestedKey(c *cache, parsed bool, info *structInfo, key string
 // zeroes the field, so the last key to reach a field decides whether it is
 // provided, not whether any of them was non-empty; the groups an empty value
 // zeroed are recorded in decided.
-func markAssigned(info *structInfo, key string, val []string, satisfied, decided []uint64, pending int) int {
+func markAssigned(c *cache, info *structInfo, key string, val []string, satisfied, decided []uint64, pending int) int {
 	var buf [maxDirectKeyLen]byte
 	lower := key
 	if len(key) <= maxDirectKeyLen {
@@ -670,8 +676,8 @@ func markAssigned(info *structInfo, key string, val []string, satisfied, decided
 		lower = utilstrings.ToLower(key)
 	}
 	for _, p := range info.foldedRequiredPaths[lower] {
-		if !isFileValue(val) && isMultipartField(p.typ) {
-			continue // a text key assigns nothing to a file field
+		if !isFileValue(val) && isMultipartField(p.typ) || info.exact && !c.reaches(info, key, p.path) {
+			continue // a text key assigns nothing to a file field, nor a key to a twin's
 		}
 		word, bit := p.group>>6, uint64(1)<<uint(p.group&63)
 		if isEmpty(p.typ, val) {
@@ -759,7 +765,7 @@ func markProvidedByFoldedKey(c *cache, info *structInfo, key string, val []strin
 	} else if lower = utilstrings.ToLower(key); lower == key && !info.requiredMixedCase {
 		return pending
 	}
-	pending = markProvided(info.foldedRequiredPaths[lower], val, satisfied, pending)
+	pending = markProvidedReached(c, info, key, info.foldedRequiredPaths[lower], val, satisfied, pending)
 	parsed := false
 	for off := 0; pending > 0; {
 		i := strings.IndexByte(lower[off:], '.')
@@ -777,7 +783,21 @@ func markProvidedByFoldedKey(c *cache, info *structInfo, key string, val []strin
 				}
 				parsed = true
 			}
-			pending = markProvided(owners, val, satisfied, pending)
+			pending = markProvidedReached(c, info, key, owners, val, satisfied, pending)
+		}
+	}
+	return pending
+}
+
+// markProvidedReached is markProvided for owners found by folding key; under
+// ExactNames it skips the ones key does not reach (see reaches).
+func markProvidedReached(c *cache, info *structInfo, key string, owners []requiredPrefix, val []string, satisfied []uint64, pending int) int {
+	if !info.exact {
+		return markProvided(owners, val, satisfied, pending)
+	}
+	for i := range owners {
+		if c.reaches(info, key, owners[i].path) {
+			pending = markProvided(owners[i:i+1], val, satisfied, pending)
 		}
 	}
 	return pending
@@ -845,6 +865,7 @@ type requiredGroup struct {
 // field type that judges whether the key's value counts as non-empty.
 type requiredPrefix struct {
 	typ   reflect.Type
+	path  string // as written
 	group int
 }
 

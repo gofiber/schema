@@ -621,7 +621,7 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 		others = append(others, anonymousInfos[:i]...)
 		others = append(others, anonymousInfos[i+1:]...)
 		for _, f := range a.fields {
-			if !containsAlias(others, f.alias, exact) {
+			if !containsAlias(others, f) {
 				// Copy the promoted field so its index chain can be prefixed
 				// with the embedded field's index; the original stays valid
 				// for the embedded type's own structInfo.
@@ -634,6 +634,12 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 	info.addByName(info.fields[own:], exact)
 	if exact {
 		info.addByName(info.fields, false)
+		info.foldedByName = make(map[string]*fieldInfo, len(info.fields))
+		for _, f := range info.fields {
+			if _, exists := info.foldedByName[f.aliasLower]; !exists {
+				info.foldedByName[f.aliasLower] = f
+			}
+		}
 	}
 	for _, f := range info.fields {
 		if f.mapValue != nil {
@@ -646,7 +652,10 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 	info.requiredGroups = c.buildRequiredFields(info)
 	buildRequiredIndex(info)
 	info.direct = c.buildDirectPaths(info)
-	info.directIndex = newFoldIndex(info.direct)
+	// Only the segment walk tells which of two such twins a key reaches.
+	if info.caseTwins = c.hasCaseTwins(info); !info.caseTwins {
+		info.directIndex = newFoldIndex(info.direct)
+	}
 	// The setDefaults walk also allocates nil anonymous embedded pointers,
 	// so it can only be skipped when neither defaults nor such pointers
 	// exist anywhere in the tree.
@@ -684,7 +693,7 @@ func (c *cache) buildDefaults(info *structInfo) defaultsPlan {
 		p.allocs = append(p.allocs, []int{idx})
 	}
 	for _, f := range info.fields {
-		if len(f.index) > 1 && info.fieldsByName[f.aliasLower] != f {
+		if len(f.index) > 1 && info.fieldsByName[info.key(f)] != f {
 			continue // shadowed promoted copy, reached through its embedded struct
 		}
 		if f.def != nil {
@@ -702,9 +711,12 @@ func (c *cache) buildDefaults(info *structInfo) defaultsPlan {
 				}
 			}
 			for _, s := range child.steps {
-				keys := make([]string, len(s.keys))
-				for i, sk := range s.keys {
-					keys[i] = f.alias + "." + sk
+				var keys []string
+				if !info.exact || !f.promotes() { // ExactNames reaches no field through an embedded struct's name
+					keys = make([]string, len(s.keys))
+					for i, sk := range s.keys {
+						keys[i] = f.alias + "." + sk
+					}
 				}
 				add(s.field, slices.Concat(f.index, s.index), keys...)
 			}
@@ -723,7 +735,7 @@ func (c *cache) buildDefaults(info *structInfo) defaultsPlan {
 	return p
 }
 
-// buildDirectPaths precomputes, keyed by lowercase path, the parsed paths for
+// buildDirectPaths precomputes, keyed by path (see key), the parsed paths for
 // every key resolvable without runtime state: flat aliases plus dotted chains
 // through non-pointer nested struct fields.
 func (c *cache) buildDirectPaths(info *structInfo) map[string][]pathPart {
@@ -736,7 +748,7 @@ func (c *cache) buildDirectPaths(info *structInfo) map[string][]pathPart {
 			continue
 		}
 		hops := []pathHop{{index: f.index, ensure: info.anonymousPtrFields}}
-		direct[f.aliasLower] = []pathPart{{
+		direct[info.key(f)] = []pathPart{{
 			hops:      hops,
 			field:     f,
 			index:     -1,
@@ -761,7 +773,7 @@ func (c *cache) buildDirectPaths(info *structInfo) map[string][]pathPart {
 			hops := make([]pathHop, 0, len(cp.hops)+1)
 			hops = append(hops, hop)
 			hops = append(hops, cp.hops...)
-			direct[f.aliasLower+"."+childKey] = []pathPart{{
+			direct[info.key(f)+"."+childKey] = []pathPart{{
 				hops:      hops,
 				field:     cp.field,
 				index:     -1,
@@ -776,7 +788,7 @@ func (c *cache) buildDirectPaths(info *structInfo) map[string][]pathPart {
 // its alias's first-wins winner, the alias has no dot, and a bare alias is a
 // valid path.
 func directEligible(info *structInfo, f *fieldInfo) bool {
-	if info.fieldsByName[f.aliasLower] != f || strings.IndexByte(f.aliasLower, '.') >= 0 {
+	if info.fieldsByName[info.key(f)] != f || strings.IndexByte(f.aliasLower, '.') >= 0 {
 		return false
 	}
 	return f.endsPath()
@@ -993,8 +1005,11 @@ func (c *cache) converter(t reflect.Type) *valueConverter {
 // ----------------------------------------------------------------------------
 
 type structInfo struct {
-	fields             []*fieldInfo
-	fieldsByName       map[string]*fieldInfo
+	fields       []*fieldInfo
+	fieldsByName map[string]*fieldInfo
+	// foldedByName holds, under ExactNames, the fields by lowercase alias, so a
+	// tag in another case is still found, for otherSpelling to refuse.
+	foldedByName       map[string]*fieldInfo
 	anonymousPtrFields []int
 	// requiredGroups lists the required keys in a stable order, so each has
 	// an index the satisfied-group bitset can address; requiredPrefixes maps
@@ -1026,37 +1041,59 @@ type structInfo struct {
 	requiredMixedCase bool
 	// exact is set when the info was built for ExactNames
 	exact bool
+	// caseTwins is set if hasCaseTwins: the fold index is then left empty.
+	caseTwins bool
 }
 
-// addByName indexes fields by lowercase alias, without the embedded structs if
-// skipEmbedded is set; the first field of an alias wins.
+// addByName indexes fields by name (see key), without the embedded structs if
+// skipEmbedded is set; the first field of a name wins.
 func (i *structInfo) addByName(fields []*fieldInfo, skipEmbedded bool) {
 	for _, field := range fields {
 		if skipEmbedded && field.promotes() {
 			continue
 		}
-		if _, exists := i.fieldsByName[field.aliasLower]; !exists {
-			i.fieldsByName[field.aliasLower] = field
+		if _, exists := i.fieldsByName[i.key(field)]; !exists {
+			i.fieldsByName[i.key(field)] = field
 		}
 	}
 }
 
+// key is the name f is indexed by: its alias in lower case, or under
+// ExactNames, for a tagged field, its tag as written.
+func (i *structInfo) key(f *fieldInfo) string {
+	if i.exact && f.tagged {
+		return f.alias
+	}
+	return f.aliasLower
+}
+
 func (i *structInfo) get(alias string) *fieldInfo {
-	// fieldsByName is keyed by lowercase alias, so the raw probe settles an
-	// already-lowercase one without folding. A mixed-case alias is folded
-	// into a stack buffer and probed from there: the compiler elides the
-	// string conversion in a map index, so that allocates nothing either.
+	// fieldsByName is keyed by lowercase alias (or a tag as written, see key),
+	// so the raw probe settles an already-lowercase one without folding. A
+	// mixed-case alias is folded into a stack buffer and probed from there: the
+	// compiler elides the string conversion in a map index, so that allocates
+	// nothing either.
 	if field, ok := i.fieldsByName[alias]; ok {
 		return field
 	}
 	if n := len(alias); n <= maxDirectKeyLen {
 		var buf [maxDirectKeyLen]byte
 		if !foldASCIILower(buf[:], alias) {
+			if i.exact {
+				return i.foldedByName[alias] // a tag in another case
+			}
 			return nil // already lowercase: the probe above was conclusive
 		}
-		return i.fieldsByName[string(buf[:n])]
+		if field := i.fieldsByName[string(buf[:n])]; field != nil || !i.exact {
+			return field
+		}
+		return i.foldedByName[string(buf[:n])]
 	}
-	return i.fieldsByName[utilstrings.ToLower(alias)]
+	lower := utilstrings.ToLower(alias)
+	if field := i.fieldsByName[lower]; field != nil || !i.exact {
+		return field
+	}
+	return i.foldedByName[lower]
 }
 
 func (c *cache) buildRequiredFields(info *structInfo) []requiredGroup {
@@ -1111,7 +1148,7 @@ func buildRequiredIndex(info *structInfo) {
 			for _, path := range f.searchPaths {
 				lower := utilstrings.ToLower(path)
 				info.requiredMixedCase = info.requiredMixedCase || lower != path
-				addRequiredOwner(info.foldedRequiredPaths, lower, gi, f.typ)
+				addRequiredOwner(info.foldedRequiredPaths, lower, path, gi, f.typ)
 			}
 			typ := f.typ
 			if f.mapValue != nil {
@@ -1120,34 +1157,72 @@ func buildRequiredIndex(info *structInfo) {
 				typ = typ.Elem()
 			}
 			for _, dot := range f.searchPathDots {
-				addRequiredOwner(info.requiredPrefixes, dot, gi, typ)
+				addRequiredOwner(info.requiredPrefixes, dot, dot, gi, typ)
 				lower := utilstrings.ToLower(dot)
 				info.requiredMixedCase = info.requiredMixedCase || lower != dot
-				addRequiredOwner(info.foldedRequiredPrefixes, lower, gi, typ)
+				addRequiredOwner(info.foldedRequiredPrefixes, lower, dot, gi, typ)
 				info.maxRequiredPrefixLen = max(info.maxRequiredPrefixLen, len(dot))
 			}
 		}
 	}
 }
 
-// addRequiredOwner adds group gi to index[key], once per field type: several
-// fields of a group can reach the same key.
-func addRequiredOwner(index map[string][]requiredPrefix, key string, gi int, typ reflect.Type) {
+// addRequiredOwner adds group gi, reached by path, to index[key], once per
+// field type and path: several fields of a group can reach the same key.
+func addRequiredOwner(index map[string][]requiredPrefix, key, path string, gi int, typ reflect.Type) {
 	owners := index[key]
 	for _, o := range owners {
-		if o.group == gi && o.typ == typ {
+		if o.group == gi && o.typ == typ && o.path == path {
 			return
 		}
 	}
-	index[key] = append(owners, requiredPrefix{group: gi, typ: typ})
+	index[key] = append(owners, requiredPrefix{group: gi, typ: typ, path: path})
 }
 
-// containsAlias reports whether a field of infos takes alias; under ExactNames
-// an embedded struct takes none.
-func containsAlias(infos []*structInfo, alias string, exact bool) bool {
-	aliasKey := utilstrings.ToLower(alias)
+// reaches reports whether key reaches what path, equal to the start of key but
+// for case, leads to: under ExactNames it can name a twin, a tag differing
+// only in case.
+func (c *cache) reaches(info *structInfo, key, path string) bool {
+	if strings.HasPrefix(key, path) {
+		return true
+	}
+	a, errA := c.parsePathInfo(key, info)
+	b, errB := c.parsePathInfo(path+key[len(path):], info)
+	return errA == nil && errB == nil && slices.EqualFunc(a, b, samePart)
+}
+
+func samePart(a, b pathPart) bool {
+	return a.field == b.field && a.index == b.index &&
+		slices.EqualFunc(a.hops, b.hops, func(g, h pathHop) bool { return slices.Equal(g.index, h.index) })
+}
+
+// hasCaseTwins reports whether two fields of info, or of a struct its direct
+// paths reach, take names equal but for case, as ExactNames tags can.
+func (c *cache) hasCaseTwins(info *structInfo) bool {
+	if !info.exact {
+		return false
+	}
+	folded := make(map[string]bool, len(info.fieldsByName))
+	for key := range info.fieldsByName {
+		lower := utilstrings.ToLower(key)
+		if folded[lower] {
+			return true
+		}
+		folded[lower] = true
+	}
+	for _, f := range info.fields {
+		if f.typ.Kind() == reflect.Struct && !f.whole && directEligible(info, f) && c.get(f.typ).caseTwins {
+			return true
+		}
+	}
+	return false
+}
+
+// containsAlias reports whether a field of infos takes the name of f (see key);
+// under ExactNames an embedded struct takes none.
+func containsAlias(infos []*structInfo, f *fieldInfo) bool {
 	for _, info := range infos {
-		if f, ok := info.fieldsByName[aliasKey]; ok && (!exact || !f.promotes()) {
+		if g, ok := info.fieldsByName[info.key(f)]; ok && (!info.exact || !g.promotes()) {
 			return true
 		}
 	}
@@ -1361,11 +1436,12 @@ type foldIndex struct {
 }
 
 type foldSlot struct {
-	key   string // lowercase key; "" marks a free slot, since no path is empty
+	key   string // "" marks a free slot, since no path is empty
 	parts []pathPart
 }
 
-// newFoldIndex indexes paths, whose keys are lowercase and non-empty.
+// newFoldIndex indexes paths, whose keys are non-empty and differ in more
+// than case.
 func newFoldIndex(paths map[string][]pathPart) foldIndex {
 	if len(paths) == 0 {
 		return foldIndex{}
