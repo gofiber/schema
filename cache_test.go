@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -477,8 +478,10 @@ func slotTypes(n int) []reflect.Type {
 }
 
 // The slots in front of the type cache hand every type its own metadata
-// however many share a slot, and a slot stays with the first live type that
-// claims it rather than changing hands on every call.
+// however many share a slot. A type takes the first of its two slots that no
+// other type's live entry holds, so it is in neither only when other types
+// hold both, and a slot stays with the entry that took it rather than
+// changing hands on every call.
 func TestTypeCacheSlotsShared(t *testing.T) {
 	t.Parallel()
 
@@ -488,6 +491,10 @@ func TestTypeCacheSlotsShared(t *testing.T) {
 	for i, typ := range types {
 		infos[i] = c.get(typ)
 	}
+	var held [typeCacheSlots]*cacheEntry
+	for i := range held {
+		held[i] = c.slots[i].Load()
+	}
 	for range 2 {
 		for i, typ := range types {
 			if c.get(typ) != infos[i] {
@@ -495,13 +502,133 @@ func TestTypeCacheSlotsShared(t *testing.T) {
 			}
 		}
 	}
+	second := 0
 	for i, typ := range types {
 		if f := infos[i].fields; len(f) != 1 || f[0].name != "F"+strconv.Itoa(i) {
 			t.Fatalf("type %d: got the metadata of another type", i)
 		}
-		owner := slices.IndexFunc(types, func(u reflect.Type) bool { return typeSlot(u) == typeSlot(typ) })
-		if e := c.slots[typeSlot(typ)].Load(); e == nil || e.typ != types[owner] {
-			t.Fatalf("type %d: slot %d is not held by type %d, the first to claim it", i, typeSlot(typ), owner)
+		i1, i2 := typeSlot(typ), typeSlot2(typ)
+		switch e1, e2 := c.slots[i1].Load(), c.slots[i2].Load(); {
+		case e1 != nil && e1.typ == typ:
+		case e2 != nil && e2.typ == typ:
+			second++
+		case e1 == nil || e2 == nil:
+			t.Fatalf("type %d: in neither of its slots, %d and %d, though one is free", i, i1, i2)
+		}
+	}
+	for i := range held {
+		e := c.slots[i].Load()
+		if e != held[i] {
+			t.Fatalf("slot %d changed hands on a repeat call", i)
+		}
+		if e == nil {
+			continue
+		}
+		if i1, i2 := typeSlot(e.typ), typeSlot2(e.typ); uintptr(i) != i1 && uintptr(i) != i2 {
+			t.Fatalf("slot %d holds a type whose slots are %d and %d", i, i1, i2)
+		}
+		if e.addr != typeAddr(e.typ) {
+			t.Fatalf("slot %d holds an entry that does not carry its type's address, which lookups compare", i)
+		}
+	}
+	if second == 0 {
+		t.Fatal("no type took its second slot")
+	}
+}
+
+// typeSlot2 returns the second cache.slots index t may take.
+func typeSlot2(t reflect.Type) uintptr {
+	return addrSlot2(typeAddr(t))
+}
+
+// slotPair returns two struct types that share a first slot, the second of
+// which has a second slot of its own.
+func slotPair(t *testing.T) (a, b reflect.Type) {
+	t.Helper()
+	types := slotTypes(16 * typeCacheSlots)
+	for j, b := range types {
+		if b1, b2 := typeSlot(b), typeSlot2(b); b1 != b2 {
+			for _, a := range types[:j] {
+				if typeSlot(a) == b1 {
+					return a, b
+				}
+			}
+		}
+	}
+	t.Fatal("no two types share a first slot")
+	return nil, nil
+}
+
+// A type whose first slot another type holds takes its second, in the type
+// cache and in the encoder's plans alike, so that neither type looks itself
+// up in the map on every call.
+func TestTypeCacheSecondSlot(t *testing.T) {
+	t.Parallel()
+
+	a, b := slotPair(t)
+	a1, b2 := typeSlot(a), typeSlot2(b)
+	c := newCache()
+	c.get(a)
+	c.get(b)
+	if e := c.slots[a1].Load(); e == nil || e.typ != a {
+		t.Errorf("the first type is not in its first slot, %d", a1)
+	}
+	if e := c.slots[b2].Load(); e == nil || e.typ != b {
+		t.Errorf("the second type is not in its second slot, %d", b2)
+	}
+	enc := NewEncoder()
+	enc.structInfo(a)
+	enc.structInfo(b)
+	if p := enc.encSlots[a1].Load(); p == nil || p.typ != a {
+		t.Errorf("the first type's plan is not in its first slot, %d", a1)
+	}
+	if p := enc.encSlots[b2].Load(); p == nil || p.typ != b {
+		t.Errorf("the second type's plan is not in its second slot, %d", b2)
+	}
+}
+
+// A claim that loses the race for its type's first slot leaves what the
+// winner stored and the second slot free: a type racing itself takes one slot.
+func TestTypeCacheClaimLosingRace(t *testing.T) {
+	t.Parallel()
+
+	typ := slotTypes(1)[0]
+	var slot, slot2 atomic.Pointer[cacheEntry]
+	winner := &cacheEntry{typ: typ, gen: 1}
+	slot.Store(winner)
+	claimSlot(&slot, nil, &slot2, nil, &cacheEntry{typ: typ, gen: 1})
+	if slot.Load() != winner || slot2.Load() != nil {
+		t.Errorf("the losing claim took a slot")
+	}
+	var plan, plan2 atomic.Pointer[encPlan]
+	won := &encPlan{typ: typ, gen: 1}
+	plan.Store(won)
+	claimPlanSlot(&plan, nil, &plan2, nil, &encPlan{typ: typ, gen: 1})
+	if plan.Load() != won || plan2.Load() != nil {
+		t.Errorf("the losing plan claim took a slot")
+	}
+}
+
+// Types at a regular stride, as the linker lays them out and as reflect
+// allocates the types it makes at run time, spread over the slots by their
+// second index, which matters most where the address's bits give them few
+// first ones, a single one at strides of 512 bytes and more: 64 of them reach
+// at least 20 of the 32 slots, where types at random addresses reach 27 on
+// average.
+func TestTypeSlotsSpreadStrides(t *testing.T) {
+	t.Parallel()
+
+	for _, stride := range []uintptr{16, 32, 48, 64, 96, 112, 128, 256, 512, 4096} {
+		var seen [typeCacheSlots]bool
+		n := 0
+		for k := range uintptr(2 * typeCacheSlots) {
+			if i := addrSlot2(0x1000_0000 + k*stride); !seen[i] {
+				seen[i] = true
+				n++
+			}
+		}
+		if n < 20 {
+			t.Errorf("stride %d: 64 types reach %d slots as second indices, want at least 20", stride, n)
 		}
 	}
 }
@@ -530,7 +657,7 @@ func TestTypeCacheSlotsReset(t *testing.T) {
 
 	// An entry a build racing the reset stored after it.
 	slot := &c.slots[typeSlot(typ)]
-	slot.Store(&cacheEntry{info: before, typ: typ, gen: c.gen.Load() - 1})
+	slot.Store(&cacheEntry{info: before, typ: typ, addr: typeAddr(typ), gen: c.gen.Load() - 1})
 	if c.get(typ) != after {
 		t.Fatal("got the metadata of a stale slot entry")
 	}

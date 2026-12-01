@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1394,8 +1393,9 @@ func BenchmarkEncodeMostlyStringsFreshDst(b *testing.B) {
 	}
 }
 
-// Types sharing a slot each get their own plan, and the slot stays with the
-// first live type that claims it rather than changing hands on every call.
+// Types sharing a slot each get their own plan: a type takes the first of its
+// two slots that no other type's live plan holds, and a slot stays with the
+// plan that took it rather than changing hands on every call.
 func TestEncoderPlanSlotsShared(t *testing.T) {
 	t.Parallel()
 
@@ -1404,6 +1404,10 @@ func TestEncoderPlanSlotsShared(t *testing.T) {
 	plans := make([]*encPlan, len(types))
 	for i, typ := range types {
 		plans[i] = e.structInfo(typ)
+	}
+	var held [typeCacheSlots]*encPlan
+	for i := range held {
+		held[i] = e.encSlots[i].Load()
 	}
 	for range 2 {
 		for i, typ := range types {
@@ -1416,9 +1420,26 @@ func TestEncoderPlanSlotsShared(t *testing.T) {
 		if f := plans[i].fields; len(f) != 1 || f[0].name != "F"+strconv.Itoa(i) {
 			t.Fatalf("type %d: got the plan of another type", i)
 		}
-		owner := slices.IndexFunc(types, func(u reflect.Type) bool { return typeSlot(u) == typeSlot(typ) })
-		if p := e.encSlots[typeSlot(typ)].Load(); p == nil || p.typ != types[owner] {
-			t.Fatalf("type %d: slot %d is not held by type %d, the first to claim it", i, typeSlot(typ), owner)
+		i1, i2 := typeSlot(typ), typeSlot2(typ)
+		switch p1, p2 := e.encSlots[i1].Load(), e.encSlots[i2].Load(); {
+		case p1 != nil && p1.typ == typ, p2 != nil && p2.typ == typ:
+		case p1 == nil || p2 == nil:
+			t.Fatalf("type %d: in neither of its slots, %d and %d, though one is free", i, i1, i2)
+		}
+	}
+	for i := range held {
+		p := e.encSlots[i].Load()
+		if p != held[i] {
+			t.Fatalf("slot %d changed hands on a repeat call", i)
+		}
+		if p == nil {
+			continue
+		}
+		if i1, i2 := typeSlot(p.typ), typeSlot2(p.typ); uintptr(i) != i1 && uintptr(i) != i2 {
+			t.Fatalf("slot %d holds a type whose slots are %d and %d", i, i1, i2)
+		}
+		if p.addr != typeAddr(p.typ) {
+			t.Fatalf("slot %d holds a plan that does not carry its type's address, which lookups compare", i)
 		}
 	}
 }
@@ -1448,7 +1469,7 @@ func TestEncoderPlanSlotsReset(t *testing.T) {
 
 		// A plan a build racing the reconfiguration stored after it.
 		slot := &e.encSlots[typeSlot(typ)]
-		slot.Store(&encPlan{typ: typ, fields: before.fields, gen: e.encGen.Load() - 1})
+		slot.Store(&encPlan{typ: typ, addr: typeAddr(typ), fields: before.fields, gen: e.encGen.Load() - 1})
 		if e.structInfo(typ) != after {
 			t.Fatalf("%s: got the plan of a stale slot entry", name)
 		}
