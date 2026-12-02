@@ -424,7 +424,7 @@ func TestAll(t *testing.T) {
 	}
 }
 
-func BenchmarkAll(b *testing.B) {
+func BenchmarkAllDecode(b *testing.B) {
 	v := map[string][]string{
 		"f1":             {"1"},
 		"f2":             {"2"},
