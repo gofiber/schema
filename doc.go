@@ -67,8 +67,8 @@ The supported field types in the destination struct are:
   - uint variants (uint, uint8, uint16, uint32, uint64)
   - struct
   - a type with a registered converter or a TextUnmarshaler implementation,
-    whatever its kind, such as net.IP or a map type (an array type with a
-    converter needs a supported element type too)
+    whatever its kind, such as net.IP or a map type (an array type with only
+    a converter, no TextUnmarshaler, needs a supported element type too)
   - a pointer to one of the above types
   - a slice or a pointer to a slice of one of the above types
 
