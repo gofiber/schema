@@ -81,7 +81,7 @@ The supported field types in the struct are:
 * string
 * uint variants (uint, uint8, uint16, uint32, uint64)
 * struct
-* a type with a registered converter or an `encoding.TextUnmarshaler` implementation, whatever its kind, such as `net.IP` or a map type (an array type needs a supported element type too)
+* a type with a registered converter or an `encoding.TextUnmarshaler` implementation, whatever its kind, such as `net.IP` or a map type (an array type with a converter needs a supported element type too)
 * a pointer to one of the above types
 * a slice or a pointer to a slice of one of the above types
 * a map with string keys whose values are one of the non-struct types above, a type with a registered converter or an `encoding.TextUnmarshaler` implementation, or a pointer or slice of those (see below)
