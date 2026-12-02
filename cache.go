@@ -72,11 +72,13 @@ type cache struct {
 	// returns observes the new configuration even if a racing build stored
 	// a stale entry after the clear.
 	gen atomic.Uint64
-	// slots is a direct-mapped cache in front of m, indexed by the address
-	// of the type's descriptor: a hit costs a few loads and a compare, where
-	// m's interface-keyed hash was the largest part of what Decode paid to
-	// find a type's metadata. Entries are m's own, generation included, so
-	// a collision or a stale entry only falls through to m.
+	// slots is a cache in front of m in which a type takes one of two slots,
+	// both indexed by the address of its type's descriptor (addrSlot and
+	// addrSlot2): a hit costs a few loads and compares, where m's
+	// interface-keyed hash was the largest part of what Decode paid to find a
+	// type's metadata. Entries are m's own, generation included, so a stale
+	// entry, or a type whose two slots other types hold, only falls through
+	// to m.
 	slots [typeCacheSlots]atomic.Pointer[cacheEntry]
 }
 
@@ -84,15 +86,40 @@ type cache struct {
 // mask rather than a division.
 const typeCacheSlots = 32
 
-// typeSlot returns the cache.slots index of t: bits of the address of its
-// type descriptor, the data word of the reflect.Type interface, read
-// directly since reflect.ValueOf(t).Pointer() costs several times as much.
+// typeSlot returns the first cache.slots index t may take, which the
+// converter registry's filter uses too.
 func typeSlot(t reflect.Type) uintptr {
-	return typeAddr(t) >> 4 & (typeCacheSlots - 1)
+	return addrSlot(typeAddr(t))
+}
+
+// addrSlot returns the first index of the type at addr: bits of the address,
+// as cheap to find as an index can be.
+func addrSlot(addr uintptr) uintptr {
+	return addr >> 4 & (typeCacheSlots - 1)
+}
+
+// addrSlot2 returns the second index of the type at addr, for when another
+// type's live entry holds its first, so that neither of two types sharing a
+// first slot looks itself up in the map on every call; where the two match,
+// the type has one slot. A lookup finds it only after a miss in the first.
+// It is bits of the address, past the four that alignment leaves zero, mixed
+// by two multiplications by 2^64 divided by the golden ratio. The address's
+// own bits give types at a regular stride, as the linker lays them out and as
+// reflect allocates the ones it makes at run time, only some of the first
+// indices, half at a stride of 96 bytes and a single one at strides of 512
+// bytes and more; the second index spreads them over the slots as types at
+// random addresses would be.
+func addrSlot2(addr uintptr) uintptr {
+	h := uint64(addr>>4) * 0x9e3779b97f4a7c15
+	h ^= h >> 32
+	h *= 0x9e3779b97f4a7c15
+	return uintptr(h >> 59)
 }
 
 // typeAddr returns the address of t's type descriptor, which is one per type
-// and so tells types apart as t itself does, in one word.
+// and so tells types apart as t itself does, in one word: the data word of
+// the reflect.Type interface, read directly since reflect.ValueOf(t).Pointer()
+// costs several times as much.
 func typeAddr(t reflect.Type) uintptr {
 	return (*[2]uintptr)(unsafe.Pointer(&t))[1]
 }
@@ -109,6 +136,9 @@ func typeBit(addr uintptr) uint64 {
 type cacheEntry struct {
 	info *structInfo
 	typ  reflect.Type
+	// addr is typeAddr(typ), which a lookup compares in one word rather than
+	// comparing typ, an interface, through the runtime.
+	addr uintptr
 	gen  uint64
 }
 
@@ -537,7 +567,8 @@ func nextPathSegment(path string, start int) (int, string, error) {
 // get returns a cached structInfo, creating it if necessary.
 func (c *cache) get(t reflect.Type) *structInfo {
 	gen := c.gen.Load()
-	slot := &c.slots[typeSlot(t)]
+	addr := typeAddr(t)
+	slot := &c.slots[addrSlot(addr)]
 	// Ignore entries built under an older configuration: a build racing a
 	// reconfiguration may store one after the clear. Hit-validation
 	// guarantees that any call starting after the reconfiguration returned
@@ -545,20 +576,25 @@ func (c *cache) get(t reflect.Type) *structInfo {
 	// reconfiguration may still briefly use old metadata, which is inherent
 	// to concurrent reconfiguration).
 	cur := slot.Load()
-	if cur != nil && cur.typ == t && cur.gen == gen {
+	if cur != nil && cur.addr == addr && cur.gen == gen {
 		return cur.info
+	}
+	slot2 := &c.slots[addrSlot2(addr)]
+	cur2 := slot2.Load()
+	if cur2 != nil && cur2.addr == addr && cur2.gen == gen {
+		return cur2.info
 	}
 	if v, ok := c.m.Load(t); ok {
 		if e := v.(*cacheEntry); e.gen == gen {
-			claimSlot(slot, cur, e)
+			claimSlot(slot, cur, slot2, cur2, e)
 			return e.info
 		}
 	}
 	info := c.create(t, "")
 	if c.gen.Load() == gen {
-		e := &cacheEntry{info: info, typ: t, gen: gen}
+		e := &cacheEntry{info: info, typ: t, addr: addr, gen: gen}
 		c.m.Store(t, e)
-		claimSlot(slot, cur, e)
+		claimSlot(slot, cur, slot2, cur2, e)
 	}
 	// If the configuration changed while building, serve the result once
 	// without caching it (or with a stale tag that hit-validation ignores);
@@ -567,13 +603,18 @@ func (c *cache) get(t reflect.Type) *structInfo {
 }
 
 // claimSlot stores e in slot, which held cur when get read it, unless cur is
-// the live entry of another type: two types sharing a slot would otherwise
-// take it from each other on every call, and each store would invalidate the
-// slots' cache line on every core reading it. A later type that loses the
-// slot finds its metadata in c.m, as every type did before the slots.
-func claimSlot(slot *atomic.Pointer[cacheEntry], cur, e *cacheEntry) {
+// the live entry of another type, and then in slot2, its type's second slot,
+// which held cur2, unless that is another type's too: two types sharing a
+// slot would otherwise take it from each other on every call, and each store
+// would invalidate the slots' cache line on every core reading it. A store
+// that loses a race leaves what the other call stored, so a type racing
+// itself takes one slot, not both. A type that finds both slots taken finds
+// its metadata in c.m, as every type did before the slots.
+func claimSlot(slot *atomic.Pointer[cacheEntry], cur *cacheEntry, slot2 *atomic.Pointer[cacheEntry], cur2, e *cacheEntry) {
 	if cur == nil || cur.gen < e.gen {
 		slot.CompareAndSwap(cur, e)
+	} else if cur2 == nil || cur2.gen < e.gen {
+		slot2.CompareAndSwap(cur2, e)
 	}
 }
 
@@ -1085,10 +1126,10 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 		}
 	}
 	if isStruct = ft.Kind() == reflect.Struct; !isStruct {
-		// A map type that unmarshals itself is decoded as a whole; a slice of
-		// them has no decode path, so it stays unsupported.
-		if c.converter(ft) == nil && getBuiltinConverter(ft.Kind()) == nil &&
-			(isSlice || ft.Kind() != reflect.Map || !m.IsValid) {
+		// A type that unmarshals itself is decoded as a whole, and a slice of
+		// them element by element, whatever their kind: a map, a slice such
+		// as net.IP, or a slice of either.
+		if c.converter(ft) == nil && getBuiltinConverter(ft.Kind()) == nil && !m.IsValid {
 			// Type is not supported.
 			return nil
 		}
@@ -1101,9 +1142,16 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 	if derefT != field.Type {
 		derefU = isTextUnmarshaler(reflect.Zero(derefT))
 	}
+	// An element's facts are its own: a slice's element after one pointer,
+	// not what an array element of it holds, so an array type that
+	// unmarshals itself is decoded as one.
+	elemT := ft
+	if isSlice {
+		elemT = indirectType(derefT.Elem())
+	}
 	elemU := derefU
-	if ft != derefT {
-		elemU = isTextUnmarshaler(reflect.Zero(ft))
+	if elemT != derefT {
+		elemU = isTextUnmarshaler(reflect.Zero(elemT))
 	}
 
 	// Non-pointer builtin scalars without unmarshalers or custom converters
@@ -1127,6 +1175,7 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 		derefUnmarshaler: derefU,
 		elemUnmarshaler:  elemU,
 		isMultipart:      isMultipartField(field.Type),
+		nativeSlice:      nativeSliceOf(derefT),
 		isSliceOfStructs: isSlice && isStruct,
 		isAnonymous:      field.Anonymous,
 		isRequired:       options.Contains("required"),
@@ -1519,6 +1568,11 @@ type fieldInfo struct {
 	// whole marks a file field, or a struct (or slice of them) that a converter or
 	// encoding.TextUnmarshaler fills: no key continues into the struct's own fields.
 	whole bool
+	// nativeSlice says which exact builtin slice type, if any, the field type
+	// is after one pointer dereference, as for derefUnmarshaler. A path ending
+	// at an index never meets one: only a slice of structs takes an index, and
+	// its element is a struct or an array.
+	nativeSlice uint8
 	// isSliceOfStructs indicates if the field type is a slice of structs.
 	isSliceOfStructs bool
 	// isAnonymous indicates whether the field is embedded in the struct, and

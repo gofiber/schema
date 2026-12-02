@@ -42,7 +42,8 @@ type Encoder struct {
 	// the plan if it changed, so a build racing a reconfiguration cannot
 	// re-insert a stale plan after the clear.
 	encGen atomic.Uint64
-	// encSlots is a direct-mapped cache in front of encCache, indexed like cache.slots.
+	// encSlots is a cache in front of encCache in which a type takes one of two
+	// slots, indexed like cache.slots.
 	encSlots [typeCacheSlots]atomic.Pointer[encPlan]
 }
 
@@ -51,7 +52,9 @@ type Encoder struct {
 // any Encode starting after a reconfiguration returns observes the new
 // configuration even if a racing build stored a stale plan after the clear.
 type encPlan struct {
-	typ    reflect.Type
+	typ reflect.Type
+	// addr is typeAddr(typ), compared in one word by a lookup, as for cacheEntry.
+	addr   uintptr
 	fields []encField
 	gen    uint64
 	// scratch is how many values encode can put in its shared scratch array.
@@ -159,16 +162,22 @@ func (e *Encoder) resetPlans() {
 // build racing a reconfiguration from inserting a stale plan.
 func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 	gen := e.encGen.Load()
-	slot := &e.encSlots[typeSlot(t)]
+	addr := typeAddr(t)
+	slot := &e.encSlots[addrSlot(addr)]
 	cur := slot.Load()
-	if cur != nil && cur.typ == t && cur.gen == gen {
+	if cur != nil && cur.addr == addr && cur.gen == gen {
 		return cur
+	}
+	slot2 := &e.encSlots[addrSlot2(addr)]
+	cur2 := slot2.Load()
+	if cur2 != nil && cur2.addr == addr && cur2.gen == gen {
+		return cur2
 	}
 	if cached, ok := e.encCache.Load(t); ok {
 		// Ignore plans built under an older configuration; fall through and
 		// rebuild (the fresh plan overwrites the stale entry).
 		if p := cached.(*encPlan); p.gen == gen {
-			claimPlanSlot(slot, cur, p)
+			claimPlanSlot(slot, cur, slot2, cur2, p)
 			return p
 		}
 	}
@@ -211,6 +220,7 @@ func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 	e.cache.l.RUnlock()
 	p := &encPlan{
 		typ:       t,
+		addr:      addr,
 		fields:    fields,
 		gen:       gen,
 		scratch:   scratchValues(fields),
@@ -222,15 +232,19 @@ func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 	// ever being served.
 	if e.encGen.Load() == gen {
 		e.encCache.Store(t, p)
-		claimPlanSlot(slot, cur, p)
+		claimPlanSlot(slot, cur, slot2, cur2, p)
 	}
 	return p
 }
 
-// claimPlanSlot keeps another type's live plan in slot, so types sharing it don't evict each other.
-func claimPlanSlot(slot *atomic.Pointer[encPlan], cur, p *encPlan) {
+// claimPlanSlot stores p in slot unless cur, what it held, is another type's
+// live plan, and then in slot2 unless cur2 is too, as claimSlot does, so types
+// sharing a slot don't evict each other and a type racing itself takes one.
+func claimPlanSlot(slot *atomic.Pointer[encPlan], cur *encPlan, slot2 *atomic.Pointer[encPlan], cur2, p *encPlan) {
 	if cur == nil || cur.gen < p.gen {
 		slot.CompareAndSwap(cur, p)
+	} else if cur2 == nil || cur2.gen < p.gen {
+		slot2.CompareAndSwap(cur2, p)
 	}
 }
 
