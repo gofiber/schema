@@ -1267,6 +1267,11 @@ func (g *growTracker) charge(n int, sz uintptr) error {
 	return nil
 }
 
+// room returns how many more values of size sz, which is not 0, the budget takes.
+func (g *growTracker) room(sz uintptr) int {
+	return (maxAllocBytes - g.used) / int(sz)
+}
+
 // alloc points the nil pointer v at a new t, counted toward maxAllocBytes
 // unless g is nil, as it is for the setDefaults walk.
 func (g *growTracker) alloc(v reflect.Value, t reflect.Type) error {
@@ -1381,14 +1386,16 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 			} else {
 				// Otherwise grow into a fresh array, as the caller may still alias the old one;
 				// a root field reserves room from its first growth, other slices from their second.
-				// Every array counts, the room it reserves too, so a reservation the budget
-				// cannot take gives way to exactly the index's room.
+				// Every array counts, the room it reserves too. A root array this call
+				// allocated was charged already, so its successor counts only the room
+				// it adds, and reserves no more than the budget still takes.
 				c := d.growCap(n, slot >= 0 && (root || ours))
-				if size := t.Elem().Size(); grow.charge(c, size) != nil {
-					if c == n {
-						return errAllocLimit
-					}
-					if c = n; grow.charge(c, size) != nil {
+				have := 0
+				if root && ours {
+					have = v.Cap()
+				}
+				if size := t.Elem().Size(); grow.charge(c-have, size) != nil {
+					if c = have + grow.room(size); c < n || grow.charge(c-have, size) != nil {
 						return errAllocLimit
 					}
 				}

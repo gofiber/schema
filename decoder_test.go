@@ -4804,9 +4804,9 @@ func TestDecodeFirstIndexGrowsGeometrically(t *testing.T) {
 	}
 }
 
-// A slice field of the destination itself counts each array it grows into by index, as any
-// other slice does: an index into a large element type is refused once the array would pass the
-// budget, and room reserved ahead that the budget cannot take gives way to the index's own.
+// A slice field of the destination itself counts the room each growth by index adds: an index
+// into a large element type is refused once the array would pass the budget, and room reserved
+// ahead stops at what the budget can still take.
 func TestDecodeCountsRootSliceGrowth(t *testing.T) {
 	t.Parallel()
 	type row struct {
@@ -4822,7 +4822,7 @@ func TestDecodeCountsRootSliceGrowth(t *testing.T) {
 		n, room int // rows a key's index asks for, and the room the slice gets, 0 if refused
 	}{
 		{doubled, 2 * doubled},
-		{doubled + 1, doubled + 1},
+		{doubled + 1, most},
 		{most, most},
 		{most + 1, 0},
 		{maxParserIndex + 1, 0},
@@ -4839,6 +4839,33 @@ func TestDecodeCountsRootSliceGrowth(t *testing.T) {
 		if err != nil || len(s.Rows) != tt.n || cap(s.Rows) != tt.room || s.Rows[tt.n-1].Name != "x" {
 			t.Errorf("%s: got %v and %d rows with room for %d, want %d with room for %d", key, err, len(s.Rows), cap(s.Rows), tt.n, tt.room)
 		}
+	}
+}
+
+// Rows that fit the budget together fill up to the index limit in any key order: the arrays a
+// root slice grows out of count once, not again with every growth.
+func TestDecodeRootSliceFillsWithinBudget(t *testing.T) {
+	t.Parallel()
+	type row struct {
+		Name string `schema:"name"`
+		Pad  [8 << 10]byte
+	}
+	type dst struct {
+		Rows []row `schema:"rows"`
+	}
+	keys, values := make([]string, maxParserIndex+1), make([]string, maxParserIndex+1)
+	src := make(map[string][]string, len(keys))
+	for i := range keys {
+		keys[i], values[i] = "rows."+strconv.Itoa(i)+".name", "x"
+		src[keys[i]] = values[i : i+1]
+	}
+	d := NewDecoder()
+	var asc, shuffled dst
+	if err := d.DecodeValues(&asc, keys, values); err != nil || len(asc.Rows) != len(keys) {
+		t.Fatalf("ascending: got %v and %d rows, want %d", err, len(asc.Rows), len(keys))
+	}
+	if err := d.Decode(&shuffled, src); err != nil || len(shuffled.Rows) != len(keys) {
+		t.Fatalf("map order: got %v and %d rows, want %d", err, len(shuffled.Rows), len(keys))
 	}
 }
 
