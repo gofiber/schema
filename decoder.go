@@ -1386,12 +1386,12 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 			} else {
 				// Otherwise grow into a fresh array, as the caller may still alias the old one;
 				// a root field reserves room from its first growth, other slices from their second.
-				// Every array counts, the room it reserves too. A root array this call
+				// Every array counts, the room it reserves too. An array this call
 				// allocated was charged already, so its successor counts only the room
 				// it adds, and reserves no more than the budget still takes.
 				c := d.growCap(n, slot >= 0 && (root || ours))
 				have := 0
-				if root && ours {
+				if ours {
 					have = v.Cap()
 				}
 				if size := t.Elem().Size(); grow.charge(c-have, size) != nil {

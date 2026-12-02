@@ -4843,14 +4843,19 @@ func TestDecodeCountsRootSliceGrowth(t *testing.T) {
 }
 
 // Rows that fit the budget together fill up to the index limit in any key order: the arrays a
-// root slice grows out of count once, not again with every growth.
+// slice grows out of count once, not again with every growth, also beside an embedded pointer.
 func TestDecodeRootSliceFillsWithinBudget(t *testing.T) {
 	t.Parallel()
 	type row struct {
 		Name string `schema:"name"`
 		Pad  [8 << 10]byte
 	}
-	type dst struct {
+	type Extra struct{ N int }
+	type plain struct {
+		Rows []row `schema:"rows"`
+	}
+	type embedding struct {
+		*Extra
 		Rows []row `schema:"rows"`
 	}
 	keys, values := make([]string, maxParserIndex+1), make([]string, maxParserIndex+1)
@@ -4860,12 +4865,15 @@ func TestDecodeRootSliceFillsWithinBudget(t *testing.T) {
 		src[keys[i]] = values[i : i+1]
 	}
 	d := NewDecoder()
-	var asc, shuffled dst
-	if err := d.DecodeValues(&asc, keys, values); err != nil || len(asc.Rows) != len(keys) {
-		t.Fatalf("ascending: got %v and %d rows, want %d", err, len(asc.Rows), len(keys))
-	}
-	if err := d.Decode(&shuffled, src); err != nil || len(shuffled.Rows) != len(keys) {
-		t.Fatalf("map order: got %v and %d rows, want %d", err, len(shuffled.Rows), len(keys))
+	rows := func(dst any) int { return reflect.ValueOf(dst).Elem().FieldByName("Rows").Len() }
+	for _, dst := range []func() any{func() any { return new(plain) }, func() any { return new(embedding) }} {
+		asc, shuffled := dst(), dst()
+		if err := d.DecodeValues(asc, keys, values); err != nil || rows(asc) != len(keys) {
+			t.Fatalf("%T ascending: got %v and %d rows, want %d", asc, err, rows(asc), len(keys))
+		}
+		if err := d.Decode(shuffled, src); err != nil || rows(shuffled) != len(keys) {
+			t.Fatalf("%T map order: got %v and %d rows, want %d", shuffled, err, rows(shuffled), len(keys))
+		}
 	}
 }
 
