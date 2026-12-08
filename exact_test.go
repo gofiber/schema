@@ -472,8 +472,9 @@ func TestExactNamesRequiredOfAnotherField(t *testing.T) {
 	}
 }
 
-// A required field no key reaches under ExactNames, promoted from an embedded
-// struct but shadowed, stays required and is reported missing.
+// A required field no key reaches, with ExactNames or without, stays required
+// and is reported missing: one promoted from an embedded struct but shadowed,
+// and the second of two fields with one tag.
 func TestExactNamesShadowedRequiredStaysRequired(t *testing.T) {
 	t.Parallel()
 
@@ -484,6 +485,10 @@ func TestExactNamesShadowedRequiredStaysRequired(t *testing.T) {
 		E
 		Other string `schema:"v"`
 	}
+	type second struct {
+		First  string `schema:"v"`
+		Second string `schema:"v,required"`
+	}
 	for _, exact := range []bool{false, true} {
 		d := NewDecoder()
 		d.ExactNames(exact)
@@ -491,6 +496,14 @@ func TestExactNamesShadowedRequiredStaysRequired(t *testing.T) {
 			values := make([]string, len(keys))
 			requireMissing(t, d.DecodeValues(&F{}, keys, values), "E.v")
 			requireMissing(t, d.Decode(&F{}, pairsMap(keys, values)), "E.v")
+			requireMissing(t, d.DecodeValues(&second{}, keys, values), "v")
+			requireMissing(t, d.Decode(&second{}, pairsMap(keys, values)), "v")
+		}
+		// The key is the first field's.
+		var s second
+		requireMissing(t, d.DecodeValues(&s, []string{"v"}, []string{"x"}), "v")
+		if s != (second{First: "x"}) {
+			t.Fatalf("exact %v: decoded %+v, want the value in the first field", exact, s)
 		}
 	}
 }

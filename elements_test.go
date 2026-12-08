@@ -86,11 +86,22 @@ func TestRequiredInSliceElements(t *testing.T) {
 	if err := d.DecodeValues(&got, []string{"items.0.sku", "ITEMS.0.sku"}, []string{"a", ""}); err != nil || got.Items[0].SKU != "a" {
 		t.Fatalf("decoded %+v, %v", got, err)
 	}
+	// A key with no value at all names its element and provides nothing, as
+	// one of the destination's does.
+	for _, src := range []map[string][]string{{"items.0.sku": {}}, {"items.0.sku": {}, "items.0.qty": {"2"}}} {
+		got = order{}
+		requireMissing(t, d.Decode(&got, src), "items.0.sku")
+		if len(got.Items) != 1 {
+			t.Fatalf("decoded %d elements, want the one the key names", len(got.Items))
+		}
+	}
+	requireMissing(t, d.Decode(&item{}, map[string][]string{"sku": {}}), "sku")
 }
 
 // An element's required keys are those its struct has as a destination: of
-// promoted fields, of the structs it holds, and of its slices, maps and files,
-// each provided by the keys that provide it there.
+// promoted fields, of the structs it holds and those structs themselves, and
+// of its slices, maps and files, each provided by the keys that provide it
+// there.
 func TestRequiredInSliceElementsMatchesDestination(t *testing.T) {
 	t.Parallel()
 
@@ -105,6 +116,9 @@ func TestRequiredInSliceElementsMatchesDestination(t *testing.T) {
 		Box struct {
 			Width int `schema:"width,required"`
 		} `schema:"box"`
+		Case struct {
+			Color string `schema:"color"`
+		} `schema:"case,required"`
 		Parts  []part                `schema:"parts,required"`
 		Tags   map[string]string     `schema:"tags,required"`
 		Manual *multipart.FileHeader `schema:"manual,required"`
@@ -121,16 +135,18 @@ func TestRequiredInSliceElementsMatchesDestination(t *testing.T) {
 		exact   bool
 		missing []string // in an element and in the destination, where "parts.1.name" is an element's too
 	}{
-		{name: "provided", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&token=t", file: "manual"},
-		{name: "provided in other spellings", pairs: "Maker.Country=x&BOX.WIDTH=1&Parts.00.Name=n&TAGS.k=v&TOKEN=t", file: "Manual"},
-		{name: "promoted field", pairs: "box.width=1&parts.0.name=n&tags.k=v&token=t", file: "manual", missing: []string{"Maker.country"}},
-		{name: "field of a struct", pairs: "country=x&parts.0.name=n&tags.k=v&token=t", file: "manual", missing: []string{"box.width"}},
-		{name: "slice", pairs: "country=x&box.width=1&tags.k=v&token=t", file: "manual", missing: []string{"parts"}},
-		{name: "element of the slice", pairs: "country=x&box.width=1&parts.0.name=n&parts.1=&tags.k=v&token=t", file: "manual", missing: []string{"parts.1.name"}},
-		{name: "map", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=&token=t", file: "manual", missing: []string{"tags"}},
-		{name: "file", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&token=t&manual=text", missing: []string{"manual"}},
-		{name: "exact names", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&token=t", file: "manual", exact: true},
-		{name: "exact names refuse other spellings", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&TOKEN=t", file: "manual", exact: true, missing: []string{"token"}},
+		{name: "provided", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&token=t&case.color=c", file: "manual"},
+		{name: "provided in other spellings", pairs: "Maker.Country=x&BOX.WIDTH=1&Parts.00.Name=n&TAGS.k=v&TOKEN=t&CASE.Color=c", file: "Manual"},
+		{name: "promoted field", pairs: "box.width=1&parts.0.name=n&tags.k=v&token=t&case.color=c", file: "manual", missing: []string{"Maker.country"}},
+		{name: "field of a struct", pairs: "country=x&parts.0.name=n&tags.k=v&token=t&case.color=c", file: "manual", missing: []string{"box.width"}},
+		{name: "struct", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&token=t", file: "manual", missing: []string{"case"}},
+		{name: "struct in another spelling", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&token=t&CASE.Color=c", file: "manual"},
+		{name: "slice", pairs: "country=x&box.width=1&tags.k=v&token=t&case.color=c", file: "manual", missing: []string{"parts"}},
+		{name: "element of the slice", pairs: "country=x&box.width=1&parts.0.name=n&parts.1=&tags.k=v&token=t&case.color=c", file: "manual", missing: []string{"parts.1.name"}},
+		{name: "map", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=&token=t&case.color=c", file: "manual", missing: []string{"tags"}},
+		{name: "file", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&token=t&case.color=c&manual=text", missing: []string{"manual"}},
+		{name: "exact names", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&token=t&case.color=c", file: "manual", exact: true},
+		{name: "exact names refuse other spellings", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&TOKEN=t&case.color=c", file: "manual", exact: true, missing: []string{"token"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -163,7 +179,7 @@ func TestRequiredInSliceElementsMatchesDestination(t *testing.T) {
 
 			// The same keys below an element, after one that provides all.
 			const prefix = "items.1."
-			keys, values = splitPairs("items.0.country=x&items.0.box.width=1&items.0.parts.0.name=n&items.0.tags.k=v&items.0.token=t&" +
+			keys, values = splitPairs("items.0.country=x&items.0.box.width=1&items.0.parts.0.name=n&items.0.tags.k=v&items.0.token=t&items.0.case.color=c&" +
 				prefix + strings.ReplaceAll(tc.pairs, "&", "&"+prefix))
 			files = map[string][]*multipart.FileHeader{"items.0.manual": manual}
 			if tc.file != "" {
@@ -200,7 +216,7 @@ func TestRequiredInSliceElementsMatchesDestination(t *testing.T) {
 // A required slice of an element's own struct would require an element of it
 // in turn, without end, so it is not required of an element, nor is one that
 // leads back to it through another struct's. The destination still requires
-// it.
+// it, and so does an element whose slice leads back to another struct only.
 func TestRequiredInSliceElementsLeadingBack(t *testing.T) {
 	t.Parallel()
 
@@ -215,12 +231,29 @@ func TestRequiredInSliceElementsLeadingBack(t *testing.T) {
 			Bs []b    `schema:"bs,required"`
 		} `schema:"as,required"`
 	}
+	// The links of a chain lead back to one another, not to the chain.
+	type link struct {
+		Name  string `schema:"name"`
+		Joins []struct {
+			Links []link `schema:"links,required"`
+		} `schema:"joins,required"`
+	}
+	type chains struct {
+		Chains []struct {
+			Name  string `schema:"name"`
+			Links []link `schema:"links,required"`
+		} `schema:"chains"`
+	}
 	d := NewDecoder()
 	for _, tc := range []struct {
 		dst     any
 		pairs   string
 		missing []string
 	}{
+		{dst: &chains{}, pairs: "chains.0.name=a", missing: []string{"chains.0.links"}},
+		{dst: &chains{}, pairs: "chains.0.name=a&chains.0.links.0.name=b"},
+		{dst: &chains{}, pairs: "chains.0.links.0.joins.0.links.0.name=c"},
+		{dst: &link{}, pairs: "name=a", missing: []string{"joins"}},
 		{dst: &tree{}, pairs: "name=a&kids.0.name=b"},
 		{dst: &tree{}, pairs: "name=a&kids.0.name=b&kids.0.kids.0.name=c"},
 		{dst: &tree{}, pairs: "name=a", missing: []string{"kids"}},
@@ -485,6 +518,12 @@ type madeOuter struct {
 	Rows []madeRow `schema:"rows"`
 }
 
+// madeDeep is more than a spent budget has room to allocate.
+type madeDeep struct {
+	Rows []madeRow `schema:"rows"`
+	Pad  [2 << 10]byte
+}
+
 type madeForm struct {
 	MadeEmb
 	*MadePtr
@@ -494,13 +533,15 @@ type madeForm struct {
 	Rows  []madeRow   `schema:"rows"`
 	Ptrs  []*madeRow  `schema:"ptrs"`
 	Outer []madeOuter `schema:"outer"`
+	Deep  []*madeDeep `schema:"deep"`
 }
 
 // An element's required keys are reported only if the element was made. A key
 // the budget refuses before it gets to its element says so itself, and names
-// no element that anything could be missing from: wherever the slice lies, and
-// whether it holds structs or pointers to them. The same key with room left
-// makes the element, whose missing key is then reported.
+// no element that anything could be missing from: wherever the slice lies,
+// also in an element that was not made itself, and whether it holds structs or
+// pointers to them. The same key with room left makes the element, whose
+// missing key is then reported.
 func TestRequiredInSliceElementsNeverMade(t *testing.T) {
 	t.Parallel()
 
@@ -517,6 +558,7 @@ func TestRequiredInSliceElementsNeverMade(t *testing.T) {
 		{"ptr.1000.qty", "MadePtr.ptr.1000.id"},
 		{"outer.0.rows.1000.qty", "outer.0.rows.1000.id"},
 		{"named.rows.1000.qty", "named.rows.1000.id"},
+		{"deep.0.rows.1000.qty", "deep.0.rows.1000.id"},
 	} {
 		// Made: its required key is missing.
 		requireMissing(t, d.Decode(&madeForm{}, map[string][]string{tc.key: {"1"}}), tc.missing)
@@ -533,6 +575,16 @@ func TestRequiredInSliceElementsNeverMade(t *testing.T) {
 		}
 	}
 
+	// What a call keeps of its elements counts before the first is recorded:
+	// with less left than that takes, though enough for the element and its
+	// record, the key is refused and nothing is made.
+	n = (maxAllocBytes - int(reflect.TypeFor[elementChecks]().Size())/2) / int(reflect.TypeFor[int64]().Size())
+	var f madeForm
+	err := d.DecodeValues(&f, []string{"nums", "rows.0.qty"}, []string{strings.Repeat("1,", n-1) + "1", "1"})
+	if want := (MultiError{"rows.0.qty": errAllocLimit}); !reflect.DeepEqual(err, want) || len(f.Nums) != n || len(f.Rows) != 0 {
+		t.Fatalf("rows.0.qty past the budget: got %.200v with %d numbers and %d elements, want %v", err, len(f.Nums), len(f.Rows), want)
+	}
+
 	// A nil pointer element that the budget left no room to allocate was not
 	// made either, though its slice has the length.
 	type big struct {
@@ -542,7 +594,7 @@ func TestRequiredInSliceElementsNeverMade(t *testing.T) {
 	var s struct {
 		Bigs []*big `schema:"bigs"`
 	}
-	err := d.Decode(&s, map[string][]string{"bigs.0.pad": {"1"}})
+	err = d.Decode(&s, map[string][]string{"bigs.0.pad": {"1"}})
 	var me MultiError
 	if !errors.As(err, &me) || len(me) != 1 || me["bigs.0.pad"] == nil || len(s.Bigs) != 1 || s.Bigs[0] != nil {
 		t.Fatalf("got %.200v with %d elements, want the key refused alone", err, len(s.Bigs))

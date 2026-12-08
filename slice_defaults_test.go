@@ -507,3 +507,82 @@ func BenchmarkSliceGapDefaultsDecode(b *testing.B) {
 		}
 	}
 }
+
+// A new element behind a pointer is allocated for its defaults, which counts
+// toward the budget: with no room left for it the key is refused and the
+// element stays nil, in a slice that the key grows as in one that the caller
+// made.
+func TestDefaultsInSliceElementsBehindPointersCountTowardBudget(t *testing.T) {
+	t.Parallel()
+	type row struct {
+		Name string `schema:"name"`
+		Size int    `schema:"size,default:7"`
+		Pad  [2 << 10]byte
+	}
+	type dst struct {
+		Nums []int64 `schema:"nums"`
+		Rows []*row  `schema:"rows"`
+	}
+	// One value that leaves about a kilobyte of the budget: room for the
+	// slice, not for an element.
+	n := (maxAllocBytes - 1024) / int(reflect.TypeFor[int64]().Size())
+	keys, values := []string{"nums", "rows.0.name"}, []string{strings.Repeat("1,", n-1) + "1", "a"}
+	d := NewDecoder()
+	for _, made := range []int{0, 1} {
+		s := dst{Rows: make([]*row, made)}
+		err := d.DecodeValues(&s, keys, values)
+		if want := (MultiError{"rows.0.name": errAllocLimit}); !reflect.DeepEqual(err, want) || len(s.Nums) != n || len(s.Rows) != 1 || s.Rows[0] != nil {
+			t.Fatalf("%d made, past the budget: got %.200v and %d elements, want %v and a nil element", made, err, len(s.Rows), want)
+		}
+		// With room left, the element is made and takes its default.
+		s = dst{Rows: make([]*row, made)}
+		if err := d.DecodeValues(&s, keys[1:], values[1:]); err != nil || len(s.Rows) != 1 || s.Rows[0] == nil || s.Rows[0].Name != "a" || s.Rows[0].Size != 7 {
+			t.Fatalf("%d made: got %v and %+v, want the element with its default", made, err, s.Rows)
+		}
+	}
+}
+
+// A default of a named float type is set wherever its field lies: in the
+// destination, in a new element, behind an embedded pointer and behind a
+// pointer of its own.
+func TestDefaultsOfNamedFloats(t *testing.T) {
+	t.Parallel()
+	type Ratio float32
+	type Scale float64
+	type Rates struct {
+		Tax Ratio `schema:"tax,default:0.25"`
+	}
+	type line struct {
+		*Rates
+		Share Ratio  `schema:"share,default:0.5"`
+		Zoom  Scale  `schema:"zoom,default:1.5"`
+		Cut   *Ratio `schema:"cut,default:0.75"`
+		Qty   int    `schema:"qty"`
+	}
+	type form struct {
+		Lines []line  `schema:"lines"`
+		Ptrs  []*line `schema:"ptrs"`
+	}
+	check := func(name string, l *line) {
+		t.Helper()
+		if l == nil || l.Rates == nil || l.Tax != 0.25 || l.Share != 0.5 || l.Zoom != 1.5 || l.Cut == nil || *l.Cut != 0.75 {
+			t.Fatalf("%s: got %+v, want its defaults", name, l)
+		}
+	}
+	d := NewDecoder()
+	var l line
+	if err := d.Decode(&l, map[string][]string{"qty": {"1"}}); err != nil {
+		t.Fatal(err)
+	}
+	check("destination", &l)
+	var f form
+	if err := d.Decode(&f, map[string][]string{"lines.1.qty": {"1"}, "ptrs.0.qty": {"1"}}); err != nil {
+		t.Fatal(err)
+	}
+	check("lines.0", &f.Lines[0])
+	check("lines.1", &f.Lines[1])
+	check("ptrs.0", f.Ptrs[0])
+	if f.Lines[0].Cut == f.Lines[1].Cut || f.Lines[0].Rates == f.Lines[1].Rates {
+		t.Fatal("two elements share a pointer")
+	}
+}
