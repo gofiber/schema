@@ -76,7 +76,9 @@ Non-supported types are simply ignored, however custom types can be registered
 to be converted. A converter registered with RegisterConverter reports a value
 it cannot convert by returning an invalid reflect.Value, which gives the
 ConversionError no reason; one registered with RegisterConverterE returns an
-error instead, which the ConversionError keeps as its Err.
+error instead, which the ConversionError keeps as its Err. A registered
+converter takes priority over the type's TextUnmarshaler implementation, for a
+single value and for each element of a slice alike.
 
 To fill nested structs, keys must use a dotted notation as the "path" for the
 field. So for example, to fill the struct Person below:

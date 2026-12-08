@@ -104,7 +104,7 @@ decoder.RegisterConverterE(Level(0), func(s string) (reflect.Value, error) {
 // schema: error converting value for "level". Details: level: strconv.Atoi: parsing "high": invalid syntax
 ```
 
-A type has at most one converter: registering one of either kind replaces the other.
+A type has at most one converter: registering one of either kind replaces the other. A registered converter takes priority over the type's `encoding.TextUnmarshaler` implementation, for a single value and for each element of a slice alike.
 
 A struct type with a converter or an `encoding.TextUnmarshaler` implementation is decoded as a whole from its field's own key, and so is a multipart file field: a key below one, such as `link.host` or `avatar.filename`, is an unknown key. A `*multipart.FileHeader` field takes the first file of its key, as `FormFile` does, and a slice of them takes all. In a slice field, a struct with a converter or an `encoding.TextUnmarshaler` implementation, or an array of structs that unmarshals itself, is decoded from the key naming its index, such as `emails.0`, while a slice of any other type that unmarshals itself, such as `[]net.IP`, is decoded from the field's own key, an element per value. A slice type with a converter or an `encoding.TextUnmarshaler` implementation of its own is decoded as a whole from the field's own key too, even a slice of structs: a key below one, such as `recipients.0.address`, is an unknown key.
 

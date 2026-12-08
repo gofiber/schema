@@ -2417,6 +2417,107 @@ func TestRegisterConverterOverridesTextUnmarshaler(t *testing.T) {
 	}
 }
 
+// fromText unmarshals any text and marks the value as its own, so a test can
+// tell it from what a registered converter returns.
+type fromText string
+
+func (f *fromText) UnmarshalText(text []byte) error {
+	*f = fromText("text " + string(text))
+	return nil
+}
+
+// fromTextStruct is fromText as a struct.
+type fromTextStruct struct{ V string }
+
+func (f *fromTextStruct) UnmarshalText(text []byte) error {
+	f.V = "text " + string(text)
+	return nil
+}
+
+// A registered converter overrides the type's encoding.TextUnmarshaler for the
+// elements of a slice as it does for a single value: a value the converter
+// refuses fails its key and an element is what the converter returns, whether
+// the slice is a field, behind a pointer or a map value, and whether it holds
+// values or pointers.
+func TestRegisterConverterOverridesTextUnmarshalerInSlices(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		One      fromText                     `schema:"one"`
+		Ptr      *fromText                    `schema:"ptr"`
+		Map      map[string]fromText          `schema:"map"`
+		List     []fromText                   `schema:"list"`
+		Ptrs     []*fromText                  `schema:"ptrs"`
+		PList    *[]fromText                  `schema:"plist"`
+		PPtrs    *[]*fromText                 `schema:"pptrs"`
+		Lists    map[string][]fromText        `schema:"lists"`
+		PLists   map[string][]*fromText       `schema:"plists"`
+		Structs  []fromTextStruct             `schema:"structs"`
+		SLists   map[string][]fromTextStruct  `schema:"slists"`
+		SPLists  map[string][]*fromTextStruct `schema:"splists"`
+		SPtrList map[string]*[]fromTextStruct `schema:"sptrlist"`
+	}
+	errRefused := errors.New("refused")
+	d := NewDecoder()
+	d.RegisterConverterE(fromText(""), func(s string) (reflect.Value, error) {
+		if s == "bad" {
+			return reflect.Value{}, errRefused
+		}
+		return reflect.ValueOf(fromText("conv " + s)), nil
+	})
+	d.RegisterConverterE(fromTextStruct{}, func(s string) (reflect.Value, error) {
+		if s == "bad" {
+			return reflect.Value{}, errRefused
+		}
+		return reflect.ValueOf(fromTextStruct{V: "conv " + s}), nil
+	})
+	keys := []string{
+		"one", "ptr", "map.k", "list", "ptrs", "plist", "pptrs", "lists.k", "plists.k",
+		"structs.0", "slists.k", "splists.k", "sptrlist.k",
+	}
+	for _, key := range keys {
+		// The refused value comes last, as a single value takes the last one.
+		values := []string{"ok", "bad"}
+		for name, err := range map[string]error{
+			"Decode":       d.Decode(new(S), map[string][]string{key: values}),
+			"DecodeValues": d.DecodeValues(new(S), []string{key, key}, values),
+		} {
+			var me MultiError
+			if !errors.As(err, &me) || !errors.Is(me[key], errRefused) {
+				t.Errorf("%s, %s: got %v, want the converter's error", name, key, err)
+			}
+		}
+	}
+
+	src := make(map[string][]string, len(keys))
+	for _, key := range keys {
+		src[key] = []string{"ok"}
+	}
+	var s S
+	if err := d.Decode(&s, src); err != nil {
+		t.Fatal(err)
+	}
+	one, st := fromText("conv ok"), fromTextStruct{V: "conv ok"}
+	want := S{
+		One:      one,
+		Ptr:      &one,
+		Map:      map[string]fromText{"k": one},
+		List:     []fromText{one},
+		Ptrs:     []*fromText{&one},
+		PList:    &[]fromText{one},
+		PPtrs:    &[]*fromText{&one},
+		Lists:    map[string][]fromText{"k": {one}},
+		PLists:   map[string][]*fromText{"k": {&one}},
+		Structs:  []fromTextStruct{st},
+		SLists:   map[string][]fromTextStruct{"k": {st}},
+		SPLists:  map[string][]*fromTextStruct{"k": {&st}},
+		SPtrList: map[string]*[]fromTextStruct{"k": {st}},
+	}
+	if !reflect.DeepEqual(s, want) {
+		t.Errorf("got %+v, want every value from the converter", s)
+	}
+}
+
 type S20E string
 
 func (e *S20E) UnmarshalText(text []byte) error {
@@ -8425,7 +8526,7 @@ func TestDecodeUnmarshalerSliceDoesNotReuseTheOldArray(t *testing.T) {
 }
 
 // bigUnmarshaler is large enough that sizing a slice of them by the client's
-// value count would reserve memory; tests register a converter for it, never called.
+// value count would reserve memory.
 type bigUnmarshaler [64 << 10]byte
 
 func (b *bigUnmarshaler) UnmarshalText(text []byte) error {
@@ -8449,7 +8550,6 @@ func TestDecodeUnmarshalerSliceClaimsWhatItAccepts(t *testing.T) {
 		invalid[i] = "bad"
 	}
 	d := NewDecoder()
-	d.RegisterConverter(bigUnmarshaler{}, func(string) reflect.Value { return reflect.Value{} })
 	for _, tc := range []struct {
 		name    string
 		values  []string
@@ -8515,7 +8615,6 @@ func TestDecodeCountsUnmarshalerSlices(t *testing.T) {
 		}
 		d := NewDecoder()
 		d.ZeroEmpty(tc.zeroEmpty)
-		d.RegisterConverter(bigUnmarshaler{}, func(string) reflect.Value { return reflect.Value{} })
 		var s S
 		if err := d.Decode(&s, map[string][]string{"big": values(fit)}); err != nil {
 			t.Fatalf("%s, %d accepted: %v", tc.name, fit, err)
@@ -8603,7 +8702,6 @@ func TestDecodeCountsBoxedSlices(t *testing.T) {
 		}
 		d := NewDecoder()
 		d.ZeroEmpty(tt.zeroEmpty)
-		d.RegisterConverter(chunkUnmarshaler{}, func(string) reflect.Value { return reflect.Value{} })
 		d.RegisterConverter(convECustom(0), func(s string) reflect.Value {
 			n, err := strconv.Atoi(s)
 			if err != nil {
@@ -8696,7 +8794,6 @@ func TestDecodeUnmarshalerSliceGrows(t *testing.T) {
 		{"only the empty value", true, []string{""}, "\x00"},
 	} {
 		d := NewDecoder()
-		d.RegisterConverter(chunkUnmarshaler{}, func(string) reflect.Value { return reflect.Value{} })
 		d.ZeroEmpty(tc.zeroEmpty)
 		var s S
 		if err := d.Decode(&s, map[string][]string{"c": tc.in}); err != nil {
@@ -8724,7 +8821,6 @@ func TestDecodeUnmarshalerSliceZeroSizeElements(t *testing.T) {
 		N []nothing `schema:"n"`
 	}
 	d := NewDecoder()
-	d.RegisterConverter(nothing{}, func(string) reflect.Value { return reflect.Value{} })
 	if err := d.Decode(&s, map[string][]string{"n": {"x", "", "y", "z"}}); err != nil {
 		t.Fatal(err)
 	}

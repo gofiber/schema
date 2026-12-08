@@ -1435,6 +1435,9 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 		var conv valueConverter
 		if customConv != nil {
 			conv = *customConv
+			// A registered converter takes priority over the element's
+			// encoding.TextUnmarshaler, as it does for a single value below.
+			m.IsValid = false
 		} else if builtin := getBuiltinConverter(elemT.Kind()); builtin != nil {
 			conv.plain = builtin
 		} else if !m.IsValid {
