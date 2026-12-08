@@ -680,7 +680,7 @@ func (c *cache) get(t reflect.Type) *structInfo {
 	if c.gen.Load() == gen {
 		e := c.publish(&cacheEntry{info: info, typ: t, addr: addr, gen: gen})
 		claimSlot(slot, cur, slot2, cur2, e)
-		return e.info
+		info = e.info // the build that won, if another call stored its own first
 	}
 	// If the configuration changed while building, serve the result once
 	// without caching it (or with a stale tag that hit-validation ignores);
@@ -1569,13 +1569,10 @@ func buildRequiredIndex(info *structInfo) {
 // addRequiredOwner adds group gi, reached by path, to index[key], once per
 // field type and path: several fields of a group can reach the same key.
 func addRequiredOwner(index map[string][]requiredPrefix, key, path string, gi int, typ reflect.Type) {
-	owners := index[key]
-	for _, o := range owners {
-		if o.group == gi && o.typ == typ && o.path == path {
-			return
-		}
+	owner := requiredPrefix{group: gi, typ: typ, path: path}
+	if owners := index[key]; !slices.Contains(owners, owner) {
+		index[key] = append(owners, owner)
 	}
-	index[key] = append(owners, requiredPrefix{group: gi, typ: typ, path: path})
 }
 
 // keyReaches reports whether key reaches what path, equal to the start of key but

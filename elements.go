@@ -523,14 +523,17 @@ func ownField(info *structInfo, x int) *fieldInfo {
 	return nil
 }
 
-// uvarint is binary.Uvarint for a string that starts with a valid varint.
+// uvarint is binary.Uvarint for a string that starts with a varint: it returns
+// the value and the number of bytes read.
 func uvarint(s string) (uint64, int) {
 	var x uint64
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x80 {
-			return x | uint64(s[i])<<(7*i), i + 1
-		}
+	i := 0
+	for ; i < len(s) && s[i] >= 0x80; i++ {
 		x |= uint64(s[i]&0x7f) << (7 * i)
 	}
-	return x, len(s)
+	if i < len(s) { // the last byte, which has no high bit
+		x |= uint64(s[i]) << (7 * i)
+		i++
+	}
+	return x, i
 }
