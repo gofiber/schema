@@ -367,3 +367,44 @@ func TestRequiredInSliceElementsOfWideStructs(t *testing.T) {
 		requireMissing(t, err, "items.500.code")
 	}
 }
+
+// A slice promoted from an embedded struct, or through an embedded pointer, is
+// one slice whichever spelling names it, and errors name its elements through
+// the embedded struct, as the destination's required keys name promoted fields.
+func TestRequiredInPromotedSliceElements(t *testing.T) {
+	t.Parallel()
+
+	type item struct {
+		SKU string `schema:"sku,required"`
+		Qty int    `schema:"qty"`
+	}
+	type Extras struct {
+		Items []item `schema:"items"`
+	}
+	type Ptr struct {
+		Others []item `schema:"others"`
+	}
+	type order struct {
+		Extras
+		*Ptr
+	}
+	d := NewDecoder()
+	for _, tc := range []struct {
+		pairs   string
+		missing []string
+	}{
+		{pairs: "items.0.qty=1&Extras.items.0.sku=a"},
+		{pairs: "items.0.qty=1&EXTRAS.ITEMS.01.QTY=2", missing: []string{"Extras.items.0.sku", "Extras.items.1.sku"}},
+		{pairs: "others.0.qty=1&Ptr.others.0.sku=a"},
+		{pairs: "Ptr.others.2.qty=1&items.0.sku=a", missing: []string{"Ptr.others.2.sku"}},
+	} {
+		keys, values := splitPairs(tc.pairs)
+		for _, err := range []error{d.Decode(&order{}, pairsMap(keys, values)), d.DecodeValues(&order{}, keys, values)} {
+			if len(tc.missing) > 0 {
+				requireMissing(t, err, tc.missing...)
+			} else if err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.pairs, err)
+			}
+		}
+	}
+}
