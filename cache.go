@@ -1293,6 +1293,9 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 		defaultValue:     options.getDefaultOptionValue(),
 	}
 	f.whole = f.isMultipart || isStruct && (elemU.IsValid || c.converter(ft) != nil)
+	if f.takesIndex() && !f.whole && elemT.Kind() == reflect.Struct {
+		f.elemStruct = elemT
+	}
 	f.resolveDefault()
 	return f
 }
@@ -1396,6 +1399,11 @@ type structInfo struct {
 	defaults defaultsPlan
 	// pointed caches pointedTypes for a walk that starts at this struct.
 	pointed atomic.Pointer[pointedSet]
+	// asElement caches elementPlan, the struct as a slice element.
+	asElement atomic.Pointer[elementPlan]
+	// elementsChecked caches checksElements: 0 until asked, then 1 for no
+	// and 2 for yes.
+	elementsChecked atomic.Int32
 	// needsDefaultsWalk reports whether the setDefaults walk can have any
 	// effect on this struct tree: it is set when a default tag option or an
 	// anonymous embedded pointer field (which the walk allocates) exists
@@ -1698,6 +1706,9 @@ type fieldInfo struct {
 	// isSliceOfStructs indicates if the field type is a slice of structs, other
 	// than one its own converter fills as a whole.
 	isSliceOfStructs bool
+	// elemStruct is the struct of the elements of a slice of structs that keys
+	// name by index and go on below, nil for any other field.
+	elemStruct reflect.Type
 	// isAnonymous indicates whether the field is embedded in the struct, and
 	// expanded as such: an embedded pointer leading back to the struct is a
 	// named field instead (see leadsBack).

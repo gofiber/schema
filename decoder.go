@@ -311,6 +311,9 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		errs = mergeErrors(errs, d.setDefaults(rootInfo, v, &w, src, "", "", 0))
 	}
 	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
+	if grow.elems != nil {
+		errs = grow.elems.missing(d.cache, rootInfo, errs, &grow)
+	}
 	if len(errs) > 0 {
 		return errs
 	}
@@ -339,11 +342,18 @@ func (d *Decoder) decodeKey(
 				pending = markProvidedByNestedKey(d.cache, true, rootInfo, path, i+1, values, satisfied, pending)
 			}
 		}
-		var filesSlice []*multipart.FileHeader
-		if files != nil {
-			filesSlice = files[path]
+		// Only a path through an index, which names an element, has more than one part.
+		if len(parts) > 1 && d.cache.checksElements(rootInfo) {
+			err = grow.markElements(d.cache, parts, values, d.zeroEmpty)
 		}
-		if err = d.decode(v, path, parts, values, filesSlice, grow, false); err != nil {
+		if err == nil {
+			var filesSlice []*multipart.FileHeader
+			if files != nil {
+				filesSlice = files[path]
+			}
+			err = d.decode(v, path, parts, values, filesSlice, grow, false)
+		}
+		if err != nil {
 			errs = appendError(errs, path, err)
 		}
 		// A key that names no field is by far the most common failure, and
@@ -1246,6 +1256,9 @@ func walkIndexChain(v reflect.Value, chain []int, grow *growTracker) (reflect.Va
 // growTracker counts what a Decode call allocates toward maxAllocBytes and lets the
 // first eight arrays it grows at a key's first index grow geometrically.
 type growTracker struct {
+	// elems holds the required state of the slice elements the keys name,
+	// see markElements.
+	elems  *elementChecks
 	arrays [8]unsafe.Pointer
 	n      int
 	used   int
