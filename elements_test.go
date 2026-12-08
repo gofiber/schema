@@ -591,3 +591,65 @@ func TestRequiredInSliceElementsIdentity(t *testing.T) {
 		t.Errorf("got %q, want the Go name of a field the metadata leaves out", got)
 	}
 }
+
+// A key that ends at an element, with an empty value, sets nothing, with or
+// without ZeroEmpty. It names the element, so the element's required keys are
+// checked, and it leaves what other keys put there, so a required key that was
+// provided stays provided, whichever of the two comes first.
+func TestRequiredInSliceElementsBareKey(t *testing.T) {
+	t.Parallel()
+
+	type Dims struct {
+		Weight int `schema:"weight"`
+	}
+	type line struct {
+		*Dims
+		SKU string `schema:"sku,required"`
+		Qty int    `schema:"qty,default:1"`
+	}
+	type inner struct {
+		ID  string `schema:"id,required"`
+		Qty int    `schema:"qty"`
+	}
+	type outer struct {
+		Rows []inner `schema:"rows"`
+	}
+	type form struct {
+		Lines []line  `schema:"lines"`
+		Ptrs  []*line `schema:"ptrs"`
+		Outer []outer `schema:"outer"`
+	}
+	for _, zeroEmpty := range []bool{false, true} {
+		d := NewDecoder()
+		d.ZeroEmpty(zeroEmpty)
+		for _, pairs := range []string{"lines.0.sku=A&lines.0=", "lines.0=&lines.0.sku=A", "ptrs.0.sku=A&ptrs.0=", "ptrs.0=&ptrs.0.sku=A"} {
+			keys, values := splitPairs(pairs)
+			var f form
+			if err := d.DecodeValues(&f, keys, values); err != nil {
+				t.Fatalf("ZeroEmpty %v, %s: %v", zeroEmpty, pairs, err)
+			}
+			l := f.Ptrs
+			if len(f.Lines) > 0 {
+				l = []*line{&f.Lines[0]}
+			}
+			if len(l) != 1 || l[0] == nil || l[0].SKU != "A" || l[0].Qty != 1 || l[0].Dims == nil {
+				t.Fatalf("ZeroEmpty %v, %s: got %+v, want the element as the other key left it", zeroEmpty, pairs, l)
+			}
+		}
+
+		// Alone it makes the element, with its defaults, and nothing provides the required key.
+		var f form
+		requireMissing(t, d.DecodeValues(&f, []string{"lines.0"}, []string{""}), "lines.0.sku")
+		if len(f.Lines) != 1 || f.Lines[0].Qty != 1 || f.Lines[0].Dims == nil {
+			t.Fatalf("ZeroEmpty %v: got %+v, want the element with its defaults", zeroEmpty, f.Lines)
+		}
+
+		// One below an element named so stays where it is, with what it is missing.
+		f = form{}
+		keys, values := splitPairs("outer.0.rows.1.qty=1&outer.0=")
+		requireMissing(t, d.DecodeValues(&f, keys, values), "outer.0.rows.1.id")
+		if len(f.Outer) != 1 || len(f.Outer[0].Rows) != 2 || f.Outer[0].Rows[1].Qty != 1 {
+			t.Fatalf("ZeroEmpty %v: got %+v, want the inner element kept", zeroEmpty, f.Outer)
+		}
+	}
+}
