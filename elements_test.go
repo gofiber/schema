@@ -408,3 +408,62 @@ func TestRequiredInPromotedSliceElements(t *testing.T) {
 		}
 	}
 }
+
+// A key whose index decode refuses, past MaxSize, names no element, so it
+// reports its index alone and no required field of an element it never made.
+func TestRequiredInSliceElementsPastMaxSize(t *testing.T) {
+	t.Parallel()
+	type line struct {
+		Sku string `schema:"sku,required"`
+		Qty int    `schema:"qty"`
+	}
+	type order struct {
+		Lines []line `schema:"lines"`
+	}
+	d := NewDecoder()
+	d.MaxSize(5)
+	var o order
+	err := d.Decode(&o, map[string][]string{"lines.50.qty": {"1"}})
+	var errs MultiError
+	if !errors.As(err, &errs) || len(errs) != 1 || errs["lines.50.qty"] == nil {
+		t.Fatalf("got %v, want the index error of lines.50.qty alone", err)
+	}
+}
+
+// What the defaults walk allocates counts toward the budget that the required
+// keys reported missing for slice elements may take. After a walk the budget
+// refused there is no room left for them, so the call returns the walk's error
+// alone.
+func TestRequiredInSliceElementsCountAfterDefaultsWalk(t *testing.T) {
+	t.Parallel()
+	type item struct {
+		SKU string `schema:"sku,required"`
+		Qty int    `schema:"qty"`
+	}
+	type node struct {
+		L, R  *node
+		Name  string
+		Tags  []string `schema:"tags,default:a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z"`
+		Items []item   `schema:"items"`
+	}
+	// Each key makes one node more, and the walk a slice of 26 strings in each:
+	// twice as many nodes as the budget has room to default.
+	tags := 26 * int(reflect.TypeFor[string]().Size())
+	n := 2 * maxAllocBytes / (tags + int(reflect.TypeFor[node]().Size()))
+	keys, values := make([]string, 0, n+1), make([]string, 0, n+1)
+	keys, values = append(keys, "items.0.qty"), append(values, "1")
+	for i := range n {
+		var key []byte
+		for j := i + 2; j > 1; j >>= 1 {
+			key = append(key, "lr"[j&1], '.')
+		}
+		keys, values = append(keys, string(key)+"name"), append(values, "x")
+	}
+	err := NewDecoder().DecodeValues(&node{}, keys, values)
+	if want := (MultiError{"default-Tags": errAllocLimit}); !reflect.DeepEqual(err, want) {
+		t.Fatalf("got %v, want %v", err, want)
+	}
+
+	// With room left, the element's missing key is reported.
+	requireMissing(t, NewDecoder().DecodeValues(&node{}, keys[:1], values[:1]), "items.0.sku")
+}

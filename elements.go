@@ -204,13 +204,18 @@ const (
 // markElements settles, by values, the required checks of the elements that
 // the key parsePathInfo resolved to parts names, in *elems, made for the first
 // such key. A key that cannot be recorded, as the budget is spent, is refused.
+// An index past maxSize, which decode refuses, names no element, so the
+// elements from there on are not recorded.
 // The state is kept beside grow, not in it: what is kept in grow would be
 // taken to go to the heap with the records, and grow with it.
-func markElements(c *cache, elems **elementChecks, grow *growTracker, parts []pathPart, values []string, zeroEmpty bool) error {
+func markElements(c *cache, elems **elementChecks, grow *growTracker, parts []pathPart, values []string, zeroEmpty bool, maxSize int) error {
 	var buf [32]byte
 	id := buf[:0]
 	for i := 0; i < len(parts)-1; i++ {
 		p := &parts[i]
+		if p.index > maxSize {
+			return nil
+		}
 		id = appendElementID(id, p)
 		if p.field.elemStruct == nil {
 			return nil // an element decoded whole, or an array: no key goes below it

@@ -1736,12 +1736,6 @@ type defaultStep struct {
 	in    int // the one of defaultsPlan.structs holding the field, or -1
 }
 
-// fieldDefault is what setDefaults assigns for a field's default option:
-// val for a scalar field (converted to the field type) or a pointer field
-// (converted to the pointee type), and slice, a template a slice field's
-// default is copied from. An element that failed to convert leaves the
-// template short and sets err, which is reported each time the default
-// applies. A kind that takes no default leaves all three unset.
 // The values of fieldInfo.elemDefaults.
 const (
 	elemDefaultsNone      = iota // nothing to default in an element
@@ -1749,6 +1743,13 @@ const (
 	elemDefaultsByPointer        // pointer elements to default as they are allocated
 )
 
+// fieldDefault is what setDefaults assigns for a field's default option:
+// val for a scalar field (converted to the field type) or a pointer field
+// (converted to the pointee type), and slice, a template a slice field's
+// default is copied from. An element that failed to convert leaves the
+// template short and sets err, which is reported each time the default
+// applies. A kind that takes no default leaves val and slice unset and sets
+// unsupported.
 type fieldDefault struct {
 	val   reflect.Value
 	slice reflect.Value

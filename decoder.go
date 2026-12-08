@@ -316,6 +316,9 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		w.walked[0] = structAt(reflect.ValueOf(dst).UnsafePointer(), t)
 		grow.provided.settle()
 		errs = mergeErrors(errs, d.setDefaults(rootInfo, v, &w, grow.provided))
+		// What the walk allocated counts toward what the element errors
+		// below may take.
+		grow.used = w.grow.used
 	}
 	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
 	if elems != nil {
@@ -352,7 +355,7 @@ func (d *Decoder) decodeKey(
 		}
 		// Only a path through an index, which names an element, has more than one part.
 		if len(parts) > 1 && d.cache.checksElements(rootInfo) {
-			err = markElements(d.cache, elems, grow, parts, values, d.zeroEmpty)
+			err = markElements(d.cache, elems, grow, parts, values, d.zeroEmpty, d.maxSize)
 		}
 		if err == nil {
 			var filesSlice []*multipart.FileHeader
