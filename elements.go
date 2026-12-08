@@ -241,7 +241,9 @@ func markElements(c *cache, elems **elementChecks, grow *growTracker, parts []pa
 		if err != nil {
 			return err
 		}
-		e.settle(st, plan, &parts[i+1], i+2 == len(parts), values, zeroEmpty)
+		// By the plan the element was recorded with, which sized its words: a
+		// decoder reconfigured while the call runs can hand out another.
+		e.settle(st, e.plans[st.plan], &parts[i+1], i+2 == len(parts), values, zeroEmpty)
 	}
 	return nil
 }
@@ -404,11 +406,15 @@ func hopsStartWith(hops []pathHop, chain []int) (starts, whole bool) {
 	return i == len(chain), i == len(chain)
 }
 
-// missing adds to errs the checks of each element that no key provided, under
-// the element's name and the check's key, as "lines.0.sku". An element can
-// miss every check its struct has, so these errors count toward the budget
-// too: past it the rest are left out, though never all of them.
-func (e *elementChecks) missing(c *cache, root *structInfo, errs MultiError, grow *growTracker) MultiError {
+// missing adds to errs the checks of each element of dst, the destination,
+// that no key provided, under the element's name and the check's key, as
+// "lines.0.sku". An element can miss every check its struct has, so these
+// errors count toward the budget too: past it the rest are left out, which
+// leaves the call with an error all the same, as the first one is never left
+// out. An element that was never made is passed over: the key that named it
+// was refused before it got there, as one past the budget is, and says so
+// itself.
+func (e *elementChecks) missing(c *cache, root *structInfo, dst reflect.Value, errs MultiError, grow *growTracker) MultiError {
 	for i := range e.elems {
 		st := &e.elems[i]
 		plan := e.plans[st.plan]
@@ -418,6 +424,9 @@ func (e *elementChecks) missing(c *cache, root *structInfo, errs MultiError, gro
 				continue
 			}
 			if name == "" {
+				if !elementMade(dst, e.idOf(i)) {
+					break
+				}
 				name = elementName(c, root, e.idOf(i))
 			}
 			key := name + "." + plan.checks[bit].key
@@ -430,38 +439,80 @@ func (e *elementChecks) missing(c *cache, root *structInfo, errs MultiError, gro
 	return errs
 }
 
-// elementName returns the name of the element whose identity, built from
-// info, is id, as errors give it: the alias of each field on the way from
-// info, through its embedded structs, and each index unpadded, so that
-// every spelling of a key names an element alike, as the destination's
-// required keys name promoted fields through their embedded structs.
-func elementName(c *cache, info *structInfo, id string) string {
-	b := make([]byte, 0, 2*len(id)+8)
+// elementMade reports whether the element whose identity is id lies in dst,
+// the destination. Only what shows that it does not says so, a nil pointer or
+// a slice too short on the way to it: anything else, also what an identity
+// should never lead to, leaves the element to be reported, as an element
+// passed over is one whose required keys go unchecked.
+func elementMade(dst reflect.Value, id string) bool {
+	v := dst
 	for i := 0; i < len(id); {
-		if id[i] == 0 { // an index, of the field named last
+		if v.Kind() == reflect.Pointer { // to a slice, to an element, or a struct's
+			if v.IsNil() {
+				return false
+			}
+			v = v.Elem()
+		}
+		if id[i] == 0 { // an index, into the slice the field named last holds
 			index, n := uvarint(id[i+1:])
-			b = strconv.AppendUint(append(b, '.'), index, 10)
 			i += 1 + n
+			if v.Kind() != reflect.Slice {
+				return true
+			}
+			if uint64(v.Len()) <= index {
+				return false
+			}
+			v = v.Index(int(index))
 			continue
 		}
 		x, n := uvarint(id[i:])
 		i += n
-		f := ownField(info, int(x-1))
+		if v.Kind() != reflect.Struct || x == 0 || x > uint64(v.NumField()) {
+			return true
+		}
+		v = v.Field(int(x - 1))
+	}
+	return v.Kind() != reflect.Pointer || !v.IsNil()
+}
+
+// elementName returns the name of the element whose identity, built from
+// info's struct, is id, as errors give it: the alias of each field on the way,
+// through its embedded structs, and each index unpadded, so that every
+// spelling of a key names an element alike, as the destination's required keys
+// name promoted fields through their embedded structs. The way is read from
+// the types, which an identity always fits; a field the metadata does not
+// hold, as after the decoder was reconfigured while the call ran, is named as
+// Go names it.
+func elementName(c *cache, info *structInfo, id string) string {
+	b := make([]byte, 0, 2*len(id)+8)
+	t := info.typ
+	for i := 0; i < len(id); {
+		if id[i] == 0 { // an index, into the slice the field named last holds
+			index, n := uvarint(id[i+1:])
+			b = strconv.AppendUint(append(b, '.'), index, 10)
+			i += 1 + n
+			t = indirectType(t).Elem() // the element, or the pointer to it
+			continue
+		}
+		x, n := uvarint(id[i:])
+		i += n
+		t = indirectType(t) // through a pointer element, a named pointer or an embedded one
+		field := t.Field(int(x - 1))
+		name := field.Name
+		if f := ownField(c.get(t), int(x-1)); f != nil {
+			name = f.alias
+		}
 		if len(b) > 0 {
 			b = append(b, '.')
 		}
-		b = append(b, f.alias...)
-		if f.elemStruct != nil {
-			info = c.get(f.elemStruct)
-		} else if t := indirectType(f.typ); t.Kind() == reflect.Struct {
-			info = c.get(t)
-		}
+		b = append(b, name...)
+		t = field.Type
 	}
 	return string(b)
 }
 
 // ownField returns the field of info's own struct at index x, not one promoted
-// from an embedded struct.
+// from an embedded struct, or nil if the metadata holds none.
 func ownField(info *structInfo, x int) *fieldInfo {
 	for _, f := range info.fields {
 		if len(f.index) == 1 && f.index[0] == x {

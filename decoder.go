@@ -322,7 +322,7 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 	}
 	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
 	if elems != nil {
-		errs = elems.missing(d.cache, rootInfo, errs, &grow)
+		errs = elems.missing(d.cache, rootInfo, v, errs, &grow)
 	}
 	if len(errs) > 0 {
 		return errs

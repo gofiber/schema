@@ -467,3 +467,127 @@ func TestRequiredInSliceElementsCountAfterDefaultsWalk(t *testing.T) {
 	// With room left, the element's missing key is reported.
 	requireMissing(t, NewDecoder().DecodeValues(&node{}, keys[:1], values[:1]), "items.0.sku")
 }
+
+type madeRow struct {
+	ID  string `schema:"id,required"`
+	Qty int    `schema:"qty"`
+}
+
+type MadeEmb struct {
+	Emb []madeRow `schema:"emb"`
+}
+
+type MadePtr struct {
+	Ptr []madeRow `schema:"ptr"`
+}
+
+type madeOuter struct {
+	Rows []madeRow `schema:"rows"`
+}
+
+type madeForm struct {
+	MadeEmb
+	*MadePtr
+	PRows *[]madeRow  `schema:"prows"`
+	Named *madeOuter  `schema:"named"`
+	Nums  []int64     `schema:"nums"`
+	Rows  []madeRow   `schema:"rows"`
+	Ptrs  []*madeRow  `schema:"ptrs"`
+	Outer []madeOuter `schema:"outer"`
+}
+
+// An element's required keys are reported only if the element was made. A key
+// the budget refuses before it gets to its element says so itself, and names
+// no element that anything could be missing from: wherever the slice lies, and
+// whether it holds structs or pointers to them. The same key with room left
+// makes the element, whose missing key is then reported.
+func TestRequiredInSliceElementsNeverMade(t *testing.T) {
+	t.Parallel()
+
+	// One value that leaves about a kilobyte of the budget: room for what a
+	// key records and for a pointer on its way, not for a thousand elements.
+	n := (maxAllocBytes - 1024) / int(reflect.TypeFor[int64]().Size())
+	filler := strings.Repeat("1,", n-1) + "1"
+	d := NewDecoder()
+	for _, tc := range []struct{ key, missing string }{
+		{"rows.1000.qty", "rows.1000.id"},
+		{"ptrs.1000.qty", "ptrs.1000.id"},
+		{"prows.1000.qty", "prows.1000.id"},
+		{"emb.1000.qty", "MadeEmb.emb.1000.id"},
+		{"ptr.1000.qty", "MadePtr.ptr.1000.id"},
+		{"outer.0.rows.1000.qty", "outer.0.rows.1000.id"},
+		{"named.rows.1000.qty", "named.rows.1000.id"},
+	} {
+		// Made: its required key is missing.
+		requireMissing(t, d.Decode(&madeForm{}, map[string][]string{tc.key: {"1"}}), tc.missing)
+		requireMissing(t, d.DecodeValues(&madeForm{}, []string{tc.key}, []string{"1"}), tc.missing)
+
+		// Never made: the key is refused, and that is all.
+		var f madeForm
+		err := d.DecodeValues(&f, []string{"nums", tc.key}, []string{filler, "1"})
+		if want := (MultiError{tc.key: errAllocLimit}); !reflect.DeepEqual(err, want) {
+			t.Fatalf("%s past the budget: got %.200v, want %v", tc.key, err, want)
+		}
+		if len(f.Nums) != n || len(f.Rows) != 0 || len(f.Ptrs) != 0 || len(f.Emb) != 0 {
+			t.Fatalf("%s past the budget: decoded %d numbers and %d, %d and %d elements", tc.key, len(f.Nums), len(f.Rows), len(f.Ptrs), len(f.Emb))
+		}
+	}
+
+	// A nil pointer element that the budget left no room to allocate was not
+	// made either, though its slice has the length.
+	type big struct {
+		ID  string `schema:"id,required"`
+		Pad [maxAllocBytes]byte
+	}
+	var s struct {
+		Bigs []*big `schema:"bigs"`
+	}
+	err := d.Decode(&s, map[string][]string{"bigs.0.pad": {"1"}})
+	var me MultiError
+	if !errors.As(err, &me) || len(me) != 1 || me["bigs.0.pad"] == nil || len(s.Bigs) != 1 || s.Bigs[0] != nil {
+		t.Fatalf("got %.200v with %d elements, want the key refused alone", err, len(s.Bigs))
+	}
+}
+
+// Only what shows an element missing passes it over: an identity that leads
+// nowhere it should leaves the element to be reported, and one for a field the
+// metadata does not hold is named as Go names the field.
+func TestRequiredInSliceElementsIdentity(t *testing.T) {
+	t.Parallel()
+
+	type row struct {
+		ID string `schema:"id,required"`
+	}
+	type form struct {
+		Name   string `schema:"name"`
+		Rows   []row  `schema:"rows"`
+		Hidden []row  `schema:"-"`
+	}
+	id := func(field, index int) string {
+		return string(appendElementID(nil, &pathPart{hops: []pathHop{{index: []int{field}}}, index: index}))
+	}
+	v := reflect.ValueOf(&form{Rows: make([]row, 2), Hidden: make([]row, 1)}).Elem()
+	for _, tc := range []struct {
+		id   string
+		made bool
+	}{
+		{id(1, 1), true},
+		{id(1, 2), false}, // past the slice's length
+		{id(2, 0), true},
+		{id(0, 0), true}, // a string is no slice: not shown missing
+		{id(7, 0), true}, // no such field: not shown missing
+		{"\x00\x00", true},
+	} {
+		if got := elementMade(v, tc.id); got != tc.made {
+			t.Errorf("elementMade(%q) = %v, want %v", tc.id, got, tc.made)
+		}
+	}
+	c := NewDecoder().cache
+	info := c.get(v.Type())
+	if got := elementName(c, info, id(1, 300)); got != "rows.300" {
+		t.Errorf("got %q, want rows.300", got)
+	}
+	if got := elementName(c, info, id(2, 0)); got != "Hidden.0" {
+		t.Errorf("got %q, want the Go name of a field the metadata leaves out", got)
+	}
+}
