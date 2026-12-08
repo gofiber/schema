@@ -170,6 +170,10 @@ type elementChecks struct {
 	plans []*elementPlan   // the elements' plans
 	index map[string]int32 // elems by identity, once there are many
 	last  int              // the element found last, which a key names again most often
+	// plan is the plan of the elements of the slice field planField holds,
+	// the one a key named last.
+	planField *fieldInfo
+	plan      *elementPlan
 
 	inlineElems [8]elementState
 	inlineIDs   [64]byte
@@ -211,11 +215,16 @@ func markElements(c *cache, elems **elementChecks, grow *growTracker, parts []pa
 		if p.field.elemStruct == nil {
 			return nil // an element decoded whole, or an array: no key goes below it
 		}
-		plan := c.elementPlan(c.get(p.field.elemStruct))
+		e := *elems
+		var plan *elementPlan
+		if e != nil && e.planField == p.field {
+			plan = e.plan // the slice the key before named, as is common
+		} else if plan = c.elementPlan(c.get(p.field.elemStruct)); e != nil {
+			e.planField, e.plan = p.field, plan
+		}
 		if len(plan.checks) == 0 {
 			continue
 		}
-		e := *elems
 		if e == nil {
 			if err := grow.charge(1, unsafe.Sizeof(elementChecks{})); err != nil {
 				return err
@@ -246,6 +255,9 @@ func newElementChecks() *elementChecks {
 // struct, or with a padded index, it has this one identity, and the struct
 // fields and indexes it names from the destination can be read back from it.
 func appendElementID(id []byte, p *pathPart) []byte {
+	if len(p.hops) == 1 && len(p.hops[0].index) == 1 && p.hops[0].index[0] < 0x7f && p.index < 0x80 {
+		return append(id, byte(p.hops[0].index[0]+1), 0, byte(p.index)) // a field of the struct, a small index
+	}
 	for _, h := range p.hops {
 		for _, x := range h.index {
 			if x < 0x7f {

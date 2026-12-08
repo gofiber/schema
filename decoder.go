@@ -459,7 +459,22 @@ func setDefault(f *fieldInfo, v reflect.Value, grow *growTracker) bool {
 		p.Elem().Set(def.val)
 		v.Set(p)
 	default:
-		v.Set(def.val)
+		// The kind's own setter skips the checks Set makes; def.val is of
+		// v's type already.
+		switch v.Kind() {
+		case reflect.String:
+			v.SetString(def.val.String())
+		case reflect.Bool:
+			v.SetBool(def.val.Bool())
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			v.SetInt(def.val.Int())
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			v.SetUint(def.val.Uint())
+		case reflect.Float32, reflect.Float64:
+			v.SetFloat(def.val.Float())
+		default:
+			v.Set(def.val)
+		}
 	}
 	return true
 }
@@ -843,7 +858,7 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 // The caller has found that f.elemDefaults is set.
 func (d *Decoder) defaultElements(v reflect.Value, fresh, n, idx int, f *fieldInfo, grow *growTracker) error {
 	info := d.cache.get(f.elemStruct)
-	if v.Type().Elem().Kind() != reflect.Pointer {
+	if f.elemDefaults == elemDefaultsByValue {
 		for i := fresh; i < n; i++ {
 			if err := setElementDefaults(info, v.Index(i), grow); err != nil {
 				return err
@@ -1584,12 +1599,12 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 					grow.record(slot, value.UnsafePointer())
 				}
 			}
-			if parts[0].field.elemDefaults {
+			if parts[0].field.elemDefaults != elemDefaultsNone {
 				if err := d.defaultElements(v, fresh, n, idx, parts[0].field, grow); err != nil {
 					return err
 				}
 			}
-		} else if parts[0].field.elemDefaults {
+		} else if parts[0].field.elemDefaults == elemDefaultsByPointer {
 			if err := d.defaultElements(v, idx, idx, idx, parts[0].field, grow); err != nil {
 				return err
 			}
