@@ -1034,7 +1034,7 @@ func (f *fieldInfo) promotes() bool {
 
 // takesIndex reports whether a path through f must carry a slice element
 // index: f is a slice of structs walked element by element, not one handed to
-// a multipart binder or a TextUnmarshaler whole.
+// a multipart binder, a TextUnmarshaler or a converter of the slice type whole.
 func (f *fieldInfo) takesIndex() bool {
 	return f.isSliceOfStructs && !f.isMultipart &&
 		(!f.unmarshalerInfo.IsValid || f.unmarshalerInfo.IsSliceElement)
@@ -1284,7 +1284,10 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 		elemUnmarshaler:  elemU,
 		isMultipart:      isMultipartField(field.Type),
 		nativeSlice:      nativeSliceOf(derefT),
-		isSliceOfStructs: isSlice && isStruct,
+		// A slice type with a converter of its own is decoded as a whole from
+		// the field's own key, as one that unmarshals itself is, so no key
+		// names an index below it.
+		isSliceOfStructs: isSlice && isStruct && c.converter(derefT) == nil,
 		isAnonymous:      field.Anonymous,
 		isRequired:       options.Contains("required"),
 		defaultValue:     options.getDefaultOptionValue(),
@@ -1686,7 +1689,8 @@ type fieldInfo struct {
 	// at an index never meets one: only a slice of structs takes an index, and
 	// its element is a struct or an array.
 	nativeSlice uint8
-	// isSliceOfStructs indicates if the field type is a slice of structs.
+	// isSliceOfStructs indicates if the field type is a slice of structs, other
+	// than one its own converter fills as a whole.
 	isSliceOfStructs bool
 	// isAnonymous indicates whether the field is embedded in the struct, and
 	// expanded as such: an embedded pointer leading back to the struct is a

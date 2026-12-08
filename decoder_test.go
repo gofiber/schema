@@ -1719,6 +1719,112 @@ func TestRegisterConverterESliceType(t *testing.T) {
 	}
 }
 
+type convEItems []convEItem
+
+// A converter registered for a slice-of-structs type converts the field as a
+// whole too: a key naming an index below the field is an unknown key, so it
+// sets no element past the converter and satisfies no required field.
+func TestRegisterConverterESliceOfStructsType(t *testing.T) {
+	t.Parallel()
+
+	errEmpty := errors.New("empty item")
+	split := func(input string) ([]convEItem, error) {
+		var items []convEItem
+		for v := range strings.SplitSeq(input, ";") {
+			if v == "" {
+				return nil, errEmpty
+			}
+			items = append(items, convEItem{V: v})
+		}
+		return items, nil
+	}
+	type form struct {
+		Items convEItems  `schema:"items,required"`
+		Ptr   *convEItems `schema:"ptr"`
+		Plain []convEItem `schema:"plain"`
+	}
+	newDecoder := func(ignore bool) *Decoder {
+		d := NewDecoder()
+		d.IgnoreUnknownKeys(ignore)
+		d.RegisterConverterE(convEItems{}, func(input string) (reflect.Value, error) {
+			items, err := split(input)
+			return reflect.ValueOf(convEItems(items)), err
+		})
+		d.RegisterConverterE([]convEItem{}, func(input string) (reflect.Value, error) {
+			items, err := split(input)
+			return reflect.ValueOf(items), err
+		})
+		return d
+	}
+
+	decoder := newDecoder(false)
+	keys := []string{"items", "ptr", "plain"}
+	values := []string{"a;b", "c", "d"}
+	want := form{Items: convEItems{{"a"}, {"b"}}, Ptr: &convEItems{{"c"}}, Plain: []convEItem{{"d"}}}
+	var got form
+	if err := decoder.Decode(&got, map[string][]string{keys[0]: {values[0]}, keys[1]: {values[1]}, keys[2]: {values[2]}}); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Decode: got %+v, want %+v", got, want)
+	}
+	got = form{}
+	if err := decoder.DecodeValues(&got, keys, values); err != nil {
+		t.Fatalf("DecodeValues: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("DecodeValues: got %+v, want %+v", got, want)
+	}
+	err := decoder.Decode(&got, map[string][]string{"items": {"a;;b"}})
+	if conv := conversionErrorAt(t, err, "items"); conv.Index != -1 || !errors.Is(conv.Err, errEmpty) {
+		t.Fatalf("got %#v, want the converter's error for the whole field", conv)
+	}
+
+	below := []string{"items.0", "items.0.v", "Items.00.V", "ptr.0.v", "plain.0.v", "plain.1"}
+	belowValues := make([]string, len(below))
+	src := map[string][]string{}
+	for i, k := range below {
+		belowValues[i] = "x"
+		src[k] = belowValues[i : i+1]
+	}
+	for _, ignore := range []bool{false, true} {
+		t.Run(fmt.Sprintf("IgnoreUnknownKeys(%v)", ignore), func(t *testing.T) {
+			t.Parallel()
+
+			d := newDecoder(ignore)
+			check := func(t *testing.T, got form, err error) {
+				t.Helper()
+				if !reflect.DeepEqual(got, form{}) {
+					t.Fatalf("got %+v, want nothing set past the converters", got)
+				}
+				unknown := below
+				if ignore {
+					unknown = nil
+				}
+				var errs MultiError
+				if !errors.As(err, &errs) || len(errs) != len(unknown)+1 {
+					t.Fatalf("got %v, want items missing and an unknown key error for each of %v", err, unknown)
+				}
+				if _, ok := errs["items"].(EmptyFieldError); !ok {
+					t.Fatalf("items: got %v, want it missing", errs["items"])
+				}
+				for _, k := range unknown {
+					if _, ok := errs[k].(UnknownKeyError); !ok {
+						t.Fatalf("%s: got %v, want an unknown key error", k, errs[k])
+					}
+				}
+			}
+
+			var got form
+			err := d.Decode(&got, src)
+			check(t, got, err)
+			got = form{}
+			err = d.DecodeValues(&got, below, belowValues)
+			check(t, got, err)
+		})
+	}
+}
+
 type S13 struct {
 	Value []S14
 }

@@ -171,6 +171,9 @@ a whole from its field's own key, and so is a multipart file field: a key
 below one, like "Emails.0.Name", is an unknown key. In a slice, an array of
 structs that unmarshals itself is decoded from the key naming its index too,
 while a slice of any other type that unmarshals itself, like []net.IP, is
-decoded from the field's own key, an element per value.
+decoded from the field's own key, an element per value. A slice type with a
+converter or a TextUnmarshaler of its own is decoded as a whole from the
+field's own key too, even a slice of structs: a key below one, like
+"Recipients.0.Address", is an unknown key.
 */
 package schema
