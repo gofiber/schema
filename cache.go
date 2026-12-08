@@ -1431,24 +1431,24 @@ func (i *structInfo) key(f *fieldInfo) string {
 	return f.aliasLower
 }
 
-// names returns the names a key reaches f by in i: its alias, or under
-// ExactNames the one name that reaches f, none for an embedded struct.
+// names returns the names a key reaches f by in i: its alias unless another
+// field takes it, or under ExactNames the one name that reaches f, none for an
+// embedded struct. A name with a dot reaches nothing, as keys split there. A
+// path through an embedded struct is joined from that struct's own names.
 func (i *structInfo) names(f *fieldInfo) []string {
+	if strings.IndexByte(f.alias, '.') >= 0 {
+		return nil
+	}
 	if !i.exact {
-		return []string{f.alias}
+		if i.get(f.alias) == f {
+			return []string{f.alias}
+		}
+		return nil
 	}
 	if name, ok := i.exactName(f); ok {
 		return []string{name}
 	}
 	return nil
-}
-
-// requiredPaths is names plus, without ExactNames, the canonical alias.
-func (i *structInfo) requiredPaths(f *fieldInfo) []string {
-	if !i.exact {
-		return f.paths("")
-	}
-	return i.names(f)
 }
 
 // exactName returns the name ExactNames reaches f by in i: its alias, or for an
@@ -1513,7 +1513,7 @@ func (c *cache) buildRequiredFields(info *structInfo) []requiredGroup {
 		// Fields promoted through an embedded pointer are required as through a value.
 		if ft := indirectType(field.typ); ft.Kind() == reflect.Struct && (ft == field.typ || field.isAnonymous) && !field.whole {
 			nested := c.get(ft)
-			prefixes := info.requiredPaths(field)
+			prefixes := info.names(field)
 			for _, prefix := range prefixes {
 				nestedPrefix := prefix + "."
 				for _, group := range nested.requiredGroups {
@@ -1532,7 +1532,7 @@ func (c *cache) buildRequiredFields(info *structInfo) []requiredGroup {
 			}
 		}
 		if field.isRequired {
-			add(field.canonicalAlias, newFieldWithPaths(field, "", info.requiredPaths(field)))
+			add(field.canonicalAlias, newFieldWithPaths(field, "", info.names(field)))
 		}
 	}
 	return groups
@@ -1752,13 +1752,6 @@ type fieldDefault struct {
 	val   reflect.Value
 	slice reflect.Value
 	err   error
-}
-
-func (f *fieldInfo) paths(prefix string) []string {
-	if f.alias == f.canonicalAlias {
-		return []string{prefix + f.alias}
-	}
-	return []string{prefix + f.alias, prefix + f.canonicalAlias}
 }
 
 type pathPart struct {

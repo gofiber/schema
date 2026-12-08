@@ -9238,3 +9238,85 @@ func TestConverterNotFoundErrorDoesNotCopyTypeText(t *testing.T) {
 		t.Fatalf("%d errors naming a type of %d bytes allocated %d bytes, want under %d", n, len(elem.String()), got, limit)
 	}
 }
+
+// A key fills a required field, or keeps a default away, only through a name
+// that reaches the field: not the name of an embedded struct that a field
+// declared before it takes, whatever that field does with the key, nor a tag
+// holding a dot.
+func TestRequiredAndDefaultThroughTakenName(t *testing.T) {
+	t.Parallel()
+
+	type Auth struct {
+		Token string `schema:"token,required"`
+		TTL   int    `schema:"ttl,default:60"`
+	}
+	type Client struct {
+		Token string `schema:"token"`
+	}
+	type scalar struct { // drops auth.token
+		Scheme string `schema:"auth"`
+		Auth
+	}
+	type named struct { // decodes auth.token into Client
+		Client Client `schema:"auth"`
+		Auth
+	}
+	type mapped struct { // decodes auth.token into an entry of Meta
+		Meta map[string]string `schema:"auth"`
+		*Auth
+	}
+	type embeddedFirst struct { // Auth takes the name, so auth.token is its Token
+		Auth
+		Scheme string `schema:"auth"`
+	}
+	d := NewDecoder()
+	d.IgnoreUnknownKeys(true)
+	for _, tc := range []struct {
+		dst   func() any
+		taken bool
+	}{
+		{dst: func() any { return &scalar{} }, taken: true},
+		{dst: func() any { return &named{} }, taken: true},
+		{dst: func() any { return &mapped{} }, taken: true},
+		{dst: func() any { return &embeddedFirst{} }},
+	} {
+		for _, prefix := range []string{"Auth.", "auth.", "AUTH."} {
+			keys, values := []string{prefix + "token", prefix + "ttl"}, []string{"x", "0"}
+			m, v := tc.dst(), tc.dst()
+			for i, err := range []error{d.Decode(m, pairsMap(keys, values)), d.DecodeValues(v, keys, values)} {
+				got := reflect.ValueOf([]any{m, v}[i]).Elem()
+				token, ttl := got.FieldByName("Token").String(), got.FieldByName("TTL").Int()
+				if !tc.taken {
+					if err != nil || token != "x" {
+						t.Fatalf("%T, %q: decoded %+v, %v", m, prefix, got, err)
+					}
+					continue
+				}
+				requireMissing(t, err, "Auth.token")
+				if token != "" || ttl != 60 {
+					t.Fatalf("%T, %q: decoded %+v, want no token and the default", m, prefix, got)
+				}
+			}
+		}
+		// The promoted names still reach the fields.
+		dst := tc.dst()
+		if err := d.Decode(dst, map[string][]string{"token": {"x"}, "ttl": {"0"}}); err != nil {
+			t.Fatalf("%T: %v", dst, err)
+		}
+	}
+	var n named
+	requireMissing(t, d.Decode(&n, map[string][]string{"auth.token": {"x"}}), "Auth.token")
+	if n.Client.Token != "x" {
+		t.Fatalf("decoded %+v, want the key in Client", n)
+	}
+
+	type dotted struct {
+		Token string `schema:"auth.token,required"`
+		TTL   int    `schema:"auth.ttl,default:60"`
+	}
+	var s dotted
+	requireMissing(t, d.Decode(&s, map[string][]string{"auth.token": {"x"}, "auth.ttl": {"0"}}), "auth.token")
+	if s.TTL != 60 {
+		t.Fatalf("decoded %+v, want the default", s)
+	}
+}
