@@ -1564,6 +1564,7 @@ func (d *Decoder) decodeMapEntry(v reflect.Value, path string, part *pathPart, v
 		keyStart = strings.IndexByte(path, '.') + 1
 	}
 	e, _ := f.entries.Get().(*mapEntry)
+	val := e.val
 	var err error
 	if k := f.mapValue[0].field.fastKind; k != reflect.Invalid {
 		// decode's fast path for a plain scalar, without the call that reaches
@@ -1578,7 +1579,15 @@ func (d *Decoder) decodeMapEntry(v reflect.Value, path string, part *pathPart, v
 			}
 		}
 	} else {
-		err = d.decode(e.val, path, f.mapValue, values, nil, grow, false)
+		if f.mapValue[0].field.unmarshalerInfo.IsPtr {
+			// decode hands UnmarshalText the address of the zero value it
+			// fills, and a type may keep it, as one that points into its own
+			// storage does. The map's copy then still points there, so such a
+			// value is the entry's own: the pooled one is the next entry's,
+			// and another call's.
+			val = reflect.New(val.Type()).Elem()
+		}
+		err = d.decode(val, path, f.mapValue, values, nil, grow, false)
 	}
 	if err == nil {
 		if v.IsNil() {
@@ -1586,7 +1595,7 @@ func (d *Decoder) decodeMapEntry(v reflect.Value, path string, part *pathPart, v
 		}
 		// The key may alias the caller's buffer.
 		e.key.SetString(strings.Clone(path[keyStart:]))
-		v.SetMapIndex(e.key, e.val)
+		v.SetMapIndex(e.key, val)
 	}
 	// The map holds copies; zero the pair so the pool keeps none of the request's data.
 	e.val.SetZero()

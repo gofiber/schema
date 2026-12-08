@@ -8066,6 +8066,54 @@ func TestDecodeMapFieldEntriesAreIndependent(t *testing.T) {
 	}
 }
 
+// inlineText keeps a short text in its own array and points into it, as a type
+// that saves an allocation per value does.
+type inlineText struct {
+	inline [16]byte
+	text   []byte
+}
+
+func (x *inlineText) UnmarshalText(text []byte) error {
+	x.text = append(x.inline[:0], text...)
+	return nil
+}
+
+// UnmarshalText may keep the address of the value it fills. A map value that
+// does must not be filled in the pooled value: its copy in the map would read
+// what the pool holds next, zeroes and then the entries of other calls.
+func TestDecodeMapFieldValueKeepingItsAddress(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		Labels map[string]inlineText `schema:"labels"`
+	}
+	texts := func(s S) map[string]string {
+		got := map[string]string{}
+		for key, label := range s.Labels {
+			got[key] = string(label.text)
+		}
+		return got
+	}
+	d := NewDecoder()
+	var first, second S
+	if err := d.Decode(&first, map[string][]string{"labels.a": {"one"}, "labels.b": {"two"}}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"a": "one", "b": "two"}
+	if got := texts(first); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after its own call: Labels = %q, want %q", got, want)
+	}
+	if err := d.DecodeValues(&second, []string{"labels.c", "labels.d"}, []string{"three", "four"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := texts(first); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after another call: Labels = %q, want %q", got, want)
+	}
+	if got, want := texts(second), (map[string]string{"c": "three", "d": "four"}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Labels = %q, want %q", got, want)
+	}
+}
+
 func TestDecodeMapFieldNamedTypes(t *testing.T) {
 	t.Parallel()
 
