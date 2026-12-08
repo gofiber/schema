@@ -5603,11 +5603,12 @@ func TestDefaultsWalkLeavesTheDestinationUncounted(t *testing.T) {
 	}
 }
 
-// The walk counts what it allocates behind pointers because keys choose how many structs it
-// comes to. In a destination whose structs the caller made, the keys choose none of them, so
-// the walk counts nothing there, as it never did, whatever else the keys allocate, until a
-// key makes a struct of its own.
-func TestDefaultsWalkOfCallersStructsIsNotCounted(t *testing.T) {
+// The walk counts what it allocates behind pointers in every struct it comes to, also in those
+// the caller put in the destination before the call: it cannot tell who made a struct, and one
+// the caller filled from the same request with another decoder is the client's choice as much
+// as one a key made. A destination the caller built so gets the budget's worth of such
+// defaults and an error, with or without keys, and one that needs less gets them all.
+func TestDefaultsWalkCountsInCallersStructs(t *testing.T) {
 	t.Parallel()
 	type Options struct {
 		X   int `schema:"x,default:5"`
@@ -5620,10 +5621,11 @@ func TestDefaultsWalkOfCallersStructsIsNotCounted(t *testing.T) {
 		Name  string   `schema:"name"`
 		Words []string `schema:"words"`
 	}
-	// A tree with more nodes than the budget has room to give their options to.
-	build := func() []*node {
+	options := int(reflect.TypeFor[Options]().Size())
+	// A tree of nodes whose options come to about bytes.
+	build := func(bytes int) []*node {
 		nodes := []*node{{}}
-		for i := 0; len(nodes)*int(reflect.TypeFor[Options]().Size()) < 3*maxAllocBytes/2; i++ {
+		for i := 0; len(nodes)*options < bytes; i++ {
 			n := nodes[i]
 			n.L, n.R = &node{}, &node{}
 			nodes = append(nodes, n.L, n.R)
@@ -5642,26 +5644,26 @@ func TestDefaultsWalkOfCallersStructsIsNotCounted(t *testing.T) {
 	d := NewDecoder()
 	for _, src := range []map[string][]string{
 		{},
-		// Keys that set fields of the caller's structs and allocate a slice, but no struct.
-		{"name": {"x"}, "words": {"a", "b"}, "l.r.name": {"y"}, "l.r.words": {"c"}},
+		{"name": {"x"}, "words": {"a", "b"}, "l.r.name": {"y"}},
 	} {
-		nodes := build()
+		// More than the budget has room for: refused, the destination's own aside.
+		nodes := build(3 * maxAllocBytes / 2)
+		err := d.Decode(nodes[0], src)
+		if want := (MultiError{"default-Options": errAllocLimit}); !reflect.DeepEqual(err, want) {
+			t.Fatalf("%d keys: got %v, want %v", len(src), err, want)
+		}
+		if got, most := defaulted(nodes), maxAllocBytes/options+1; got < most-2 || got > most {
+			t.Fatalf("%d keys: %d of %d nodes got their defaults, want what the budget has room for, about %d", len(src), got, len(nodes), most)
+		}
+
+		// Half the budget: all of them.
+		nodes = build(maxAllocBytes / 2)
 		if err := d.Decode(nodes[0], src); err != nil {
 			t.Fatalf("%d keys: %v", len(src), err)
 		}
 		if got := defaulted(nodes); got != len(nodes) {
 			t.Fatalf("%d keys: %d of %d nodes got their defaults", len(src), got, len(nodes))
 		}
-	}
-
-	// One key that makes a node below the caller's: now the keys choose.
-	nodes := build()
-	err := d.Decode(nodes[0], map[string][]string{strings.Repeat("l.", 20) + "name": {"z"}})
-	if want := (MultiError{"default-Options": errAllocLimit}); !reflect.DeepEqual(err, want) {
-		t.Fatalf("got %v, want %v", err, want)
-	}
-	if got := defaulted(nodes); got == 0 || got == len(nodes) {
-		t.Fatalf("%d of %d nodes got their defaults, want what the budget has room for", got, len(nodes))
 	}
 }
 

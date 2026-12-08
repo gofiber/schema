@@ -312,7 +312,7 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		// The walk starts in the destination, which a pointer can lead back
 		// to. It counts on from what the keys allocated, in a tracker of its
 		// own (see defaultsWalk).
-		w := defaultsWalk{root: rootInfo, n: 1, counted: grow.structs, grow: growTracker{used: grow.used}}
+		w := defaultsWalk{root: rootInfo, n: 1, grow: growTracker{used: grow.used}}
 		w.walked[0] = structAt(reflect.ValueOf(dst).UnsafePointer(), t)
 		grow.provided.settle()
 		errs = mergeErrors(errs, d.setDefaults(rootInfo, v, &w, grow.provided))
@@ -520,16 +520,14 @@ type defaultsWalk struct {
 	// grow counts what the walk allocates in the structs it reaches through a
 	// pointer toward maxAllocBytes, on from what the keys allocated: the keys
 	// choose how many such structs there are, and the walk allocates in each.
-	// What it allocates in the destination itself is bounded by the type, and
-	// not counted. It is held here, by value, so that neither it nor the walk
-	// moves to the heap.
+	// It counts in every such struct, also in those that were in the
+	// destination before the call. The walk cannot tell who made a struct, and
+	// one that the caller filled from the same request, with another decoder,
+	// is the client's choice as much as one a key made. What the walk
+	// allocates in the destination itself is bounded by the type, and not
+	// counted. The tracker is held here, by value, so that neither it nor the
+	// walk moves to the heap.
 	grow growTracker
-	// counted is set if the call's keys made a struct behind a pointer. If
-	// they made none, every struct the walk reaches is one the caller put in
-	// the destination: how many there are is not the keys' to choose, and the
-	// walk counts nothing, as it never did for a destination the caller
-	// filled.
-	counted bool
 	// depth is the number of pointers the walk followed to the struct it is in.
 	depth int
 	// refused is set once the budget refused the walk an allocation.
@@ -537,9 +535,9 @@ type defaultsWalk struct {
 }
 
 // tracker returns what the walk counts its allocations in the struct it is in
-// toward: nothing in the destination, nor anywhere unless counted is set.
+// toward: nothing in the destination.
 func (w *defaultsWalk) tracker() *growTracker {
-	if w.depth == 0 || !w.counted {
+	if w.depth == 0 {
 		return nil
 	}
 	return &w.grow
@@ -1584,10 +1582,6 @@ type growTracker struct {
 	arrays [8]unsafe.Pointer
 	n      int
 	used   int
-	// structs is set once the call has allocated a struct behind a pointer.
-	// Until then every struct the setDefaults walk reaches through a pointer
-	// is one the caller made, see defaultsWalk.counted.
-	structs bool
 	// provided takes the fields with a default option that keys name, for
 	// the setDefaults walk; nil for a destination that has no walk.
 	provided *providedFields
@@ -1621,9 +1615,6 @@ func (g *growTracker) room(sz uintptr) int {
 func (g *growTracker) alloc(v reflect.Value, t reflect.Type) error {
 	if err := g.charge(1, t.Size()); err != nil {
 		return err
-	}
-	if g != nil && t.Kind() == reflect.Struct {
-		g.structs = true
 	}
 	v.Set(reflect.New(t))
 	return nil
