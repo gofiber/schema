@@ -316,7 +316,7 @@ func TestDefaultsWalkSkipsStructsWithNothingToDo(t *testing.T) {
 	info := d.cache.get(v.Type())
 	w := defaultsWalk{root: info, n: 1}
 	w.walked[0] = structAt(v.Addr().UnsafePointer(), v.Type())
-	if errs := d.setDefaults(info, v, &w, &source{m: map[string][]string{}}, "", "", 0); errs != nil {
+	if errs := d.setDefaults(info, v, &w, &providedFields{}); errs != nil {
 		t.Fatal(errs)
 	}
 	// The destination, and the one struct that holds a default.
@@ -910,7 +910,7 @@ func TestDefaultsWalkRecordsOnlyWhatCanBeReachedTwice(t *testing.T) {
 		info := d.cache.get(rv.Type())
 		w := &defaultsWalk{root: info, n: 1}
 		w.walked[0] = structAt(rv.Addr().UnsafePointer(), rv.Type())
-		if errs := d.setDefaults(info, rv, w, &source{m: map[string][]string{}}, "", "", 0); errs != nil {
+		if errs := d.setDefaults(info, rv, w, &providedFields{}); errs != nil {
 			t.Fatal(errs)
 		}
 		return w

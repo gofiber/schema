@@ -29,8 +29,8 @@ type source struct {
 	pairs *pairIndex
 }
 
-// lookup returns the values of key as far as the required-key and default
-// checks read them, which is whether there are any and what the last one is:
+// lookup returns the values of key as far as the required-key checks read
+// them, which is whether there are any and what the last one is:
 // all of them from a map, and the last alone from pairs, which saves
 // gathering them. It reports whether src has the key.
 func (src *source) lookup(key string) ([]string, bool) {
@@ -45,15 +45,6 @@ func (src *source) lookup(key string) ([]string, bool) {
 	}
 	v, ok := src.m[key]
 	return v, ok
-}
-
-// hasBytes reports whether src has the key held in key.
-func (src *source) hasBytes(key []byte) bool {
-	if src.pairs != nil {
-		return src.pairs.findBytes(key) >= 0
-	}
-	_, ok := src.m[string(key)]
-	return ok
 }
 
 // pairIndex groups key/value pairs by key without building a map: keys are

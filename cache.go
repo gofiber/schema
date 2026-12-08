@@ -839,28 +839,17 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 	return info
 }
 
-// maxDefaultKeys bounds the spellings kept per field: each embedding level can
-// be spelled or skipped, so they double per level.
-const maxDefaultKeys = 8
-
 // buildDefaults plans every defaulted field of t, the struct info describes,
-// with its spellings through embedded structs, so the walk joins prefixes only
-// at named pointers.
+// through the structs it holds by value and behind embedded pointers, so the
+// walk starts anew only at named pointers. It plans no key: which fields the
+// keys of a call name is the decoder's to say, see providedFields.
 func (c *cache) buildDefaults(info *structInfo, t reflect.Type) defaultsPlan {
 	var p defaultsPlan
-	at := map[string]int{} // index chain -> step, merging the paths to one field
-	add := func(f *fieldInfo, index []int, keys ...string) {
-		chain := fmt.Sprint(index)
-		i, ok := at[chain]
-		if !ok {
-			i = len(p.steps)
-			at[chain] = i
+	at := map[string]bool{} // index chains planned, merging the paths to one field
+	add := func(f *fieldInfo, index []int) {
+		if chain := fmt.Sprint(index); !at[chain] {
+			at[chain] = true
 			p.steps = append(p.steps, defaultStep{field: f, index: index})
-		}
-		for _, key := range keys {
-			if !slices.Contains(p.steps[i].keys, key) {
-				p.steps[i].keys = append(p.steps[i].keys, key)
-			}
 		}
 	}
 	for _, idx := range info.anonymousPtrFields {
@@ -870,9 +859,8 @@ func (c *cache) buildDefaults(info *structInfo, t reflect.Type) defaultsPlan {
 		if len(f.index) > 1 && info.fieldsByName[info.key(f)] != f {
 			continue // shadowed promoted copy, reached through its embedded struct
 		}
-		names := info.names(f)
 		if f.def != nil {
-			add(f, f.index, names...)
+			add(f, f.index)
 		}
 		k := f.typ.Kind()
 		structPtr := k == reflect.Pointer && f.typ.Elem().Kind() == reflect.Struct
@@ -889,29 +877,10 @@ func (c *cache) buildDefaults(info *structInfo, t reflect.Type) defaultsPlan {
 				}
 			}
 			for _, s := range child.steps {
-				keys := make([]string, 0, len(names)*len(s.keys))
-				for _, name := range names {
-					for _, sk := range s.keys {
-						keys = append(keys, name+"."+sk)
-					}
-				}
-				add(s.field, slices.Concat(f.index, s.index), keys...)
+				add(s.field, slices.Concat(f.index, s.index))
 			}
 		case structPtr:
-			for _, name := range names {
-				add(f, f.index, name+".") // walked when set, under its keys
-			}
-			if len(names) == 0 {
-				add(f, f.index) // walked under no key
-			}
-		}
-	}
-	for i := range p.steps {
-		// Shortest first: a pointer step's first and last keys are its bare and full spellings.
-		keys := p.steps[i].keys
-		slices.SortStableFunc(keys, func(a, b string) int { return len(a) - len(b) })
-		if len(keys) > maxDefaultKeys {
-			p.steps[i].keys = append(keys[:maxDefaultKeys-1], keys[len(keys)-1])
+			add(f, f.index) // walked when set
 		}
 	}
 	p.locateSteps(t)
@@ -1750,12 +1719,10 @@ type planStruct struct {
 	ptr    bool    // index ends at an embedded pointer
 }
 
-// defaultStep is a defaulted field, or a named struct pointer walked when set,
-// whose keys then end in the separator.
+// defaultStep is a defaulted field, or a named struct pointer walked when set.
 type defaultStep struct {
 	field *fieldInfo
 	index []int
-	keys  []string
 	in    int // the one of defaultsPlan.structs holding the field, or -1
 }
 
