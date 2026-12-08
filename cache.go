@@ -427,21 +427,38 @@ const (
 	maxPathCacheBytes = 8 << 20
 )
 
+// stagedShare is the share of the published paths, one in stagedShare, that
+// new paths may reach while they wait in spill for the copy that publishes
+// them together. The request chooses how many new paths a call brings, and a
+// copy of the map for each is quadratic in them; published by shares, each
+// path is copied a few times while the map fills. A map of fewer than
+// 2*stagedShare paths still takes every new path with a copy of its own.
+const stagedShare = 8
+
 // pathCache caches parsed paths for one struct type, keyed by the raw source
 // key. Lookups run against a plain string-keyed map published atomically —
 // sync.Map's interface keys cost a type hash and a trie walk, and
 // parsePathInfo probes once per source key. Writes copy the map under the
-// lock, so a reader only ever sees a complete one.
+// lock, so a reader only ever sees a complete one, and between two copies
+// new paths are staged in spill: see stagedShare.
 type pathCache struct {
 	fast atomic.Pointer[map[string][]pathPart]
 	// spill holds paths seen after fast was sealed, so a key space larger
-	// than maxFastPaths keeps its cache.
+	// than maxFastPaths keeps its cache, and until then the staged paths,
+	// which the next copy moves into fast.
 	spill    sync.Map // map[string][]pathPart
 	spillLen atomic.Int64
 	// bytes is what the kept paths weigh.
 	bytes  atomic.Int64
 	mu     sync.Mutex
 	sealed atomic.Bool
+	// staged counts, under mu, the staged paths.
+	staged int
+	// spilled reports that spill may hold a path, staged or spilled.
+	spilled atomic.Bool
+	// stagedHits counts the lookups that staged paths have answered since
+	// fast was published.
+	stagedHits atomic.Int64
 }
 
 // full reports whether a bound is reached; racing writers may overshoot it.
@@ -455,13 +472,31 @@ func (c *pathCache) load(key string) ([]pathPart, bool) {
 			return parts, true
 		}
 	}
-	// spill only ever receives entries once fast is sealed.
-	if c.sealed.Load() {
+	// spill only ever holds entries while paths are staged or fast is sealed.
+	if c.spilled.Load() {
 		if v, ok := c.spill.Load(key); ok {
+			if !c.sealed.Load() {
+				c.stagedHit()
+			}
 			return v.([]pathPart), true
 		}
 	}
 	return nil, false
+}
+
+// stagedHit counts a lookup that a staged path answered. Were no new path to
+// follow, the staged ones would be served from spill for good, so they are
+// also published once they have answered as many lookups as fast holds paths
+// for the copy to move, which keeps the copies linear in the lookups.
+func (c *pathCache) stagedHit() {
+	if m := c.fast.Load(); m == nil || c.stagedHits.Add(1) < int64(len(*m)) {
+		return
+	}
+	c.mu.Lock()
+	if c.staged > 0 {
+		c.publish("", nil)
+	}
+	c.mu.Unlock()
 }
 
 // loadOrStore caches parts under key, or returns what a concurrent call
@@ -469,29 +504,43 @@ func (c *pathCache) load(key string) ([]pathPart, bool) {
 func (c *pathCache) loadOrStore(key string, parts []pathPart, cost int) ([]pathPart, bool) {
 	if !c.sealed.Load() {
 		c.mu.Lock()
-		old := c.fast.Load()
-		if old != nil {
+		n := 0
+		if old := c.fast.Load(); old != nil {
 			if existing, ok := (*old)[key]; ok {
 				c.mu.Unlock()
 				return existing, true
 			}
+			n = len(*old)
 		}
-		if old == nil || len(*old) < maxFastPaths {
-			var next map[string][]pathPart
-			if old == nil {
-				next = make(map[string][]pathPart, 1)
-			} else {
-				next = make(map[string][]pathPart, len(*old)+1)
-				maps.Copy(next, *old)
+		if c.staged > 0 {
+			if v, ok := c.spill.Load(key); ok {
+				c.mu.Unlock()
+				return v.([]pathPart), true
 			}
-			next[key] = parts
-			c.fast.Store(&next)
+		}
+		if kept := n + c.staged + 1; kept <= maxFastPaths {
+			// The path that fills fast is published as well, so that the
+			// seal finds none staged.
+			if c.staged+1 >= n/stagedShare || kept == maxFastPaths {
+				c.publish(key, parts)
+			} else {
+				c.spilled.Store(true)
+				c.spill.Store(key, parts)
+				c.staged++
+			}
 			c.bytes.Add(int64(cost))
 			c.mu.Unlock()
 			return parts, false
 		}
+		c.spilled.Store(true)
 		c.sealed.Store(true)
 		c.mu.Unlock()
+	} else if m := c.fast.Load(); m != nil {
+		// The caller may have looked key up before fast took its last
+		// paths, key among them, and was sealed.
+		if existing, ok := (*m)[key]; ok {
+			return existing, true
+		}
 	}
 	v, loaded := c.spill.LoadOrStore(key, parts)
 	if !loaded {
@@ -501,14 +550,51 @@ func (c *pathCache) loadOrStore(key string, parts []pathPart, cost int) ([]pathP
 	return v.([]pathPart), loaded
 }
 
+// publish replaces the map fast holds by a copy that also holds the staged
+// paths and, unless key is empty, which no path is, parts under key. The
+// caller holds mu and fast is not sealed, so spill holds the staged paths and
+// nothing else. A reader that misses a path in the map it loaded earlier and
+// then in spill, emptied meanwhile, parses the path again, and loadOrStore
+// hands it the published parts.
+func (c *pathCache) publish(key string, parts []pathPart) {
+	old := c.fast.Load()
+	n := c.staged + 1
+	if old != nil {
+		n += len(*old)
+	}
+	next := make(map[string][]pathPart, n)
+	if old != nil {
+		maps.Copy(next, *old)
+	}
+	if c.staged > 0 {
+		c.spill.Range(func(k, v any) bool {
+			next[k.(string)] = v.([]pathPart)
+			return true
+		})
+	}
+	if key != "" {
+		next[key] = parts
+	}
+	c.fast.Store(&next)
+	if c.staged > 0 {
+		c.spill.Clear()
+		c.staged = 0
+		c.spilled.Store(false)
+		c.stagedHits.Store(0)
+	}
+}
+
 func (c *pathCache) clear() {
 	c.mu.Lock()
 	c.fast.Store(nil)
-	// Nothing reaches spill before the seal, so an unsealed cache has none.
-	if c.sealed.Load() {
+	// Nothing reaches spill unless spilled says so.
+	if c.spilled.Load() {
 		c.spill.Clear()
 		c.spillLen.Store(0)
 		c.sealed.Store(false)
+		c.staged = 0
+		c.spilled.Store(false)
+		c.stagedHits.Store(0)
 	}
 	c.bytes.Store(0)
 	c.mu.Unlock()
