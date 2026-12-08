@@ -397,6 +397,7 @@ func (f *fieldInfo) resolveDefault() {
 		elemT := f.typ.Elem()
 		conv := getBuiltinConverter(elemT.Kind())
 		if conv == nil {
+			def.unsupported = true
 			return
 		}
 		tmpl := reflect.MakeSlice(f.typ, 0, strings.Count(f.defaultValue, "|")+1)
@@ -413,18 +414,54 @@ func (f *fieldInfo) resolveDefault() {
 		def.slice = tmpl
 	case reflect.Pointer:
 		t1 := f.typ.Elem()
+		def.unsupported = t1.Kind() == reflect.Struct || t1.Kind() == reflect.Slice
 		if conv := getBuiltinConverter(t1.Kind()); conv != nil {
 			if v := conv(f.defaultValue); v.IsValid() {
 				def.val = v.Convert(t1)
 			}
 		}
 	default:
-		if conv := getBuiltinConverter(f.typ.Kind()); conv != nil {
+		conv := getBuiltinConverter(f.typ.Kind())
+		def.unsupported = conv == nil
+		if conv != nil {
 			if v := conv(f.defaultValue); v.IsValid() {
 				def.val = v.Convert(f.typ)
 			}
 		}
 	}
+}
+
+// setDefault sets the default of the field f in v, a zero field that can be
+// set, if it has one: a fresh slice or pointer, counted toward grow, so that
+// no two decoded values share one. It reports false, setting nothing, when
+// grow refuses that.
+func setDefault(f *fieldInfo, v reflect.Value, grow *growTracker) bool {
+	def := f.def
+	switch {
+	case def.slice.IsValid():
+		if grow.charge(def.slice.Cap(), f.typ.Elem().Size()) != nil {
+			return false
+		}
+		fresh := reflect.MakeSlice(f.typ, def.slice.Len(), def.slice.Cap())
+		reflect.Copy(fresh, def.slice)
+		v.Set(fresh)
+	case !def.val.IsValid():
+		// A value that does not convert sets nothing.
+	case f.typ.Kind() == reflect.Pointer:
+		t1 := f.typ.Elem()
+		if grow.charge(1, t1.Size()) != nil {
+			return false
+		}
+		// *elem is assignable to the field even when the field's type is
+		// itself a named pointer type (type MyIntPtr *MyInt), where
+		// converting a *int directly would panic.
+		p := reflect.New(t1)
+		p.Elem().Set(def.val)
+		v.Set(p)
+	default:
+		v.Set(def.val)
+	}
+	return true
 }
 
 // defaultsWalk is the state of one setDefaults walk: the structs walked so
@@ -773,64 +810,88 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 		if !vCurrent.IsZero() || provided.has(vCurrent) {
 			continue
 		}
-		kind := f.typ.Kind()
+		// The default itself was resolved when the metadata was built; see
+		// resolveDefault. Only the per-call parts remain: the errors of a
+		// default its kind does not take or whose value does not convert,
+		// and a fresh pointer or slice so no two decoded values share one.
+		if def.unsupported {
+			errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
+		}
+		if def.err != nil {
+			errs = appendError(errs, "default-"+f.name, def.err)
+		}
 		// A field that cannot be set, as an unexported one, or one of a
 		// struct held by an unexported named field, keeps its zero value, as
 		// it does when a key names it: Set would panic. Only the errors of
 		// its default are reported.
-		settable := vCurrent.CanSet()
-		// The default itself was resolved when the metadata was built; see
-		// resolveDefault. Only the per-call parts remain: the errors a kind
-		// that takes no default reports, and a fresh pointer or slice so no
-		// two decoded values share one.
-		switch kind {
-		case reflect.Struct:
-			errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
-		case reflect.Slice:
-			if !def.slice.IsValid() {
-				errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
-				continue
-			}
-			if def.err != nil {
-				errs = appendError(errs, "default-"+f.name, def.err)
-			}
-			if !settable {
-				continue
-			}
-			if grow.charge(def.slice.Cap(), f.typ.Elem().Size()) != nil {
-				errs = w.refuse(errs, f.name)
-				continue
-			}
-			fresh := reflect.MakeSlice(f.typ, def.slice.Len(), def.slice.Cap())
-			reflect.Copy(fresh, def.slice)
-			vCurrent.Set(fresh)
-		case reflect.Pointer:
-			t1 := f.typ.Elem()
-			if t1.Kind() == reflect.Struct || t1.Kind() == reflect.Slice {
-				errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
-			}
-			if def.val.IsValid() && settable {
-				if grow.charge(1, t1.Size()) != nil {
-					errs = w.refuse(errs, f.name)
-					continue
-				}
-				// *elem is assignable to the field even when the field's
-				// type is itself a named pointer type (type MyIntPtr *MyInt),
-				// where converting a *int directly would panic.
-				p := reflect.New(t1)
-				p.Elem().Set(def.val)
-				vCurrent.Set(p)
-			}
-		default:
-			if getBuiltinConverter(kind) == nil {
-				errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
-			} else if def.val.IsValid() && settable {
-				vCurrent.Set(def.val)
-			}
+		if vCurrent.CanSet() && !setDefault(f, vCurrent, grow) {
+			errs = w.refuse(errs, f.name)
 		}
 	}
 
 	return errs
+}
+
+// defaultElements sets the defaults of the elements of v, a slice of structs
+// the field f holds, that the decoder makes, and allocates their embedded
+// pointers, as the defaults walk does in the destination: the struct elements
+// from fresh to n, which it just added, or the element idx if it is a nil
+// pointer, which it allocates for the key that names it, while a nil pointer
+// no key names stays nil. It runs before the keys below an element are
+// decoded, so that a value a key sends, zero included, takes the default's
+// place. An element that decodes itself is left alone, as keys set it whole.
+// The caller has found that f.elemDefaults is set.
+func (d *Decoder) defaultElements(v reflect.Value, fresh, n, idx int, f *fieldInfo, grow *growTracker) error {
+	info := d.cache.get(f.elemStruct)
+	if v.Type().Elem().Kind() != reflect.Pointer {
+		for i := fresh; i < n; i++ {
+			if err := setElementDefaults(info, v.Index(i), grow); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	e := v.Index(idx)
+	if !e.IsNil() || !e.CanSet() {
+		return nil
+	}
+	if err := grow.alloc(e, f.elemStruct); err != nil {
+		return err
+	}
+	return setElementDefaults(info, e.Elem(), grow)
+}
+
+// setElementDefaults sets the defaults of v, a zero struct of the type info
+// describes, and allocates its embedded pointers, as setDefaults does in the
+// destination, all counted toward grow. A named struct pointer in v is nil, so
+// no struct is reached through one, and a default setDefaults reports an
+// error for is left unset, as there is no key to report it under.
+func setElementDefaults(info *structInfo, v reflect.Value, grow *growTracker) error {
+	plan := &info.defaults
+	for _, chain := range plan.allocs {
+		field, err := walkIndexChain(v, chain, grow)
+		if err == nil && field.IsValid() && field.IsNil() && field.CanSet() {
+			err = grow.alloc(field, field.Type().Elem())
+		}
+		if err != nil {
+			return err
+		}
+	}
+	for i := range plan.steps {
+		s := &plan.steps[i]
+		f := s.field
+		if f.def == nil || f.isRequired || f.def.unsupported || f.def.err != nil {
+			continue
+		}
+		field, err := walkIndexChain(v, s.index, grow)
+		if err != nil {
+			return err
+		}
+		if field.IsValid() && field.CanSet() && field.IsZero() && !setDefault(f, field, grow) {
+			return errAllocLimit
+		}
+	}
+	return nil
 }
 
 // growCap is the capacity to give a slice being grown to n elements: room for
@@ -1486,6 +1547,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 			return fmt.Errorf("%v index %d is larger than the configured maxSize %d", v.Kind(), idx, d.maxSize)
 		}
 		if n := idx + 1; v.IsNil() || v.Len() < n {
+			fresh := v.Len() // the elements from here on are new
 			// Indices arrive in map order, so a slice is typically grown
 			// several times per call. Extending one this call allocated is
 			// free: the room past its length is ours and freshly zeroed.
@@ -1521,6 +1583,15 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 				if slot >= 0 {
 					grow.record(slot, value.UnsafePointer())
 				}
+			}
+			if parts[0].field.elemDefaults {
+				if err := d.defaultElements(v, fresh, n, idx, parts[0].field, grow); err != nil {
+					return err
+				}
+			}
+		} else if parts[0].field.elemDefaults {
+			if err := d.defaultElements(v, idx, idx, idx, parts[0].field, grow); err != nil {
+				return err
 			}
 		}
 		return d.decode(v.Index(idx), path, parts[1:], values, files, grow, true)

@@ -1264,6 +1264,7 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 	f.whole = f.isMultipart || isStruct && (elemU.IsValid || c.converter(ft) != nil)
 	if f.takesIndex() && !f.whole && elemT.Kind() == reflect.Struct {
 		f.elemStruct = elemT
+		f.elemDefaults = c.needsDefaultsWalk(elemT, tag, map[reflect.Type]bool{})
 	}
 	f.resolveDefault()
 	return f
@@ -1678,6 +1679,9 @@ type fieldInfo struct {
 	// elemStruct is the struct of the elements of a slice of structs that keys
 	// name by index and go on below, nil for any other field.
 	elemStruct reflect.Type
+	// elemDefaults is set if elemStruct has defaults to set or embedded
+	// pointers to allocate, see defaultElements.
+	elemDefaults bool
 	// isAnonymous indicates whether the field is embedded in the struct, and
 	// expanded as such: an embedded pointer leading back to the struct is a
 	// named field instead (see leadsBack).
@@ -1736,6 +1740,8 @@ type fieldDefault struct {
 	val   reflect.Value
 	slice reflect.Value
 	err   error
+	// unsupported is set for a field of a kind that takes no default.
+	unsupported bool
 }
 
 type pathPart struct {
