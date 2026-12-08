@@ -1009,10 +1009,11 @@ func (d *Decoder) checkRequired(info *structInfo, src map[string][]string) Multi
 	return missingRequired(info.requiredGroups, satisfied, pending)
 }
 
-// requiredGroup is one required key together with the fields that can
-// satisfy it; its position in structInfo.requiredGroups is its bitset index.
+// requiredGroup is one required field together with the ways to reach it; its
+// position in structInfo.requiredGroups is its bitset index.
 type requiredGroup struct {
-	key    string
+	key    string // names the field in the error; two fields can share one
+	index  []int  // the field's index chain from the struct the groups belong to
 	fields []fieldWithPrefix
 }
 

@@ -1497,17 +1497,21 @@ func (i *structInfo) get(alias string) *fieldInfo {
 
 func (c *cache) buildRequiredFields(info *structInfo) []requiredGroup {
 	var groups []requiredGroup
-	var byKey map[string]int
-	add := func(key string, f fieldWithPrefix) {
-		if i, ok := byKey[key]; ok {
+	// A group is one field, told by its index chain and not by its key: the
+	// field of an embedded struct and that of a named struct tagged with the
+	// embedded one's name share a key, and each stays required.
+	var byIndex map[string]int
+	add := func(key string, index []int, f fieldWithPrefix) {
+		chain := fmt.Sprint(index)
+		if i, ok := byIndex[chain]; ok {
 			groups[i].fields = append(groups[i].fields, f)
 			return
 		}
-		if byKey == nil {
-			byKey = make(map[string]int)
+		if byIndex == nil {
+			byIndex = make(map[string]int)
 		}
-		byKey[key] = len(groups)
-		groups = append(groups, requiredGroup{key: key, fields: []fieldWithPrefix{f}})
+		byIndex[chain] = len(groups)
+		groups = append(groups, requiredGroup{key: key, index: index, fields: []fieldWithPrefix{f}})
 	}
 	for _, field := range info.fields {
 		// Fields promoted through an embedded pointer are required as through a value.
@@ -1518,21 +1522,23 @@ func (c *cache) buildRequiredFields(info *structInfo) []requiredGroup {
 				nestedPrefix := prefix + "."
 				for _, group := range nested.requiredGroups {
 					requiredKey := field.canonicalAlias + "." + group.key
+					index := slices.Concat(field.index, group.index)
 					for _, nestedField := range group.fields {
-						add(requiredKey, nestedField.below(nestedPrefix))
+						add(requiredKey, index, nestedField.below(nestedPrefix))
 					}
 				}
 			}
 			if len(prefixes) == 0 { // no key reaches the struct, yet its fields stay required
 				for _, group := range nested.requiredGroups {
+					index := slices.Concat(field.index, group.index)
 					for _, nestedField := range group.fields {
-						add(field.canonicalAlias+"."+group.key, newFieldWithPaths(nestedField.fieldInfo, "", nil))
+						add(field.canonicalAlias+"."+group.key, index, newFieldWithPaths(nestedField.fieldInfo, "", nil))
 					}
 				}
 			}
 		}
 		if field.isRequired {
-			add(field.canonicalAlias, newFieldWithPaths(field, "", info.names(field)))
+			add(field.canonicalAlias, field.index, newFieldWithPaths(field, "", info.names(field)))
 		}
 	}
 	return groups

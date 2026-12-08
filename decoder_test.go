@@ -2870,6 +2870,71 @@ func TestShadowedPromotedRequiredField(t *testing.T) {
 	}
 }
 
+// A required field of an embedded struct and that of a named struct tagged with
+// the embedded one's name share a key, yet they are two fields: each stays
+// required, and only a key that reaches a field provides it.
+func TestRequiredFieldsSharingAKey(t *testing.T) {
+	t.Parallel()
+
+	type address struct {
+		Zip string `schema:"zip,required"`
+	}
+	type named struct { // address.zip is Billing.Zip
+		Billing address `schema:"address"`
+		address
+	}
+	type embedded struct { // address.zip is the promoted Zip, or Billing.Zip under ExactNames
+		address
+		Billing address `schema:"address"`
+	}
+	for _, exact := range []bool{false, true} {
+		d := NewDecoder()
+		d.ExactNames(exact)
+		for _, key := range []string{"zip", "address.zip"} {
+			for _, dst := range []any{&named{}, &embedded{}} {
+				requireMissing(t, d.Decode(dst, map[string][]string{key: {"x"}}), "address.zip")
+				requireMissing(t, d.DecodeValues(dst, []string{key}, []string{"x"}), "address.zip")
+			}
+		}
+		keys, values := []string{"zip", "address.zip"}, []string{"x", "y"}
+		var s, v named
+		for _, err := range []error{d.Decode(&s, pairsMap(keys, values)), d.DecodeValues(&v, keys, values)} {
+			if err != nil {
+				t.Fatalf("exact %v: unexpected error: %v", exact, err)
+			}
+		}
+		if want := (named{Billing: address{"y"}, address: address{"x"}}); s != want || v != want {
+			t.Fatalf("exact %v: decoded %+v and %+v, want %+v", exact, s, v, want)
+		}
+		var e embedded
+		err := d.DecodeValues(&e, keys, values)
+		if !exact {
+			// The embedded struct declared first takes the name, so no key reaches Billing.Zip.
+			requireMissing(t, err, "address.zip")
+		} else if err != nil || e != (embedded{address{"x"}, address{"y"}}) {
+			t.Fatalf("exact: decoded %+v, %v", e, err)
+		}
+	}
+
+	// Under ExactNames an untagged field and one tagged with its Go name have a
+	// name each, Token the tagged one and token the untagged one, and both stay
+	// required.
+	type twins struct {
+		Token string `schema:",required"`
+		Other string `schema:"Token,required"`
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	for _, key := range []string{"Token", "token"} {
+		requireMissing(t, d.Decode(&twins{}, map[string][]string{key: {"x"}}), "Token")
+		requireMissing(t, d.DecodeValues(&twins{}, []string{key}, []string{"x"}), "Token")
+	}
+	var tw twins
+	if err := d.DecodeValues(&tw, []string{"token", "Token"}, []string{"a", "b"}); err != nil || tw != (twins{Token: "a", Other: "b"}) {
+		t.Fatalf("exact: decoded %+v, %v", tw, err)
+	}
+}
+
 // Two promoted fields sharing a Go name but carrying distinct aliases must
 // both be addressable by their aliases (the name-based walk used to skip or
 // reject them).
