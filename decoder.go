@@ -278,23 +278,25 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		}
 	}
 	var grow growTracker
+	// The required state of the slice elements keys name, see markElements.
+	var elems *elementChecks
 	// The state decodeKey carries from key to key is kept in variables of
 	// its own rather than a struct: the compiler would let the stack values
 	// above escape along with the errors a struct holding both returns.
 	if p := src.pairs; p != nil {
 		for _, path := range p.keys[:p.files] {
-			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, satisfied, decided, path, fileKeyValues, errs, pending)
+			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, fileKeyValues, errs, pending)
 		}
 		// A key whose pairs are not adjacent gathers its values here.
 		var scratch [8]string
 		for i := p.files; i < len(p.keys); i++ {
 			if p.first(i) {
-				errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, satisfied, decided, p.keys[i], p.group(i, scratch[:0]), errs, pending)
+				errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, p.keys[i], p.group(i, scratch[:0]), errs, pending)
 			}
 		}
 	} else {
 		for path, values := range src.m {
-			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, satisfied, decided, path, values, errs, pending)
+			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, values, errs, pending)
 		}
 	}
 	if pending > 0 {
@@ -311,8 +313,8 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		errs = mergeErrors(errs, d.setDefaults(rootInfo, v, &w, src, "", "", 0))
 	}
 	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
-	if grow.elems != nil {
-		errs = grow.elems.missing(d.cache, rootInfo, errs, &grow)
+	if elems != nil {
+		errs = elems.missing(d.cache, rootInfo, errs, &grow)
 	}
 	if len(errs) > 0 {
 		return errs
@@ -322,10 +324,11 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 
 // decodeKey decodes the values of one source key into v, the struct whose
 // metadata is rootInfo, and returns errs with any error it met added, and
-// pending less the required groups the key settles in satisfied.
+// pending less the required groups the key settles in satisfied; those of the
+// slice elements it names it settles in *elems.
 func (d *Decoder) decodeKey(
 	v reflect.Value, rootInfo *structInfo, files map[string][]*multipart.FileHeader, grow *growTracker,
-	satisfied, decided []uint64, path string, values []string, errs MultiError, pending int,
+	elems **elementChecks, satisfied, decided []uint64, path string, values []string, errs MultiError, pending int,
 ) (MultiError, int) {
 	parts, err := d.cache.parsePathInfo(path, rootInfo)
 	if err == nil && rootInfo.exact && d.cache.spelledOther(path, parts, rootInfo) {
@@ -344,7 +347,7 @@ func (d *Decoder) decodeKey(
 		}
 		// Only a path through an index, which names an element, has more than one part.
 		if len(parts) > 1 && d.cache.checksElements(rootInfo) {
-			err = grow.markElements(d.cache, parts, values, d.zeroEmpty)
+			err = markElements(d.cache, elems, grow, parts, values, d.zeroEmpty)
 		}
 		if err == nil {
 			var filesSlice []*multipart.FileHeader
@@ -1256,9 +1259,6 @@ func walkIndexChain(v reflect.Value, chain []int, grow *growTracker) (reflect.Va
 // growTracker counts what a Decode call allocates toward maxAllocBytes and lets the
 // first eight arrays it grows at a key's first index grow geometrically.
 type growTracker struct {
-	// elems holds the required state of the slice elements the keys name,
-	// see markElements.
-	elems  *elementChecks
 	arrays [8]unsafe.Pointer
 	n      int
 	used   int

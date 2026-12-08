@@ -160,9 +160,9 @@ func (c *cache) reachesCheckedElements(info *structInfo, seen map[reflect.Type]b
 }
 
 // elementChecks holds the required state of the slice elements that the keys
-// of one call name. It is made for the first such key, and each element it
-// records counts toward the call's budget, as the keys choose how many there
-// are.
+// of one call name. It is made for the first such key, and it and each
+// element it records count toward the call's budget, as the keys choose how
+// many there are.
 type elementChecks struct {
 	elems []elementState
 	ids   []byte           // the elements' identities, see appendElementID
@@ -198,9 +198,11 @@ const (
 )
 
 // markElements settles, by values, the required checks of the elements that
-// the key parsePathInfo resolved to parts names. A key that cannot be
-// recorded, as the budget is spent, is refused.
-func (g *growTracker) markElements(c *cache, parts []pathPart, values []string, zeroEmpty bool) error {
+// the key parsePathInfo resolved to parts names, in *elems, made for the first
+// such key. A key that cannot be recorded, as the budget is spent, is refused.
+// The state is kept beside grow, not in it: what is kept in grow would be
+// taken to go to the heap with the records, and grow with it.
+func markElements(c *cache, elems **elementChecks, grow *growTracker, parts []pathPart, values []string, zeroEmpty bool) error {
 	var buf [32]byte
 	id := buf[:0]
 	for i := 0; i < len(parts)-1; i++ {
@@ -213,13 +215,28 @@ func (g *growTracker) markElements(c *cache, parts []pathPart, values []string, 
 		if len(plan.checks) == 0 {
 			continue
 		}
-		st, err := g.element(id, plan)
+		e := *elems
+		if e == nil {
+			if err := grow.charge(1, unsafe.Sizeof(elementChecks{})); err != nil {
+				return err
+			}
+			e = newElementChecks()
+			*elems = e
+		}
+		st, err := e.element(id, plan, grow)
 		if err != nil {
 			return err
 		}
-		g.elems.settle(st, plan, &parts[i+1], i+2 == len(parts), values, zeroEmpty)
+		e.settle(st, plan, &parts[i+1], i+2 == len(parts), values, zeroEmpty)
 	}
 	return nil
+}
+
+// newElementChecks returns an empty elementChecks.
+func newElementChecks() *elementChecks {
+	e := new(elementChecks)
+	e.elems, e.ids, e.plans = e.inlineElems[:0], e.inlineIDs[:0], e.inlinePlans[:0]
+	return e
 }
 
 // appendElementID appends to id what tells the element p names apart from the
@@ -245,17 +262,8 @@ func appendElementID(id []byte, p *pathPart) []byte {
 }
 
 // element returns the state of the element whose identity is id, recording it
-// with plan first if no key named it before.
-func (g *growTracker) element(id []byte, plan *elementPlan) (*elementState, error) {
-	e := g.elems
-	if e == nil {
-		if err := g.charge(1, unsafe.Sizeof(elementChecks{})); err != nil {
-			return nil, err
-		}
-		e = new(elementChecks)
-		e.elems, e.ids, e.plans = e.inlineElems[:0], e.inlineIDs[:0], e.inlinePlans[:0]
-		g.elems = e
-	}
+// with plan first, counted toward grow, if no key named it before.
+func (e *elementChecks) element(id []byte, plan *elementPlan, grow *growTracker) (*elementState, error) {
 	if e.last < len(e.elems) && e.idOf(e.last) == string(id) {
 		return &e.elems[e.last], nil
 	}
@@ -286,7 +294,7 @@ func (g *growTracker) element(id []byte, plan *elementPlan) (*elementState, erro
 	if planIndex < 0 {
 		cost += 2 * unsafe.Sizeof(plan)
 	}
-	if err := g.charge(1, cost); err != nil {
+	if err := grow.charge(1, cost); err != nil {
 		return nil, err
 	}
 	if planIndex < 0 {
@@ -383,7 +391,7 @@ func hopsStartWith(hops []pathHop, chain []int) (starts, whole bool) {
 // the element's name and the check's key, as "lines.0.sku". An element can
 // miss every check its struct has, so these errors count toward the budget
 // too: past it the rest are left out, though never all of them.
-func (e *elementChecks) missing(c *cache, root *structInfo, errs MultiError, g *growTracker) MultiError {
+func (e *elementChecks) missing(c *cache, root *structInfo, errs MultiError, grow *growTracker) MultiError {
 	for i := range e.elems {
 		st := &e.elems[i]
 		plan := e.plans[st.plan]
@@ -396,7 +404,7 @@ func (e *elementChecks) missing(c *cache, root *structInfo, errs MultiError, g *
 				name = elementName(c, root, e.idOf(i))
 			}
 			key := name + "." + plan.checks[bit].key
-			if len(errs) > 0 && g.charge(1, uintptr(len(key))+elementErrorBytes) != nil {
+			if len(errs) > 0 && grow.charge(1, uintptr(len(key))+elementErrorBytes) != nil {
 				return errs
 			}
 			errs = appendError(errs, key, EmptyFieldError{Key: key})
