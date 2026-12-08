@@ -8950,3 +8950,41 @@ func TestDecodeSlicesOfSelfUnmarshalingTypes(t *testing.T) {
 		}
 	}
 }
+
+// A key that ends at a slice element is an error naming the element's type. An
+// anonymous struct's name is its whole definition, tags included, so an error
+// must not hold a copy of it: a client raises one per spelling of the key.
+//
+// Not parallel: TotalAlloc counts the allocations of every running test.
+func TestConverterNotFoundErrorDoesNotCopyTypeText(t *testing.T) {
+	elem := reflect.StructOf([]reflect.StructField{{
+		Name: "Note",
+		Type: reflect.TypeFor[string](),
+		Tag:  reflect.StructTag(`schema:"note" validate:"` + strings.Repeat("x", 8000) + `"`),
+	}})
+	form := reflect.StructOf([]reflect.StructField{{Name: "Lines", Type: reflect.SliceOf(elem), Tag: `schema:"lines"`}})
+	const n = 500
+	src := make(map[string][]string, n)
+	for i := range n {
+		src["lines."+strings.Repeat("0", i%20)+strconv.Itoa(i/20+1)] = []string{"x"}
+	}
+	d := NewDecoder()
+	dst := reflect.New(form).Interface()
+	_ = d.Decode(dst, src) // the first decode fills the caches
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := d.Decode(dst, src)
+	runtime.ReadMemStats(&after)
+
+	var me MultiError
+	if !errors.As(err, &me) || len(me) != n {
+		t.Fatalf("got %.100v, want %d errors", err, n)
+	}
+	if got, want := me["lines.1"].Error(), "schema: converter not found for "+elem.String(); got != want {
+		t.Fatalf("got %.100q, want %.100q", got, want)
+	}
+	if got, limit := after.TotalAlloc-before.TotalAlloc, uint64(n*1000); got >= limit {
+		t.Fatalf("%d errors naming a type of %d bytes allocated %d bytes, want under %d", n, len(elem.String()), got, limit)
+	}
+}

@@ -1440,7 +1440,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 		} else if !m.IsValid {
 			// An element that unmarshals itself, such as an array type, needs
 			// no converter: the unmarshaler paths below never consult conv.
-			return fmt.Errorf("schema: converter not found for %v", elemT)
+			return converterNotFoundError{Type: elemT}
 		}
 
 		// Fast path: builtin element kinds without unmarshalers, custom
@@ -1529,7 +1529,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 				}
 			}
 		} else {
-			return fmt.Errorf("schema: converter not found for %v", t)
+			return converterNotFoundError{Type: t}
 		}
 	}
 	return nil
@@ -2202,6 +2202,18 @@ func (e ConversionError) Error() string {
 // Unwrap returns Err, so errors.Is and errors.As reach the converter's error.
 func (e ConversionError) Unwrap() error {
 	return e.Err
+}
+
+// converterNotFoundError reports a value of a type that nothing converts.
+// Like ConversionError it keeps the type and not its text, which for an
+// anonymous struct spells out every field and tag: a client can raise one of
+// these per key, and each would otherwise hold its own copy.
+type converterNotFoundError struct {
+	Type reflect.Type // type no converter, unmarshaler or builtin kind sets.
+}
+
+func (e converterNotFoundError) Error() string {
+	return "schema: converter not found for " + e.Type.String()
 }
 
 // UnknownKeyError stores information about an unknown key in the source map.
