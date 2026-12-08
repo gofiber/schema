@@ -435,14 +435,15 @@ func (f *fieldInfo) resolveDefault() {
 }
 
 // setDefault sets the default of the field f in v, a zero field that can be
-// set, if it has one: a fresh slice or pointer, counted toward grow, so that
-// no two decoded values share one. It reports false, setting nothing, when
-// grow refuses that.
-func setDefault(f *fieldInfo, v reflect.Value, grow *growTracker) bool {
+// set, if it has one: a fresh slice or pointer, counted toward grow as at
+// least floor bytes, so that no two decoded values share one. It reports
+// false, setting nothing, when grow refuses that.
+func setDefault(f *fieldInfo, v reflect.Value, grow *growTracker, floor uintptr) bool {
 	def := f.def
 	switch {
 	case def.slice.IsValid():
-		if grow.charge(def.slice.Cap(), f.typ.Elem().Size()) != nil {
+		// The capacity is the number of values in the tag, so the product is small.
+		if grow.charge(1, max(uintptr(def.slice.Cap())*f.typ.Elem().Size(), floor)) != nil {
 			return false
 		}
 		fresh := reflect.MakeSlice(f.typ, def.slice.Len(), def.slice.Cap())
@@ -452,7 +453,7 @@ func setDefault(f *fieldInfo, v reflect.Value, grow *growTracker) bool {
 		// A value that does not convert sets nothing.
 	case f.typ.Kind() == reflect.Pointer:
 		t1 := f.typ.Elem()
-		if grow.charge(1, t1.Size()) != nil {
+		if grow.charge(1, max(t1.Size(), floor)) != nil {
 			return false
 		}
 		// *elem is assignable to the field even when the field's type is
@@ -842,7 +843,7 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 		// struct held by an unexported named field, keeps its zero value, as
 		// it does when a key names it: Set would panic. Only the errors of
 		// its default are reported.
-		if vCurrent.CanSet() && !setDefault(f, vCurrent, grow) {
+		if vCurrent.CanSet() && !setDefault(f, vCurrent, grow, 0) {
 			errs = w.refuse(errs, f.name)
 		}
 	}
@@ -859,12 +860,31 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 // decoded, so that a value a key sends, zero included, takes the default's
 // place. An element that decodes itself is left alone, as keys set it whole.
 // The caller has found that f.elemDefaults is set.
+//
+// One key can add a thousand elements, so what it costs to default one is
+// kept to what the budget counts: the defaults that allocate nothing are
+// copied into the new elements as runs, at the cost of the copy, and what an
+// element allocates for itself counts as at least elemAllocFloor an
+// allocation.
 func (d *Decoder) defaultElements(v reflect.Value, fresh, n, idx int, f *fieldInfo, grow *growTracker) error {
-	info := d.cache.get(f.elemStruct)
+	def := d.cache.elementDefaults(d.cache.get(f.elemStruct))
 	if f.elemDefaults == elemDefaultsByValue {
-		for i := fresh; i < n; i++ {
-			if err := setElementDefaults(info, v.Index(i), grow); err != nil {
-				return err
+		if def.filled.IsValid() {
+			if n-fresh < elemCopyMin {
+				for i := fresh; i < n; i++ {
+					v.Index(i).Set(def.filled.Index(0))
+				}
+			} else {
+				for i, run := fresh, def.filled.Len(); i < n; i += run {
+					reflect.Copy(v.Slice(i, min(i+run, n)), def.filled)
+				}
+			}
+		}
+		if def.allocates() {
+			for i := fresh; i < n; i++ {
+				if err := def.allocate(v.Index(i), grow); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -876,39 +896,166 @@ func (d *Decoder) defaultElements(v reflect.Value, fresh, n, idx int, f *fieldIn
 	if err := grow.alloc(e, f.elemStruct); err != nil {
 		return err
 	}
-	return setElementDefaults(info, e.Elem(), grow)
+	if def.filled.IsValid() {
+		e.Elem().Set(def.filled.Index(0))
+	}
+	return def.allocate(e.Elem(), grow)
 }
 
-// setElementDefaults sets the defaults of v, a zero struct of the type info
-// describes, and allocates its embedded pointers, as setDefaults does in the
-// destination, all counted toward grow. A named struct pointer in v is nil, so
-// no struct is reached through one, and a default setDefaults reports an
-// error for is left unset, as there is no key to report it under.
-func setElementDefaults(info *structInfo, v reflect.Value, grow *growTracker) error {
+// elemCopyMin is the number of new elements from which their defaults are
+// copied in as runs, each of which takes a slice header, rather than element
+// by element.
+const elemCopyMin = 8
+
+// elemFilledBytes bounds the run of filled elements kept per element type.
+const elemFilledBytes = 16 << 10
+
+// elemAllocFloor is the least an allocation made in a new slice element counts
+// toward maxAllocBytes: the value behind an embedded pointer, or the slice or
+// pointer a default sets. One key can make a thousand elements, and an
+// allocation of a few bytes costs far more than its bytes do.
+const elemAllocFloor = 64
+
+// elementDefaults is what a struct takes as a slice element the decoder
+// makes: the defaults setDefaults would set in a zero struct of its type, and
+// the embedded pointers it would allocate. A named struct pointer in a new
+// element is nil, so no struct is reached through one, and a default
+// setDefaults reports an error for is left unset, as there is no key to
+// report it under.
+type elementDefaults struct {
+	info *structInfo
+	// filled is a run of elements holding the defaults that allocate
+	// nothing and lie behind no pointer, which every element shares; invalid
+	// if there are none.
+	filled reflect.Value
+	// allocs holds the index chains of the embedded pointers that an element
+	// allocates, and steps the defaults that are each element's own, as
+	// indexes into the plan's steps: a slice or a pointer, fresh in each, and
+	// any default behind one of those embedded pointers. Each is one that an
+	// element can take, so an element they are run for allocates, and counts.
+	allocs [][]int
+	steps  []int
+}
+
+// allocates reports whether an element allocates anything.
+func (d *elementDefaults) allocates() bool {
+	return len(d.allocs) > 0 || len(d.steps) > 0
+}
+
+// elementDefaults returns what info's struct takes as a slice element, worked
+// out when first asked.
+func (c *cache) elementDefaults(info *structInfo) *elementDefaults {
+	if d := info.asElementDefaults.Load(); d != nil {
+		return d
+	}
 	plan := &info.defaults
+	d := &elementDefaults{info: info}
+	// Worked out on two elements of its own: one given what every element
+	// shares, which fills the run, and one that allocates as an element
+	// would, which tells the pointers and fields that can be set at all.
+	shared, probe := reflect.New(info.typ).Elem(), reflect.New(info.typ).Elem()
 	for _, chain := range plan.allocs {
-		field, err := walkIndexChain(v, chain, grow)
-		if err == nil && field.IsValid() && field.IsNil() && field.CanSet() {
-			err = grow.alloc(field, field.Type().Elem())
-		}
-		if err != nil {
-			return err
+		if field, _ := walkIndexChain(probe, chain, nil); field.IsValid() && field.IsNil() && field.CanSet() { //nolint:errcheck // nothing refuses without a tracker
+			field.Set(reflect.New(field.Type().Elem()))
+			d.allocs = append(d.allocs, chain)
 		}
 	}
+	fills := false
 	for i := range plan.steps {
 		s := &plan.steps[i]
 		f := s.field
-		if f.def == nil || f.isRequired || f.def.unsupported || f.def.err != nil {
+		if f.def == nil || f.isRequired || f.def.unsupported || f.def.err != nil ||
+			!f.def.slice.IsValid() && !f.def.val.IsValid() { // a value that does not convert sets nothing
 			continue
 		}
-		field, err := walkIndexChain(v, s.index, grow)
+		field, _ := walkIndexChain(probe, s.index, nil) //nolint:errcheck // nothing refuses without a tracker
+		if !field.IsValid() || !field.CanSet() {
+			continue // no element can take it
+		}
+		if f.def.slice.IsValid() || f.typ.Kind() == reflect.Pointer || chainHasPointer(info.typ, s.index) {
+			d.steps = append(d.steps, i)
+			continue
+		}
+		own, _ := walkIndexChain(shared, s.index, nil) //nolint:errcheck // no pointer lies on the way
+		setDefault(f, own, nil, 0)
+		fills = fills || !own.IsZero()
+	}
+	if size := int(info.typ.Size()); fills && size > 0 {
+		n := min(max(elemFilledBytes/size, 1), maxParserIndex+1)
+		d.filled = reflect.MakeSlice(reflect.SliceOf(info.typ), n, n)
+		for i := range n {
+			d.filled.Index(i).Set(shared)
+		}
+	}
+	info.asElementDefaults.Store(d)
+	return d
+}
+
+// chainHasPointer reports whether the field index chain from the struct t
+// passes through a pointer before its last field.
+func chainHasPointer(t reflect.Type, chain []int) bool {
+	for _, fi := range chain[:len(chain)-1] {
+		if t = t.Field(fi).Type; t.Kind() == reflect.Pointer {
+			return true
+		}
+	}
+	return false
+}
+
+// allocate allocates the embedded pointers of v, a new element, and sets the
+// defaults that are each element's own, all counted toward grow, an
+// allocation as at least elemAllocFloor.
+func (d *elementDefaults) allocate(v reflect.Value, grow *growTracker) error {
+	for _, chain := range d.allocs {
+		field, err := walkElementChain(v, chain, grow)
+		if err == nil && field.IsValid() && field.IsNil() && field.CanSet() {
+			err = allocInElement(field, grow)
+		}
 		if err != nil {
 			return err
 		}
-		if field.IsValid() && field.CanSet() && field.IsZero() && !setDefault(f, field, grow) {
+	}
+	for _, i := range d.steps {
+		s := &d.info.defaults.steps[i]
+		field, err := walkElementChain(v, s.index, grow)
+		if err != nil {
+			return err
+		}
+		if field.IsValid() && field.CanSet() && field.IsZero() && !setDefault(s.field, field, grow, elemAllocFloor) {
 			return errAllocLimit
 		}
 	}
+	return nil
+}
+
+// walkElementChain is walkIndexChain in a new slice element: a pointer it
+// allocates on the way counts as at least elemAllocFloor.
+func walkElementChain(v reflect.Value, chain []int, grow *growTracker) (reflect.Value, error) {
+	for j, fi := range chain {
+		if j > 0 && v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				if !v.CanSet() {
+					return reflect.Value{}, nil
+				}
+				if err := allocInElement(v, grow); err != nil {
+					return v, err
+				}
+			}
+			v = v.Elem()
+		}
+		v = v.Field(fi)
+	}
+	return v, nil
+}
+
+// allocInElement points the nil pointer v, which lies in a new slice element,
+// at a new value, counted as at least elemAllocFloor.
+func allocInElement(v reflect.Value, grow *growTracker) error {
+	t := v.Type().Elem()
+	if err := grow.charge(1, max(t.Size(), elemAllocFloor)); err != nil {
+		return err
+	}
+	v.Set(reflect.New(t))
 	return nil
 }
 
@@ -1437,10 +1584,11 @@ type growTracker struct {
 }
 
 // charge counts n values of size sz toward maxAllocBytes, unless g is nil, as
-// it is for the setDefaults walk in the destination itself. Checked before adding, so the count cannot
-// wrap and what is refused costs nothing. The product is taken in full, as a
-// slice of pointers charges once per element and a division would cost more
-// than the rest of the check; a high word means it cannot fit.
+// it is for the setDefaults walk in the destination itself. Checked before
+// adding, so the count cannot wrap and what is refused costs nothing. The
+// product is taken in full, as a slice of pointers charges once per element
+// and a division would cost more than the rest of the check; a high word
+// means it cannot fit.
 func (g *growTracker) charge(n int, sz uintptr) error {
 	if g == nil {
 		return nil

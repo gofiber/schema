@@ -1376,6 +1376,9 @@ type structInfo struct {
 	pointed atomic.Pointer[pointedSet]
 	// asElement caches elementPlan, the struct as a slice element.
 	asElement atomic.Pointer[elementPlan]
+	// asElementDefaults caches elementDefaults, what the struct takes as a
+	// slice element the decoder makes.
+	asElementDefaults atomic.Pointer[elementDefaults]
 	// elementsChecked caches checksElements: 0 until asked, then 1 for no
 	// and 2 for yes.
 	elementsChecked atomic.Int32

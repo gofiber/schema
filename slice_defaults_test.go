@@ -312,3 +312,159 @@ func TestDefaultsInSliceElementsCountTowardBudget(t *testing.T) {
 		}
 	}
 }
+
+type RunAudit struct {
+	By    string `schema:"by,default:system"`
+	Level int    `schema:"level"`
+}
+
+type runMoney struct {
+	Currency string  `schema:"currency,default:EUR"`
+	Amount   float64 `schema:"amount,default:9.5"`
+}
+
+// runLine has a default of every kind an element takes: scalars, one that is
+// the zero value, one in a struct held by value, one behind an embedded
+// pointer, a pointer and a slice, and beside them one whose value does not
+// convert and one in a field that cannot be set, which both set nothing.
+type runLine struct {
+	*RunAudit
+	Unit   *string  `schema:"unit,default:pc"`
+	SKU    string   `schema:"sku"`
+	Tags   []string `schema:"tags,default:a|b"`
+	Price  runMoney `schema:"price"`
+	Qty    int      `schema:"qty,default:1"`
+	Zero   int      `schema:"zero,default:0"`
+	Bad    int      `schema:"bad,default:x"`
+	hidden int      `schema:"hidden,default:9"`
+	Active bool     `schema:"active,default:true"`
+}
+
+// The defaults that allocate nothing are copied into the elements a slice
+// gains, one by one for a few and as runs for many, and the others are each
+// element's own. Whichever way an element is made, in a short run, in a long
+// one that takes several copies, or behind a pointer, it holds what a struct
+// held by value does, and shares no pointer or slice with another.
+func TestDefaultsInSliceElementsCopiedInRuns(t *testing.T) {
+	t.Parallel()
+	type order struct {
+		First runLine    `schema:"first"`
+		Short []runLine  `schema:"short"`
+		Long  []runLine  `schema:"long"`
+		Ptrs  []*runLine `schema:"ptrs"`
+	}
+	keys := []string{"short.2.sku", "short.5.sku", "long.1000.sku", "ptrs.3.sku", "ptrs.0.sku"}
+	values := []string{"x", "x", "x", "x", "x"}
+	d := NewDecoder()
+	var fromMap, fromPairs order
+	if err := d.Decode(&fromMap, pairsMap(keys, values)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DecodeValues(&fromPairs, keys, values); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []*order{&fromMap, &fromPairs} {
+		want := o.First
+		if want.RunAudit == nil || want.By != "system" || want.Unit == nil || *want.Unit != "pc" || !slices.Equal(want.Tags, []string{"a", "b"}) ||
+			want.Price != (runMoney{"EUR", 9.5}) || want.Qty != 1 || want.Zero != 0 || want.Bad != 0 || want.hidden != 0 || !want.Active {
+			t.Fatalf("the struct held by value: got %+v", want)
+		}
+		if len(o.Short) != 6 || len(o.Long) != maxParserIndex+1 || len(o.Ptrs) != 4 || o.Ptrs[1] != nil || o.Ptrs[2] != nil {
+			t.Fatalf("got %d, %d and %d elements", len(o.Short), len(o.Long), len(o.Ptrs))
+		}
+		named := want
+		named.SKU = "x"
+		elems := map[string]*runLine{"ptrs.0": o.Ptrs[0], "ptrs.3": o.Ptrs[3]}
+		for i := range o.Short {
+			elems["short."+strconv.Itoa(i)] = &o.Short[i]
+		}
+		for i := range o.Long {
+			elems["long."+strconv.Itoa(i)] = &o.Long[i]
+		}
+		audits, units, tags := map[*RunAudit]bool{want.RunAudit: true}, map[*string]bool{want.Unit: true}, map[*string]bool{&want.Tags[0]: true}
+		for name, l := range elems {
+			if w := want; !reflect.DeepEqual(*l, w) && !reflect.DeepEqual(*l, named) {
+				t.Fatalf("%s: got %+v, want %+v", name, *l, w)
+			}
+			if audits[l.RunAudit] || units[l.Unit] || tags[&l.Tags[0]] {
+				t.Fatalf("%s shares a pointer or a slice with another element", name)
+			}
+			audits[l.RunAudit], units[l.Unit], tags[&l.Tags[0]] = true, true, true
+		}
+		for _, name := range keys {
+			if l := elems[strings.TrimSuffix(name, ".sku")]; l.SKU != "x" {
+				t.Fatalf("%s: got %q", name, l.SKU)
+			}
+		}
+	}
+}
+
+// An allocation that the defaults make in a new element counts as at least
+// elemAllocFloor toward the budget: one key makes a thousand elements, and an
+// allocation of a byte costs far more than a byte does.
+func TestDefaultsInSliceElementsCountAllocationsAtLeast(t *testing.T) {
+	t.Parallel()
+	type tiny struct {
+		U *int8 `schema:"u,default:1"`
+		X int8  `schema:"x"`
+	}
+	type dst struct {
+		Rows []struct {
+			Items []tiny `schema:"items"`
+		} `schema:"rows"`
+	}
+	// What one key counts: a thousand and one elements, with a default each.
+	per := (maxParserIndex + 1) * (int(reflect.TypeFor[tiny]().Size()) + elemAllocFloor)
+	fit := (maxAllocBytes - 8<<10) / per // less what the rows themselves take
+	if less := (maxParserIndex + 1) * (int(reflect.TypeFor[tiny]().Size()) + 1); (fit+1)*less > maxAllocBytes/2 {
+		t.Fatalf("%d keys would fill the budget by the bytes they allocate alone", fit+1)
+	}
+	keys, values := make([]string, fit+1), make([]string, fit+1)
+	for i := range keys {
+		// The highest row first, so that the rows are made once.
+		keys[i], values[i] = "rows."+strconv.Itoa(fit-i)+".items."+strconv.Itoa(maxParserIndex)+".x", "1"
+	}
+	d := NewDecoder()
+	var s dst
+	if err := d.DecodeValues(&s, keys[1:], values[1:]); err != nil {
+		t.Fatalf("%d keys: %v", fit, err)
+	}
+	for i, it := range s.Rows[0].Items {
+		if it.U == nil || *it.U != 1 {
+			t.Fatalf("rows.0.items.%d: got %+v, want its default", i, it)
+		}
+	}
+	err := d.DecodeValues(&dst{}, keys, values)
+	if want := (MultiError{keys[fit]: errAllocLimit}); !reflect.DeepEqual(err, want) {
+		t.Fatalf("%d keys: got %v, want %v", fit+1, err, want)
+	}
+}
+
+// One key that names a high index makes a thousand elements; defaulting them
+// costs a copy, not a walk of each.
+func BenchmarkSliceGapDefaultsDecode(b *testing.B) {
+	type line struct {
+		SKU      string `schema:"sku"`
+		Currency string `schema:"currency,default:EUR"`
+		Qty      int    `schema:"qty,default:1"`
+		Active   bool   `schema:"active,default:true"`
+	}
+	type order struct {
+		Lines []line `schema:"lines"`
+	}
+	type book struct {
+		Orders []order `schema:"orders"`
+	}
+	keys, values := make([]string, 16), make([]string, 16)
+	for i := range keys {
+		keys[i], values[i] = "orders."+strconv.Itoa(len(keys)-1-i)+".lines."+strconv.Itoa(maxParserIndex)+".sku", "x"
+	}
+	d := NewDecoder()
+	b.ReportAllocs()
+	for b.Loop() {
+		var bk book
+		if err := d.DecodeValues(&bk, keys, values); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
