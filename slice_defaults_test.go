@@ -2,6 +2,7 @@ package schema
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
@@ -64,13 +65,14 @@ func requireDefaulted(t *testing.T, name string, l *elemLine) {
 	}
 }
 
-// An element of a slice of structs that the decoder makes takes its defaults,
-// and has its embedded pointers allocated, as a struct held by value does: one
-// a key names, one an index above leaves in between, one behind a pointer
-// element, one of a slice behind a pointer, of a slice in an element, and of a
-// slice promoted from an embedded struct. A nil pointer element that no key
-// names stays nil, no struct in an array is touched, and a value a key sends,
-// zero included and in any spelling, takes the default's place.
+// An element of a slice of structs that the decoder makes and a key names takes
+// its defaults, and has its embedded pointers allocated, as a struct held by
+// value does: one a key names directly or on the way to another, one behind a
+// pointer element, one of a slice behind a pointer, of a slice in an element,
+// and of a slice promoted from an embedded struct. An element that no key
+// names, one an index above leaves in between, stays zero, a nil pointer
+// element stays nil, no struct in an array is touched, and a value a key
+// sends, zero included and in any spelling, takes the default's place.
 func TestDefaultsInSliceElements(t *testing.T) {
 	t.Parallel()
 	keys := []string{
@@ -95,11 +97,13 @@ func TestDefaultsInSliceElements(t *testing.T) {
 				t.Fatalf("decoded %+v", o)
 			}
 			for name, l := range map[string]*elemLine{
-				"first": &o.First, "lines.0": &o.Lines[0], "lines.1": &o.Lines[1], "plines.1": o.PLines[1],
-				"linesp.0": &(*o.LinesP)[0], "groups.0.first": &o.Groups[0].First, "groups.1.first": &o.Groups[1].First,
-				"groups.1.lines.0": &o.Groups[1].Lines[0], "groups.1.lines.1": &o.Groups[1].Lines[1],
+				"first": &o.First, "lines.1": &o.Lines[1], "plines.1": o.PLines[1],
+				"linesp.0": &(*o.LinesP)[0], "groups.1.first": &o.Groups[1].First, "groups.1.lines.1": &o.Groups[1].Lines[1],
 			} {
 				requireDefaulted(t, name, l)
+			}
+			if !reflect.ValueOf(o.Lines[0]).IsZero() || !reflect.ValueOf(o.Groups[0]).IsZero() || !reflect.ValueOf(o.Groups[1].Lines[0]).IsZero() {
+				t.Errorf("got %+v, %+v and %+v, want the elements no key names zero", o.Lines[0], o.Groups[0], o.Groups[1].Lines[0])
 			}
 			if l := o.Lines[2]; l.Qty != 0 || !slices.Equal(l.Tags, []string{"c"}) || l.Unit == nil || l.ElemDims == nil {
 				t.Errorf("lines.2: got qty %d, tags %q and unit %v, want what was sent and the default unit", l.Qty, l.Tags, l.Unit)
@@ -118,32 +122,41 @@ func TestDefaultsInSliceElements(t *testing.T) {
 // too, also under ExactNames.
 func TestDefaultsInSliceElementsAlone(t *testing.T) {
 	t.Parallel()
+	type item struct {
+		Qty int    `schema:"qty,default:1"`
+		SKU string `schema:"sku"`
+	}
 	type cart struct {
-		Items []elemDef `schema:"items"`
+		Items []item `schema:"items"`
 	}
 	for _, exact := range []bool{false, true} {
 		d := NewDecoder()
 		d.ExactNames(exact)
 		var c cart
-		if err := d.Decode(&c, map[string][]string{"items.1.qty": {"0"}, "items.3.qty": {"5"}}); err != nil {
+		if err := d.Decode(&c, map[string][]string{"items.1.qty": {"0"}, "items.3.sku": {"x"}}); err != nil {
 			t.Fatal(err)
 		}
-		if got := []int{c.Items[0].Qty, c.Items[1].Qty, c.Items[2].Qty, c.Items[3].Qty}; !slices.Equal(got, []int{1, 0, 1, 5}) {
-			t.Errorf("exact=%v: got %v, want [1 0 1 5]", exact, got)
+		if got := []int{c.Items[0].Qty, c.Items[1].Qty, c.Items[2].Qty, c.Items[3].Qty}; !slices.Equal(got, []int{0, 0, 0, 1}) {
+			t.Errorf("exact=%v: got %v, want [0 0 0 1]", exact, got)
 		}
 	}
 }
 
-// An element takes the default under the keys that leave a struct held by value
-// with it, and keeps what the keys send under the others, whichever spelling
-// and entry point. Only an empty value without ZeroEmpty differs: it sets
-// nothing, so the destination keeps the zero the key leaves, as a key that names
-// it holds the default back, while an element keeps the default it was made with.
+// An element a key names takes the default under the keys that leave a struct
+// held by value with it, and keeps what the keys send under the others,
+// whichever spelling and entry point. Only an empty value without ZeroEmpty
+// differs: it sets nothing, so the destination keeps the zero the key leaves,
+// as a key that names it holds the default back, while an element keeps the
+// default it took when first named.
 func TestDefaultsInSliceElementsMatchDestination(t *testing.T) {
 	t.Parallel()
+	type named struct {
+		Qty  int    `schema:"qty,default:1"`
+		Note string `schema:"note"`
+	}
 	type pair struct {
-		First elemDef   `schema:"first"`
-		Lines []elemDef `schema:"lines"`
+		First named   `schema:"first"`
+		Lines []named `schema:"lines"`
 	}
 	tests := []struct {
 		pairs     string // below "first." and "lines.0."
@@ -170,7 +183,7 @@ func TestDefaultsInSliceElementsMatchDestination(t *testing.T) {
 				src += "&" + prefix + strings.ReplaceAll(tc.pairs, "&", "&"+prefix)
 			}
 		}
-		src += "&lines.1.qty=9" // grows the slice past the element the keys above name
+		src += "&lines.0.note=n&lines.1.qty=9" // names the element, and grows the slice past it
 		keys, values := splitPairs(strings.TrimPrefix(src, "&"))
 		element := tc.want
 		if tc.element != 0 {
@@ -198,6 +211,55 @@ func TestDefaultsInSliceElementsMatchDestination(t *testing.T) {
 	var p pair
 	if err := d.DecodeValues(&p, []string{"lines.00.qty", "lines.1.qty"}, []string{"0", "9"}); err != nil || p.Lines[0].Qty != 0 || p.Lines[1].Qty != 9 {
 		t.Fatalf("got %+v, %v", p.Lines, err)
+	}
+}
+
+// An element takes its defaults once, when a key first names it, so a zero a
+// key sends stays in any key order: also after its slice grew into another
+// array, or the slice holding it did. The elements no key names stay zero, and
+// the caller's keep what they hold.
+func TestDefaultsInSliceElementsOnceWhenNamed(t *testing.T) {
+	t.Parallel()
+	type item struct {
+		Qty int    `schema:"qty,default:1"`
+		SKU string `schema:"sku"`
+	}
+	type group struct {
+		Items []item `schema:"items"`
+	}
+	type form struct {
+		Lines  []item  `schema:"lines"`
+		Groups []group `schema:"groups"`
+	}
+	keys := []string{"lines.1.qty", "lines.1.sku", "lines.500.sku", "groups.0.items.2.sku", "groups.5.items.0.sku", "groups.0.items.1.qty", "lines.0.sku"}
+	values := []string{"0", "", "x", "y", "z", "0", "kept"}
+	d := NewDecoder()
+	d.ZeroEmpty(true)
+	check := func(how string, f *form) {
+		t.Helper()
+		got := []item{f.Lines[0], f.Lines[1], f.Lines[2], f.Lines[500], f.Groups[0].Items[0], f.Groups[0].Items[1], f.Groups[0].Items[2], f.Groups[5].Items[0]}
+		want := []item{{SKU: "kept"}, {}, {}, {1, "x"}, {}, {}, {1, "y"}, {1, "z"}}
+		if !slices.Equal(got, want) || len(f.Groups[1].Items) != 0 {
+			t.Fatalf("%s: got %+v, want %+v", how, got, want)
+		}
+	}
+	for range 300 {
+		f := form{Lines: []item{{SKU: "kept"}}}
+		if err := d.Decode(&f, pairsMap(keys, values)); err != nil {
+			t.Fatal(err)
+		}
+		check("Decode", &f)
+	}
+	for _, order := range [][]int{{0, 1, 2, 3, 4, 5, 6}, {6, 5, 4, 3, 2, 1, 0}, {2, 0, 4, 1, 6, 5, 3}} {
+		k, v := make([]string, len(order)), make([]string, len(order))
+		for i, j := range order {
+			k[i], v[i] = keys[j], values[j]
+		}
+		f := form{Lines: []item{{SKU: "kept"}}}
+		if err := d.DecodeValues(&f, k, v); err != nil {
+			t.Fatal(err)
+		}
+		check(fmt.Sprint("DecodeValues ", order), &f)
 	}
 }
 
@@ -248,7 +310,7 @@ func TestDefaultsInSliceElementsDecodedWhole(t *testing.T) {
 // Setting an element's defaults counts toward the budget where it allocates,
 // the slice or pointer a default sets and the value behind an embedded pointer,
 // and a key it has no room for is refused. Scalar defaults allocate nothing, so
-// any number of elements takes them.
+// any number of named elements takes them.
 func TestDefaultsInSliceElementsCountTowardBudget(t *testing.T) {
 	t.Parallel()
 	type scalars struct {
@@ -293,10 +355,11 @@ func TestDefaultsInSliceElementsCountTowardBudget(t *testing.T) {
 			Items []allocating `schema:"items"`
 		} `schema:"rows"`
 	}
-	per := int(reflect.TypeFor[allocating]().Size()+reflect.TypeFor[Pad]().Size()) + 8*8 + 8
+	// What each key's element allocates for its defaults: one key names one.
+	per := int(reflect.TypeFor[Pad]().Size()) + 8*8 + elemAllocFloor
 	keys, values := []string{}, []string{}
-	for i := 0; len(keys)*(maxParserIndex+1)*per < 2*maxAllocBytes; i++ {
-		keys, values = append(keys, "rows."+strconv.Itoa(i)+".items."+strconv.Itoa(maxParserIndex)+".x"), append(values, "1")
+	for i := 0; len(keys)*per < 2*maxAllocBytes; i++ {
+		keys, values = append(keys, rowsKey(i, "x")), append(values, "1")
 	}
 	var s dst
 	err := NewDecoder().DecodeValues(&s, keys, values)
@@ -347,12 +410,12 @@ type runLine struct {
 	Active bool     `schema:"active,default:true"`
 }
 
-// The defaults that allocate nothing are copied into the elements a slice
-// gains, one by one for a few and as runs for many, and the others are each
-// element's own. Whichever way an element is made, in a short run, in a long
-// one that takes several copies, or behind a pointer, it holds what a struct
-// held by value does, and shares no pointer or slice with another.
-func TestDefaultsInSliceElementsCopiedInRuns(t *testing.T) {
+// The defaults that allocate nothing are copied into an element as a key names
+// it, and the others are each element's own. Whichever way an element is made,
+// at a low index, past a thousand that stay zero, or behind a pointer, it holds
+// what a struct held by value does, and shares no pointer or slice with
+// another.
+func TestDefaultsInSliceElementsAreTheirOwn(t *testing.T) {
 	t.Parallel()
 	type order struct {
 		First runLine    `schema:"first"`
@@ -382,18 +445,17 @@ func TestDefaultsInSliceElementsCopiedInRuns(t *testing.T) {
 		}
 		named := want
 		named.SKU = "x"
-		elems := map[string]*runLine{"ptrs.0": o.Ptrs[0], "ptrs.3": o.Ptrs[3]}
-		for i := range o.Short {
-			elems["short."+strconv.Itoa(i)] = &o.Short[i]
-		}
-		for i := range o.Long {
-			elems["long."+strconv.Itoa(i)] = &o.Long[i]
+		elems := map[string]*runLine{"ptrs.0": o.Ptrs[0], "ptrs.3": o.Ptrs[3], "short.2": &o.Short[2], "short.5": &o.Short[5], "long.1000": &o.Long[1000]}
+		for _, l := range []runLine{o.Short[0], o.Short[4], o.Long[0], o.Long[999]} {
+			if !reflect.ValueOf(l).IsZero() {
+				t.Fatalf("got %+v, want an element no key names zero", l)
+			}
 		}
 		audits, trails := map[*RunAudit]bool{want.RunAudit: true}, map[*RunTrail]bool{want.RunTrail: true}
 		units, tags := map[*string]bool{want.Unit: true}, map[*string]bool{&want.Tags[0]: true}
 		for name, l := range elems {
-			if w := want; !reflect.DeepEqual(*l, w) && !reflect.DeepEqual(*l, named) {
-				t.Fatalf("%s: got %+v, want %+v", name, *l, w)
+			if !reflect.DeepEqual(*l, named) {
+				t.Fatalf("%s: got %+v, want %+v", name, *l, named)
 			}
 			if audits[l.RunAudit] || trails[l.RunTrail] || units[l.Unit] || tags[&l.Tags[0]] {
 				t.Fatalf("%s shares a pointer or a slice with another element", name)
@@ -413,18 +475,26 @@ func TestDefaultsInSliceElementsCopiedInRuns(t *testing.T) {
 // default, as the one in an embedded struct that has a default option itself.
 func TestDefaultsInSliceElementsAllocateOnTheWay(t *testing.T) {
 	t.Parallel()
-	var s struct {
-		First  DefaultsOuter    `schema:"first"`
-		Outers []DefaultsOuter  `schema:"outers"`
-		Ptrs   []*DefaultsOuter `schema:"ptrs"`
+	type outer struct {
+		DefaultsOuter
+		Name string `schema:"name"`
 	}
-	if err := NewDecoder().Decode(&s, map[string][]string{"outers.2.x": {"7"}, "ptrs.0.x": {"7"}}); err != nil {
+	var s struct {
+		First  outer    `schema:"first"`
+		Outers []outer  `schema:"outers"`
+		Ptrs   []*outer `schema:"ptrs"`
+	}
+	src := map[string][]string{"outers.0.name": {"a"}, "outers.1.name": {"b"}, "outers.3.x": {"7"}, "ptrs.0.x": {"7"}}
+	if err := NewDecoder().Decode(&s, src); err != nil {
 		t.Fatal(err)
 	}
 	if s.First.DefaultsMid == nil || s.First.DefaultsDeep == nil || s.First.X != 5 {
 		t.Fatalf("the struct held by value: got %+v", s.First)
 	}
-	for i, o := range append(s.Outers, *s.Ptrs[0]) {
+	if s.Outers[2].DefaultsMid != nil {
+		t.Fatalf("element 2, which no key names: got %+v", s.Outers[2])
+	}
+	for i, o := range []outer{s.Outers[0], s.Outers[1], s.Outers[3], *s.Ptrs[0]} {
 		want := 5
 		if i >= 2 {
 			want = 7
@@ -439,8 +509,8 @@ func TestDefaultsInSliceElementsAllocateOnTheWay(t *testing.T) {
 }
 
 // An allocation that the defaults make in a new element counts as at least
-// elemAllocFloor toward the budget: one key makes a thousand elements, and an
-// allocation of a byte costs far more than a byte does.
+// elemAllocFloor toward the budget: an allocation of a byte costs far more than
+// a byte does.
 func TestDefaultsInSliceElementsCountAllocationsAtLeast(t *testing.T) {
 	t.Parallel()
 	type tiny struct {
@@ -452,35 +522,39 @@ func TestDefaultsInSliceElementsCountAllocationsAtLeast(t *testing.T) {
 			Items []tiny `schema:"items"`
 		} `schema:"rows"`
 	}
-	// What one key counts: a thousand and one elements, with a default each.
-	per := (maxParserIndex + 1) * (int(reflect.TypeFor[tiny]().Size()) + elemAllocFloor)
-	fit := (maxAllocBytes - 8<<10) / per // less what the rows themselves take
-	if less := (maxParserIndex + 1) * (int(reflect.TypeFor[tiny]().Size()) + 1); (fit+1)*less > maxAllocBytes/2 {
-		t.Fatalf("%d keys would fill the budget by the bytes they allocate alone", fit+1)
+	// Each key names an element of its own, and more of them than the floor
+	// leaves room for, though their arrays and a byte each would fit.
+	n := maxAllocBytes/elemAllocFloor + 1
+	if n*(int(reflect.TypeFor[tiny]().Size())+1)*2 > maxAllocBytes {
+		t.Fatalf("%d keys would fill the budget by the bytes they allocate alone", n)
 	}
-	keys, values := make([]string, fit+1), make([]string, fit+1)
+	keys, values := make([]string, n), make([]string, n)
 	for i := range keys {
-		// The highest row first, so that the rows are made once.
-		keys[i], values[i] = "rows."+strconv.Itoa(fit-i)+".items."+strconv.Itoa(maxParserIndex)+".x", "1"
+		keys[i], values[i] = rowsKey(i, "x"), "1"
 	}
-	d := NewDecoder()
 	var s dst
-	if err := d.DecodeValues(&s, keys[1:], values[1:]); err != nil {
-		t.Fatalf("%d keys: %v", fit, err)
+	err := NewDecoder().DecodeValues(&s, keys, values)
+	var me MultiError
+	if !errors.As(err, &me) || !errors.Is(me[keys[n-1]], errAllocLimit) || me[keys[0]] != nil {
+		t.Fatalf("%d keys: got %.200v, want the last key refused past the budget", n, err)
 	}
 	for i, it := range s.Rows[0].Items {
 		if it.U == nil || *it.U != 1 {
 			t.Fatalf("rows.0.items.%d: got %+v, want its default", i, it)
 		}
 	}
-	err := d.DecodeValues(&dst{}, keys, values)
-	if want := (MultiError{keys[fit]: errAllocLimit}); !reflect.DeepEqual(err, want) {
-		t.Fatalf("%d keys: got %v, want %v", fit+1, err, want)
-	}
 }
 
-// One key that names a high index makes a thousand elements; defaulting them
-// costs a copy, not a walk of each.
+// rowsKey is the i-th key of a form that names every element of rows.N.items
+// once, below the field name, the highest index of a row first: so each row's
+// array is made once, and what the keys allocate is what their elements do.
+func rowsKey(i int, name string) string {
+	row, idx := i/(maxParserIndex+1), maxParserIndex-i%(maxParserIndex+1)
+	return "rows." + strconv.Itoa(row) + ".items." + strconv.Itoa(idx) + "." + name
+}
+
+// One key that names a high index makes a thousand elements, which take no
+// defaults until a key names them.
 func BenchmarkSliceGapDefaultsDecode(b *testing.B) {
 	type line struct {
 		SKU      string `schema:"sku"`
@@ -576,7 +650,7 @@ func TestDefaultsOfNamedFloats(t *testing.T) {
 	}
 	check("destination", &l)
 	var f form
-	if err := d.Decode(&f, map[string][]string{"lines.1.qty": {"1"}, "ptrs.0.qty": {"1"}}); err != nil {
+	if err := d.Decode(&f, map[string][]string{"lines.0.qty": {"1"}, "lines.1.qty": {"1"}, "ptrs.0.qty": {"1"}}); err != nil {
 		t.Fatal(err)
 	}
 	check("lines.0", &f.Lines[0])

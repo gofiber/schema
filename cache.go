@@ -1686,7 +1686,7 @@ type fieldInfo struct {
 	elemStruct reflect.Type
 	// elemDefaults tells whether elemStruct has defaults to set or embedded
 	// pointers to allocate, and whether the slice holds its elements by value
-	// or by pointer, see defaultElements.
+	// or by pointer, see defaultElement.
 	elemDefaults uint8
 	// isAnonymous indicates whether the field is embedded in the struct, and
 	// expanded as such: an embedded pointer leading back to the struct is a

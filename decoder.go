@@ -853,69 +853,130 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 	return errs
 }
 
-// defaultElements sets the defaults of the elements of v, a slice of structs
-// the field f holds, that the decoder makes, and allocates their embedded
-// pointers, as the defaults walk does in the destination: the struct elements
-// from fresh to n, which it just added, or the element idx if it is a nil
-// pointer, which it allocates for the key that names it, while a nil pointer
-// no key names stays nil. It runs before the keys below an element are
-// decoded, so that a value a key sends, zero included, takes the default's
-// place. An element that decodes itself is left alone, as keys set it whole.
-// The caller has found that f.elemDefaults is set.
-//
-// One key can add a thousand elements, so what it costs to default one is
-// kept to what the budget counts: the defaults that allocate nothing are
-// copied into the new elements as runs, at the cost of the copy, and what an
-// element allocates for itself counts as at least elemAllocFloor an
-// allocation.
-func (d *Decoder) defaultElements(v reflect.Value, fresh, n, idx int, f *fieldInfo, grow *growTracker) error {
-	def := d.cache.elementDefaults(d.cache.get(f.elemStruct))
-	if f.elemDefaults == elemDefaultsByValue {
-		if def.filled.IsValid() {
-			if n-fresh < elemCopyMin {
-				for i := fresh; i < n; i++ {
-					v.Index(i).Set(def.filled.Index(0))
-				}
-			} else {
-				for i, run := fresh, def.filled.Len(); i < n; i += run {
-					reflect.Copy(v.Slice(i, min(i+run, n)), def.filled)
-				}
-			}
-		}
-		if def.allocates() {
-			for i := fresh; i < n; i++ {
-				if err := def.allocate(v.Index(i), grow); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
+// defaultElement defaults the element idx of v, the slice field f holds, when a
+// key first names one the call made: before the keys below it, so they win. An
+// element no key names stays zero, as one key can add a thousand of them.
+func (d *Decoder) defaultElement(v reflect.Value, idx int, f *fieldInfo, grow *growTracker) error {
 	e := v.Index(idx)
-	if !e.IsNil() || !e.CanSet() {
+	if f.elemDefaults == elemDefaultsByPointer {
+		if !e.IsNil() || !e.CanSet() {
+			return nil
+		}
+		if err := grow.alloc(e, f.elemStruct); err != nil {
+			return err
+		}
+		e = e.Elem()
+	} else if !grow.defaulted.take(v.UnsafePointer(), idx) {
 		return nil
 	}
-	if err := grow.alloc(e, f.elemStruct); err != nil {
-		return err
-	}
+	def := d.cache.elementDefaults(d.cache.get(f.elemStruct))
 	if def.filled.IsValid() {
-		e.Elem().Set(def.filled.Index(0))
+		e.Set(def.filled)
 	}
-	return def.allocate(e.Elem(), grow)
+	return def.allocate(e, grow)
 }
 
-// elemCopyMin is the number of new elements from which their defaults are
-// copied in as runs, each of which takes a slice header, rather than element
-// by element.
-const elemCopyMin = 8
+// defaultedElements records, per array of a slice the call grew, the elements
+// that took their defaults. Holding the arrays keeps their addresses unique.
+type defaultedElements struct {
+	inline [2]defaultedArray
+	n      int
+	more   map[unsafe.Pointer]*defaultedArray
+}
 
-// elemFilledBytes bounds the run of filled elements kept per element type.
-const elemFilledBytes = 16 << 10
+// defaultedArray is the record of one array: bit i for element i, past the
+// first 64 only once an index goes there.
+type defaultedArray struct {
+	array unsafe.Pointer
+	low   uint64
+	high  *[maxParserIndex / 64]uint64
+}
+
+// defaultedBytes is what each array recorded counts toward maxAllocBytes,
+// inline or not, so that the count does not depend on the order of the keys.
+const defaultedBytes = unsafe.Sizeof(defaultedArray{}) + unsafe.Sizeof([maxParserIndex / 64]uint64{}) + elementIndexBytes
+
+// word returns the word that holds the bit of element i.
+func (a *defaultedArray) word(i int) *uint64 {
+	if i < 64 {
+		return &a.low
+	}
+	if a.high == nil {
+		a.high = new([maxParserIndex / 64]uint64)
+	}
+	return &a.high[i/64-1]
+}
+
+// find returns the record of the array, nil if it has none.
+func (r *defaultedElements) find(array unsafe.Pointer) *defaultedArray {
+	for i := range r.n {
+		if r.inline[i].array == array {
+			return &r.inline[i]
+		}
+	}
+	return r.more[array]
+}
+
+// grew follows a slice from the array was to now; on its first growth, its
+// first fresh elements, the caller's, count as done.
+func (r *defaultedElements) grew(was, now unsafe.Pointer, fresh int, grow *growTracker) error {
+	for i := range r.n {
+		if r.inline[i].array == was {
+			r.inline[i].array = now
+			return nil
+		}
+	}
+	if a, ok := r.more[was]; ok {
+		delete(r.more, was)
+		r.more[now] = a
+		return nil
+	}
+	if err := grow.charge(1, defaultedBytes); err != nil {
+		return err
+	}
+	if r.n < len(r.inline) {
+		r.inline[r.n].array = now
+		r.inline[r.n].markFirst(fresh)
+		r.n++
+		return nil
+	}
+	if r.more == nil {
+		r.more = make(map[unsafe.Pointer]*defaultedArray)
+	}
+	// Kept apart from the inline records, which would otherwise be taken to
+	// go to the heap with it.
+	a := new(defaultedArray)
+	a.markFirst(fresh)
+	r.more[now] = a
+	return nil
+}
+
+// markFirst sets the bits of the first n elements.
+func (a *defaultedArray) markFirst(n int) {
+	for i := 0; i < n; i += 64 {
+		*a.word(i) = ^uint64(0) >> max(64-(n-i), 0)
+	}
+}
+
+// take reports whether the element idx of the array is one the call added
+// that has not taken its defaults yet, and records that it has.
+func (r *defaultedElements) take(array unsafe.Pointer, idx int) bool {
+	a := r.find(array)
+	if a == nil {
+		return false // a slice the call did not grow
+	}
+	w, bit := a.word(idx), uint64(1)<<(idx%64)
+	if *w&bit != 0 {
+		return false
+	}
+	*w |= bit
+	return true
+}
 
 // elemAllocFloor is the least an allocation made in a new slice element counts
 // toward maxAllocBytes: the value behind an embedded pointer, or the slice or
-// pointer a default sets. One key can make a thousand elements, and an
-// allocation of a few bytes costs far more than its bytes do.
+// pointer a default sets. An allocation of a few bytes costs far more than its
+// bytes do.
 const elemAllocFloor = 64
 
 // elementDefaults is what a struct takes as a slice element the decoder
@@ -926,9 +987,9 @@ const elemAllocFloor = 64
 // report it under.
 type elementDefaults struct {
 	info *structInfo
-	// filled is a run of elements holding the defaults that allocate
-	// nothing and lie behind no pointer, which every element shares; invalid
-	// if there are none.
+	// filled is an element holding the defaults that allocate nothing and
+	// lie behind no pointer, which every element shares; invalid if there
+	// are none.
 	filled reflect.Value
 	// allocs lists the embedded pointers an element allocates, a pointer
 	// before those behind it, and steps the defaults that are fresh in each
@@ -949,11 +1010,6 @@ type elementAlloc struct {
 	filled reflect.Value
 }
 
-// allocates reports whether an element allocates anything.
-func (d *elementDefaults) allocates() bool {
-	return len(d.allocs) > 0 || len(d.steps) > 0
-}
-
 // elementDefaults returns what info's struct takes as a slice element, worked
 // out when first asked.
 func (c *cache) elementDefaults(info *structInfo) *elementDefaults {
@@ -963,7 +1019,7 @@ func (c *cache) elementDefaults(info *structInfo) *elementDefaults {
 	plan := &info.defaults
 	d := &elementDefaults{info: info}
 	// Worked out on two elements of its own: one given what every element
-	// shares, which fills the run, and one that allocates as an element
+	// shares, which becomes filled, and one that allocates as an element
 	// would, which tells the pointers and fields that can be set at all.
 	shared, probe := reflect.New(info.typ).Elem(), reflect.New(info.typ).Elem()
 
@@ -1035,12 +1091,8 @@ func (c *cache) elementDefaults(info *structInfo) *elementDefaults {
 			d.allocs[j].filled = reflect.Value{} // nothing but zeros to copy
 		}
 	}
-	if size := int(info.typ.Size()); fills && size > 0 {
-		n := min(max(elemFilledBytes/size, 1), maxParserIndex+1)
-		d.filled = reflect.MakeSlice(reflect.SliceOf(info.typ), n, n)
-		for i := range n {
-			d.filled.Index(i).Set(shared)
-		}
+	if fills {
+		d.filled = shared
 	}
 	info.asElementDefaults.Store(d)
 	return d
@@ -1617,6 +1669,8 @@ type growTracker struct {
 	// provided takes the fields with a default option that keys name, for
 	// the setDefaults walk; nil for a destination that has no walk.
 	provided *providedFields
+	// defaulted takes the slice elements that took their defaults.
+	defaulted defaultedElements
 }
 
 // charge counts n values of size sz toward maxAllocBytes, unless g is nil, as
@@ -1748,14 +1802,15 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 		if idx > d.maxSize {
 			return fmt.Errorf("%v index %d is larger than the configured maxSize %d", v.Kind(), idx, d.maxSize)
 		}
+		f := parts[0].field
 		if n := idx + 1; v.IsNil() || v.Len() < n {
-			fresh := v.Len() // the elements from here on are new
+			fresh, was := v.Len(), v.UnsafePointer() // the elements from fresh on are new
 			// Indices arrive in map order, so a slice is typically grown
 			// several times per call. Extending one this call allocated is
 			// free: the room past its length is ours and freshly zeroed.
 			slot, root := -1, false
 			if !nested {
-				slot, root = grow.slot(v.UnsafePointer()), parts[0].soleIndex >= 0
+				slot, root = grow.slot(was), parts[0].soleIndex >= 0
 			}
 			ours := slot >= 0 && slot < grow.n
 			if ours && n <= v.Cap() {
@@ -1786,13 +1841,14 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 					grow.record(slot, value.UnsafePointer())
 				}
 			}
-			if parts[0].field.elemDefaults != elemDefaultsNone {
-				if err := d.defaultElements(v, fresh, n, idx, parts[0].field, grow); err != nil {
+			if f.elemDefaults == elemDefaultsByValue {
+				if err := grow.defaulted.grew(was, v.UnsafePointer(), fresh, grow); err != nil {
 					return err
 				}
 			}
-		} else if parts[0].field.elemDefaults == elemDefaultsByPointer {
-			if err := d.defaultElements(v, idx, idx, idx, parts[0].field, grow); err != nil {
+		}
+		if f.elemDefaults != elemDefaultsNone {
+			if err := d.defaultElement(v, idx, f, grow); err != nil {
 				return err
 			}
 		}
