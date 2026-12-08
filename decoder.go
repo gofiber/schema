@@ -932,13 +932,23 @@ type elementDefaults struct {
 	// nothing and lie behind no pointer, which every element shares; invalid
 	// if there are none.
 	filled reflect.Value
-	// allocs holds the index chains of the embedded pointers that an element
-	// allocates, and steps the defaults that are each element's own, as
-	// indexes into the plan's steps: a slice or a pointer, fresh in each, and
-	// any default behind one of those embedded pointers. Each is one that an
-	// element can take, so an element they are run for allocates, and counts.
-	allocs [][]int
+	// allocs lists the embedded pointers an element allocates, a pointer
+	// before those behind it, and steps the defaults that are fresh in each
+	// element, a slice or a pointer, as indexes into the plan's steps. Each
+	// is one an element can take, so an element they are run for allocates
+	// for each of them, and counts.
+	allocs []elementAlloc
 	steps  []int
+}
+
+// elementAlloc is an embedded pointer that a new element allocates.
+type elementAlloc struct {
+	chain []int        // to the pointer, from the element
+	typ   reflect.Type // what it points to
+	// filled is what the new value starts as: the defaults in it that
+	// allocate nothing and lie behind no further pointer, set once and
+	// copied in with the value; invalid if there are none.
+	filled reflect.Value
 }
 
 // allocates reports whether an element allocates anything.
@@ -958,13 +968,29 @@ func (c *cache) elementDefaults(info *structInfo) *elementDefaults {
 	// shares, which fills the run, and one that allocates as an element
 	// would, which tells the pointers and fields that can be set at all.
 	shared, probe := reflect.New(info.typ).Elem(), reflect.New(info.typ).Elem()
-	for _, chain := range plan.allocs {
-		if field, _ := walkIndexChain(probe, chain, nil); field.IsValid() && field.IsNil() && field.CanSet() { //nolint:errcheck // nothing refuses without a tracker
-			field.Set(reflect.New(field.Type().Elem()))
-			d.allocs = append(d.allocs, chain)
+
+	// The pointers an element allocates are the plan's, and any other on the
+	// way to one of its steps, which the walk allocates as it comes to it
+	// (see setDefaults): each is listed, so that none is left to be allocated
+	// on the way, and a pointer comes before those behind it.
+	chains := slices.Clone(plan.allocs)
+	for i := range plan.steps {
+		for _, prefix := range pointerPrefixes(info.typ, plan.steps[i].index) {
+			if !slices.ContainsFunc(chains, func(chain []int) bool { return slices.Equal(chain, prefix) }) {
+				chains = append(chains, prefix)
+			}
 		}
 	}
-	fills := false
+	slices.SortStableFunc(chains, func(a, b []int) int { return len(a) - len(b) })
+	for _, chain := range chains {
+		if field, _ := walkIndexChain(probe, chain, nil); field.IsValid() && field.IsNil() && field.CanSet() { //nolint:errcheck // nothing refuses without a tracker
+			t := field.Type().Elem()
+			field.Set(reflect.New(t))
+			d.allocs = append(d.allocs, elementAlloc{chain: chain, typ: t})
+		}
+	}
+
+	fills, fill := false, make([]bool, len(d.allocs))
 	for i := range plan.steps {
 		s := &plan.steps[i]
 		f := s.field
@@ -976,13 +1002,40 @@ func (c *cache) elementDefaults(info *structInfo) *elementDefaults {
 		if !field.IsValid() || !field.CanSet() {
 			continue // no element can take it
 		}
-		if f.def.slice.IsValid() || f.typ.Kind() == reflect.Pointer || chainHasPointer(info.typ, s.index) {
-			d.steps = append(d.steps, i)
+		if f.def.slice.IsValid() || f.typ.Kind() == reflect.Pointer {
+			d.steps = append(d.steps, i) // fresh in each element
 			continue
 		}
-		own, _ := walkIndexChain(shared, s.index, nil) //nolint:errcheck // no pointer lies on the way
+		// A default that allocates nothing is set once, in what its field
+		// lies in: the element, or the value behind the last pointer on the
+		// way to the field.
+		into, rest, behind := shared, s.index, -1
+		for j := range d.allocs {
+			if chain := d.allocs[j].chain; len(chain) < len(s.index) && len(chain) > len(s.index)-len(rest) && slices.Equal(s.index[:len(chain)], chain) {
+				behind, rest = j, s.index[len(chain):]
+			}
+		}
+		if behind >= 0 {
+			if len(pointerPrefixes(d.allocs[behind].typ, rest)) > 0 {
+				continue // behind a pointer no element can set, which the probe has told already
+			}
+			if !d.allocs[behind].filled.IsValid() {
+				d.allocs[behind].filled = reflect.New(d.allocs[behind].typ).Elem()
+			}
+			into = d.allocs[behind].filled
+		}
+		own, _ := walkIndexChain(into, rest, nil) //nolint:errcheck // no pointer lies on the way
 		setDefault(f, own, nil, 0)
-		fills = fills || !own.IsZero()
+		if behind >= 0 {
+			fill[behind] = fill[behind] || !own.IsZero()
+		} else {
+			fills = fills || !own.IsZero()
+		}
+	}
+	for j := range d.allocs {
+		if !fill[j] {
+			d.allocs[j].filled = reflect.Value{} // nothing but zeros to copy
+		}
 	}
 	if size := int(info.typ.Size()); fills && size > 0 {
 		n := min(max(elemFilledBytes/size, 1), maxParserIndex+1)
@@ -995,29 +1048,42 @@ func (c *cache) elementDefaults(info *structInfo) *elementDefaults {
 	return d
 }
 
-// chainHasPointer reports whether the field index chain from the struct t
-// passes through a pointer before its last field.
-func chainHasPointer(t reflect.Type, chain []int) bool {
-	for _, fi := range chain[:len(chain)-1] {
+// pointerPrefixes returns the prefixes of the field index chain from the
+// struct t that end at a pointer the chain passes through, the shortest
+// first.
+func pointerPrefixes(t reflect.Type, chain []int) [][]int {
+	var prefixes [][]int
+	for j, fi := range chain[:len(chain)-1] {
 		if t = t.Field(fi).Type; t.Kind() == reflect.Pointer {
-			return true
+			prefixes = append(prefixes, chain[:j+1])
+			t = t.Elem()
 		}
 	}
-	return false
+	return prefixes
 }
 
-// allocate allocates the embedded pointers of v, a new element, and sets the
-// defaults that are each element's own, all counted toward grow, an
-// allocation as at least elemAllocFloor.
+// allocate allocates the embedded pointers of v, a new element, each with the
+// defaults its value shares with every other, and sets the defaults that are
+// fresh in each element, all counted toward grow, an allocation as at least
+// elemAllocFloor.
 func (d *elementDefaults) allocate(v reflect.Value, grow *growTracker) error {
-	for _, chain := range d.allocs {
-		field, err := walkElementChain(v, chain, grow)
-		if err == nil && field.IsValid() && field.IsNil() && field.CanSet() {
-			err = allocInElement(field, grow)
-		}
+	for i := range d.allocs {
+		a := &d.allocs[i]
+		field, err := walkElementChain(v, a.chain, grow)
 		if err != nil {
 			return err
 		}
+		if !field.IsValid() || !field.IsNil() || !field.CanSet() {
+			continue
+		}
+		if err := grow.charge(1, max(a.typ.Size(), elemAllocFloor)); err != nil {
+			return err
+		}
+		p := reflect.New(a.typ)
+		if a.filled.IsValid() {
+			p.Elem().Set(a.filled)
+		}
+		field.Set(p)
 	}
 	for _, i := range d.steps {
 		s := &d.info.defaults.steps[i]

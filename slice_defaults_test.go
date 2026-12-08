@@ -313,7 +313,13 @@ func TestDefaultsInSliceElementsCountTowardBudget(t *testing.T) {
 	}
 }
 
+type RunTrail struct {
+	Note string `schema:"note,default:n/a"`
+	Seen bool   `schema:"seen,default:true"`
+}
+
 type RunAudit struct {
+	*RunTrail
 	By    string `schema:"by,default:system"`
 	Level int    `schema:"level"`
 }
@@ -324,9 +330,10 @@ type runMoney struct {
 }
 
 // runLine has a default of every kind an element takes: scalars, one that is
-// the zero value, one in a struct held by value, one behind an embedded
-// pointer, a pointer and a slice, and beside them one whose value does not
-// convert and one in a field that cannot be set, which both set nothing.
+// the zero value, one in a struct held by value, some behind an embedded
+// pointer and behind another in it, a pointer and a slice, and beside them one
+// whose value does not convert and one in a field that cannot be set, which
+// both set nothing.
 type runLine struct {
 	*RunAudit
 	Unit   *string  `schema:"unit,default:pc"`
@@ -365,7 +372,8 @@ func TestDefaultsInSliceElementsCopiedInRuns(t *testing.T) {
 	}
 	for _, o := range []*order{&fromMap, &fromPairs} {
 		want := o.First
-		if want.RunAudit == nil || want.By != "system" || want.Unit == nil || *want.Unit != "pc" || !slices.Equal(want.Tags, []string{"a", "b"}) ||
+		if want.RunAudit == nil || want.By != "system" || want.RunTrail == nil || want.Note != "n/a" || !want.Seen ||
+			want.Unit == nil || *want.Unit != "pc" || !slices.Equal(want.Tags, []string{"a", "b"}) ||
 			want.Price != (runMoney{"EUR", 9.5}) || want.Qty != 1 || want.Zero != 0 || want.Bad != 0 || want.hidden != 0 || !want.Active {
 			t.Fatalf("the struct held by value: got %+v", want)
 		}
@@ -381,21 +389,52 @@ func TestDefaultsInSliceElementsCopiedInRuns(t *testing.T) {
 		for i := range o.Long {
 			elems["long."+strconv.Itoa(i)] = &o.Long[i]
 		}
-		audits, units, tags := map[*RunAudit]bool{want.RunAudit: true}, map[*string]bool{want.Unit: true}, map[*string]bool{&want.Tags[0]: true}
+		audits, trails := map[*RunAudit]bool{want.RunAudit: true}, map[*RunTrail]bool{want.RunTrail: true}
+		units, tags := map[*string]bool{want.Unit: true}, map[*string]bool{&want.Tags[0]: true}
 		for name, l := range elems {
 			if w := want; !reflect.DeepEqual(*l, w) && !reflect.DeepEqual(*l, named) {
 				t.Fatalf("%s: got %+v, want %+v", name, *l, w)
 			}
-			if audits[l.RunAudit] || units[l.Unit] || tags[&l.Tags[0]] {
+			if audits[l.RunAudit] || trails[l.RunTrail] || units[l.Unit] || tags[&l.Tags[0]] {
 				t.Fatalf("%s shares a pointer or a slice with another element", name)
 			}
-			audits[l.RunAudit], units[l.Unit], tags[&l.Tags[0]] = true, true, true
+			audits[l.RunAudit], trails[l.RunTrail], units[l.Unit], tags[&l.Tags[0]] = true, true, true, true
 		}
 		for _, name := range keys {
 			if l := elems[strings.TrimSuffix(name, ".sku")]; l.SKU != "x" {
 				t.Fatalf("%s: got %q", name, l.SKU)
 			}
 		}
+	}
+}
+
+// An element allocates every pointer the walk would in a struct held by value,
+// also one that is no embedded pointer of the plan's but lies on the way to a
+// default, as the one in an embedded struct that has a default option itself.
+func TestDefaultsInSliceElementsAllocateOnTheWay(t *testing.T) {
+	t.Parallel()
+	var s struct {
+		First  DefaultsOuter    `schema:"first"`
+		Outers []DefaultsOuter  `schema:"outers"`
+		Ptrs   []*DefaultsOuter `schema:"ptrs"`
+	}
+	if err := NewDecoder().Decode(&s, map[string][]string{"outers.2.x": {"7"}, "ptrs.0.x": {"7"}}); err != nil {
+		t.Fatal(err)
+	}
+	if s.First.DefaultsMid == nil || s.First.DefaultsDeep == nil || s.First.X != 5 {
+		t.Fatalf("the struct held by value: got %+v", s.First)
+	}
+	for i, o := range append(s.Outers, *s.Ptrs[0]) {
+		want := 5
+		if i >= 2 {
+			want = 7
+		}
+		if o.DefaultsMid == nil || o.DefaultsDeep == nil || o.X != want {
+			t.Fatalf("element %d: got %+v, want X %d behind both pointers", i, o, want)
+		}
+	}
+	if s.Outers[0].DefaultsDeep == s.Outers[1].DefaultsDeep || s.Outers[0].DefaultsMid == s.Outers[1].DefaultsMid {
+		t.Fatal("two elements share a pointer")
 	}
 }
 

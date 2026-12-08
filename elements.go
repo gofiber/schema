@@ -411,9 +411,10 @@ func hopsStartWith(hops []pathHop, chain []int) (starts, whole bool) {
 // "lines.0.sku". An element can miss every check its struct has, so these
 // errors count toward the budget too: past it the rest are left out, which
 // leaves the call with an error all the same, as the first one is never left
-// out. An element that was never made is passed over: the key that named it
-// was refused before it got there, as one past the budget is, and says so
-// itself.
+// out. An element that was never made is passed over, as nothing is required
+// of one that is not there: the key that named it did not get to it, refused
+// as one past the budget is, which says so itself, or dropped as one below a
+// field that cannot be set is.
 func (e *elementChecks) missing(c *cache, root *structInfo, dst reflect.Value, errs MultiError, grow *growTracker) MultiError {
 	for i := range e.elems {
 		st := &e.elems[i]
