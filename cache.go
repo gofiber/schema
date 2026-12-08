@@ -319,6 +319,7 @@ func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error
 				field:     field,
 				index:     int(index64),
 				soleIndex: soleHopIndex(hops),
+				checks:    c.elementChecksAt(field),
 			})
 
 			// Get the next struct type, dropping ptrs.
@@ -1769,6 +1770,9 @@ type pathPart struct {
 	// the decoder's value is then an element of the slice field rather than
 	// the field itself.
 	elem bool
+	// checks tells markElements whether the element a part names holds
+	// required checks, or one below it can; see elementChecksAt.
+	checks uint8
 	// keyStart is where, in the path, the key of the map entry that a
 	// terminal part through a map field names begins. Such a part is never
 	// cached, so the offset always refers to the path being decoded; an int32

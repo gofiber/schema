@@ -114,6 +114,29 @@ func (c *cache) requiresBack(t, to reflect.Type, seen map[reflect.Type]bool) boo
 	return false
 }
 
+// The bits of pathPart.checks.
+const (
+	checksHere  = 1 << iota // the element's plan holds a check
+	checksBelow             // a key below the element can name one whose plan does
+)
+
+// elementChecksAt returns the pathPart.checks of a part through the slice
+// field f: none where no key goes below an element.
+func (c *cache) elementChecksAt(f *fieldInfo) uint8 {
+	if f.elemStruct == nil {
+		return 0
+	}
+	info := c.get(f.elemStruct)
+	var checks uint8
+	if len(c.elementPlan(info).checks) > 0 {
+		checks |= checksHere
+	}
+	if c.checksElements(info) {
+		checks |= checksBelow
+	}
+	return checks
+}
+
 // checksElements reports whether a key can name, from info, an element whose
 // plan holds a check, worked out when first asked.
 func (c *cache) checksElements(info *structInfo) bool {
@@ -216,9 +239,12 @@ func markElements(c *cache, elems **elementChecks, grow *growTracker, parts []pa
 		if p.index > maxSize {
 			return nil
 		}
+		if p.checks == 0 {
+			return nil // no element from here on holds a check, as in a sibling slice
+		}
 		id = appendElementID(id, p)
-		if p.field.elemStruct == nil {
-			return nil // an element decoded whole, or an array: no key goes below it
+		if p.checks&checksHere == 0 {
+			continue
 		}
 		e := *elems
 		var plan *elementPlan
@@ -228,7 +254,7 @@ func markElements(c *cache, elems **elementChecks, grow *growTracker, parts []pa
 			e.planField, e.plan = p.field, plan
 		}
 		if len(plan.checks) == 0 {
-			continue
+			continue // a decoder reconfigured while the call runs
 		}
 		if e == nil {
 			if err := grow.charge(1, unsafe.Sizeof(elementChecks{})); err != nil {

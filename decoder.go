@@ -354,7 +354,7 @@ func (d *Decoder) decodeKey(
 			}
 		}
 		// Only a path through an index, which names an element, has more than one part.
-		if len(parts) > 1 && d.cache.checksElements(rootInfo) {
+		if len(parts) > 1 && parts[0].checks != 0 {
 			err = markElements(d.cache, elems, grow, parts, values, d.zeroEmpty, d.maxSize)
 		}
 		if err == nil {
