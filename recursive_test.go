@@ -1101,6 +1101,91 @@ func TestEncodeEndsOnPointerCycles(t *testing.T) {
 	}
 }
 
+type encodeTree struct {
+	Children []encodeTree `schema:"children"`
+}
+
+type encodeSecret struct {
+	Name string `schema:"name"`
+	Pass string `schema:"-"`
+}
+
+// A field that no encoder takes had its value formatted into the error that
+// says so, and fmt walks a map, a slice, an array or an interface without
+// looking for a value it is already inside of: one that holds itself ran the
+// stack out, the fatal error a pointer cycle caused. The error names the
+// field's type instead, and the other fields are encoded as before.
+func TestEncodeEndsOnValuesThatHoldThemselves(t *testing.T) {
+	t.Parallel()
+
+	m := map[string]any{"lang": "en"}
+	m["self"] = m
+	list := make([]any, 1)
+	list[0] = list
+	tree := encodeTree{Children: make([]encodeTree, 1)}
+	tree.Children[0].Children = tree.Children
+
+	for _, tc := range []struct {
+		src  any
+		name string
+		want string
+	}{
+		{name: "map", src: struct{ F map[string]any }{m}, want: "map[string]interface {}"},
+		{name: "slice", src: struct{ F []any }{list}, want: "[]interface {}"},
+		{name: "slice of structs", src: tree, want: "[]schema.encodeTree"},
+		{name: "array", src: struct{ F [1]any }{[1]any{m}}, want: "[1]interface {}"},
+		{name: "interface", src: struct{ F any }{m}, want: "interface {}"},
+		{name: "pointer to map", src: struct{ F *map[string]any }{&m}, want: "*map[string]interface {}"},
+		{name: "pointer to slice", src: struct{ F *[]any }{&list}, want: "*[]interface {}"},
+	} {
+		err := NewEncoder().Encode(tc.src, map[string][]string{})
+		if want := "schema: encoder not found for " + tc.want; err == nil || err.Error() != want {
+			t.Errorf("%s: got error %v, want %s", tc.name, err, want)
+		}
+	}
+
+	type search struct {
+		Extra map[string]any `schema:"extra"`
+		Query string         `schema:"q"`
+		Page  int            `schema:"page"`
+	}
+	dst := map[string][]string{}
+	err := NewEncoder().Encode(search{Query: "go", Page: 2, Extra: m}, dst)
+	if err == nil || !reflect.DeepEqual(dst, map[string][]string{"q": {"go"}, "page": {"2"}}) {
+		t.Errorf("beside other fields: got %v and %v, want an error and q and page", err, dst)
+	}
+}
+
+// The error for a field that no encoder takes does not grow with what the
+// field holds, nor carry it: a value in it can be one its struct excludes.
+func TestEncodeErrorNamesTheTypeOfAValueThatHoldsOthers(t *testing.T) {
+	t.Parallel()
+
+	const want = "schema: encoder not found for []schema.encodeSecret"
+	for _, n := range []int{1, 100} {
+		users := make([]encodeSecret, n)
+		for i := range users {
+			users[i] = encodeSecret{Name: "bob", Pass: "hunter2"}
+		}
+		err := NewEncoder().Encode(struct{ Users []encodeSecret }{users}, map[string][]string{})
+		if err == nil || err.Error() != want {
+			t.Errorf("%d elements: got error %v, want %s", n, err, want)
+		}
+	}
+
+	// A slice of pointers, whose nil elements encode as "null".
+	err := NewEncoder().Encode(struct{ Users []*encodeSecret }{[]*encodeSecret{nil, {Name: "bob"}}}, map[string][]string{})
+	if want := "schema: encoder not found for []*schema.encodeSecret"; err == nil || err.Error() != want {
+		t.Errorf("slice of pointers: got error %v, want %s", err, want)
+	}
+
+	// A value that holds no other is still the one the error shows.
+	err = NewEncoder().Encode(struct{ C complex128 }{complex(1, 2)}, map[string][]string{})
+	if want := "schema: encoder not found for (1+2i)"; err == nil || err.Error() != want {
+		t.Errorf("complex: got error %v, want %s", err, want)
+	}
+}
+
 // A struct that is held twice but does not hold itself is encoded twice, as it
 // always was, and a chain of pointers is encoded to its end, however long.
 func TestEncodeFollowsPointersThatDoNotLeadBack(t *testing.T) {
