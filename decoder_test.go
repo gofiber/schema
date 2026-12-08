@@ -5165,10 +5165,11 @@ func TestDecodeCountsPointerTargets(t *testing.T) {
 	pad := int(reflect.TypeFor[Pad]().Size())
 	tests := []struct {
 		dst        func() any
-		first, per int // what the first key allocates on top of per, and what each key does
+		first, per int    // what the first key allocates on top of per, and what each key does
+		walk       string // the walk's error, where the refused key leaves a node without its embedded pointer
 	}{
-		{func() any { return new(chain) }, 0, int(reflect.TypeFor[chain]().Size())},
-		{func() any { return new(embedded) }, pad, int(reflect.TypeFor[embedded]().Size()) + pad},
+		{func() any { return new(chain) }, 0, int(reflect.TypeFor[chain]().Size()), ""},
+		{func() any { return new(embedded) }, pad, int(reflect.TypeFor[embedded]().Size()) + pad, "default-Pad"},
 	}
 	for _, tt := range tests {
 		// Each key reaches one node deeper than the last.
@@ -5182,7 +5183,11 @@ func TestDecodeCountsPointerTargets(t *testing.T) {
 			t.Fatalf("%d keys: %v", fit, err)
 		}
 		err := d.DecodeValues(tt.dst(), keys, values)
-		if want := (MultiError{keys[fit]: errAllocLimit}); !reflect.DeepEqual(err, want) {
+		want := MultiError{keys[fit]: errAllocLimit}
+		if tt.walk != "" {
+			want[tt.walk] = errAllocLimit
+		}
+		if !reflect.DeepEqual(err, want) {
 			t.Fatalf("%d keys: got %v, want %v", fit+1, err, want)
 		}
 	}
@@ -5474,12 +5479,12 @@ type DefaultsMid struct {
 }
 
 // DefaultsOuter's defaulted embedded pointer leaves its own embedded pointer to the
-// setDefaults walk, which allocates it without a growTracker.
+// setDefaults walk, which allocates it on the way to the default behind it.
 type DefaultsOuter struct {
 	*DefaultsMid `schema:"mid,default:1"`
 }
 
-func TestDefaultsWalkAllocatesWithoutTracker(t *testing.T) {
+func TestDefaultsWalkAllocatesNestedEmbeddedPointer(t *testing.T) {
 	t.Parallel()
 	var s DefaultsOuter
 	if err := NewDecoder().Decode(&s, map[string][]string{}); err != nil {
@@ -5487,6 +5492,168 @@ func TestDefaultsWalkAllocatesWithoutTracker(t *testing.T) {
 	}
 	if s.DefaultsMid == nil || s.DefaultsDeep == nil {
 		t.Fatalf("embedded pointers left nil: %+v", s.DefaultsMid)
+	}
+}
+
+// The keys choose how many structs the defaults walk comes to through pointers, and it
+// allocates in each of them, so that counts toward the budget as well: the value behind an
+// embedded pointer that no key's path allocates, and the slice or pointer a default sets. On
+// a type that points to itself twice it would otherwise multiply what the budget lets the
+// keys allocate.
+func TestDefaultsWalkCountsTowardBudget(t *testing.T) {
+	t.Parallel()
+	type Options struct {
+		X   int `schema:"x,default:5"`
+		Pad [4096]byte
+	}
+	type Held struct{ *Options }
+	// below holds its embedded pointer a level down, which the walk allocates.
+	type below struct {
+		Held
+		L, R *below
+		Name string
+	}
+	// behind reaches its default through an embedded pointer the walk allocates on
+	// the way; the keys, which pass through every struct, allocate the first.
+	type behind struct {
+		*Held `schema:"held,default:1"`
+		L, R  *behind
+		Name  string
+	}
+	// The structs of the last two are large, so that few keys fill the budget.
+	type sliced struct {
+		Tags []string `schema:"tags,default:a|b|c|d|e|f|g|h"`
+		L, R *sliced
+		Name string
+		Pad  [4096]byte
+	}
+	type pointed struct {
+		N    *uint64 `schema:"n,default:7"`
+		L, R *pointed
+		Name string
+		Pad  [4096]byte
+	}
+	size := func(t reflect.Type) int { return int(t.Size()) }
+	options := size(reflect.TypeFor[Options]())
+	tests := []struct {
+		dst      func() any
+		made, in int    // what a key allocates for the struct it makes, and what lies in each struct beside it
+		refused  string // the field the walk finds no room for
+	}{
+		{func() any { return new(below) }, size(reflect.TypeFor[below]()), options, "default-Options"},
+		{func() any { return new(behind) }, size(reflect.TypeFor[behind]()), size(reflect.TypeFor[Held]()) + options, "default-X"},
+		{func() any { return new(sliced) }, size(reflect.TypeFor[sliced]()), 8 * size(reflect.TypeFor[string]()), "default-Tags"},
+		{func() any { return new(pointed) }, size(reflect.TypeFor[pointed]()), size(reflect.TypeFor[uint64]()), "default-N"},
+	}
+	for _, tt := range tests {
+		// Each key makes one struct more, under one an earlier key made, and the
+		// walk comes to them all. What it allocates in the destination itself
+		// is bounded by the type, and not counted.
+		fit := maxAllocBytes / (tt.made + tt.in)
+		keys, values := make([]string, fit+1), make([]string, fit+1)
+		for i := range keys {
+			var key []byte
+			for n := i + 2; n > 1; n >>= 1 {
+				key = append(key, "lr"[n&1], '.')
+			}
+			keys[i], values[i] = string(key)+"name", "x"
+		}
+		d := NewDecoder()
+		if err := d.DecodeValues(tt.dst(), keys[:fit], values[:fit]); err != nil {
+			t.Fatalf("%T, %d keys: %v", tt.dst(), fit, err)
+		}
+		err := d.DecodeValues(tt.dst(), keys, values)
+		if want := (MultiError{tt.refused: errAllocLimit}); !reflect.DeepEqual(err, want) {
+			t.Fatalf("%T, %d keys: got %v, want %v", tt.dst(), fit+1, err, want)
+		}
+	}
+}
+
+// What the defaults walk allocates in the destination itself is bounded by its type, so it
+// is not counted: keys that fill the budget leave the destination's own defaults set.
+func TestDefaultsWalkLeavesTheDestinationUncounted(t *testing.T) {
+	t.Parallel()
+	type row struct {
+		X   string `schema:"x"`
+		Pad [8 << 10]byte
+	}
+	type req struct {
+		Rows  []row    `schema:"rows"`
+		Words []string `schema:"words"`
+		Tags  []string `schema:"tags,default:a|b"`
+		Page  int      `schema:"page,default:7"`
+		Limit *int     `schema:"limit,default:20"`
+	}
+	words := make([]string, maxAllocBytes/int(reflect.TypeFor[string]().Size()))
+	for i := range words {
+		words[i] = "w"
+	}
+	d := NewDecoder()
+	for _, src := range []map[string][]string{
+		{"rows.1000.x": {"v"}},
+		{"words": words},
+	} {
+		var r req
+		if err := d.Decode(&r, src); err != nil {
+			t.Fatalf("%d keys: %v", len(src), err)
+		}
+		if !reflect.DeepEqual(r.Tags, []string{"a", "b"}) || r.Page != 7 || r.Limit == nil || *r.Limit != 20 {
+			t.Fatalf("got Tags %v, Page %d, Limit %v, want the defaults", r.Tags, r.Page, r.Limit)
+		}
+	}
+}
+
+// Once the budget refuses the walk, it follows no more pointers and allocates nothing more in
+// the structs it reached through one, but it still sets the defaults that allocate nothing,
+// there and in the destination.
+func TestDefaultsWalkRefusedSetsWhatAllocatesNothing(t *testing.T) {
+	t.Parallel()
+	type node struct {
+		L, R *node
+		Name string
+		Tags []string `schema:"tags,default:a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z"`
+		X    int      `schema:"x,default:5"`
+	}
+	tags := 26 * int(reflect.TypeFor[string]().Size())
+	n := 2 * maxAllocBytes / (tags + int(reflect.TypeFor[node]().Size()))
+	keys, values := make([]string, n), make([]string, n)
+	for i := range keys {
+		var key []byte
+		for j := i + 2; j > 1; j >>= 1 {
+			key = append(key, "lr"[j&1], '.')
+		}
+		keys[i], values[i] = string(key)+"name", "x"
+	}
+	var root node
+	err := NewDecoder().DecodeValues(&root, keys, values)
+	if want := (MultiError{"default-Tags": errAllocLimit}); !reflect.DeepEqual(err, want) {
+		t.Fatalf("got %v, want %v", err, want)
+	}
+	if len(root.Tags) != 26 || root.X != 5 {
+		t.Fatalf("destination got Tags %v and X %d, want its defaults", root.Tags, root.X)
+	}
+	// The struct refused its slice, and the ones the walk was in then, still get X; the
+	// ones it would have come to after are left as the keys left them.
+	var refused, left, wrong int
+	var visit func(*node)
+	visit = func(p *node) {
+		if p == nil {
+			return
+		}
+		switch {
+		case p.Tags == nil && p.X == 5:
+			refused++
+		case p.Tags == nil && p.X == 0:
+			left++
+		case len(p.Tags) != 26 || p.X != 5:
+			wrong++
+		}
+		visit(p.L)
+		visit(p.R)
+	}
+	visit(&root)
+	if refused == 0 || left == 0 || wrong != 0 {
+		t.Fatalf("%d structs refused with X set, %d left, %d otherwise: want some of the first two only", refused, left, wrong)
 	}
 }
 

@@ -309,8 +309,10 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		}
 	}
 	if rootInfo.needsDefaultsWalk {
-		// The walk starts in the destination, which a pointer can lead back to.
-		w := defaultsWalk{root: rootInfo, n: 1}
+		// The walk starts in the destination, which a pointer can lead back
+		// to. It counts on from what the keys allocated, in a tracker of its
+		// own (see defaultsWalk).
+		w := defaultsWalk{root: rootInfo, n: 1, grow: growTracker{used: grow.used}}
 		w.walked[0] = structAt(reflect.ValueOf(dst).UnsafePointer(), t)
 		grow.provided.settle()
 		errs = mergeErrors(errs, d.setDefaults(rootInfo, v, &w, grow.provided))
@@ -459,6 +461,40 @@ type defaultsWalk struct {
 	walked [16]walkedStruct
 	n      int
 	more   walkedSet
+	// grow counts what the walk allocates in the structs it reaches through a
+	// pointer toward maxAllocBytes, on from what the keys allocated: the keys
+	// choose how many such structs there are, and the walk allocates in each.
+	// What it allocates in the destination itself is bounded by the type, and
+	// not counted. It is held here, by value, so that neither it nor the walk
+	// moves to the heap.
+	grow growTracker
+	// depth is the number of pointers the walk followed to the struct it is in.
+	depth int
+	// refused is set once the budget refused the walk an allocation.
+	refused bool
+}
+
+// tracker returns what the walk counts its allocations in the struct it is in
+// toward: nothing in the destination.
+func (w *defaultsWalk) tracker() *growTracker {
+	if w.depth == 0 {
+		return nil
+	}
+	return &w.grow
+}
+
+// refuse reports, the first time, that the budget leaves no room for what the
+// default of the field name allocates. From then on the walk follows no
+// pointer, and in the structs it reached through one it allocates nothing,
+// though it still sets the defaults that allocate nothing there and in the
+// destination.
+func (w *defaultsWalk) refuse(errs MultiError, name string) MultiError {
+	if w.refused {
+		return errs
+	}
+	w.refused = true
+	w.grow.used = maxAllocBytes
+	return appendError(errs, "default-"+name, errAllocLimit)
 }
 
 // walkedStruct is a struct by address and type: a struct and its first field
@@ -632,10 +668,10 @@ func (w *defaultsWalk) claim(plan *defaultsPlan, v reflect.Value) []uint64 {
 			if !slices.Contains(w.pointed.types, s.typ) {
 				continue
 			}
-			held, _ := walkIndexChain(v, s.index, nil)
-			if !held.IsValid() || s.ptr && held.IsNil() {
-				// Behind a nil pointer that cannot be set, where no step
-				// finds anything either.
+			held, err := walkIndexChain(v, s.index, w.tracker())
+			if err != nil || !held.IsValid() || s.ptr && held.IsNil() {
+				// Behind a nil pointer that cannot be set, or that the budget
+				// refuses, where no step finds anything either.
 				continue
 			}
 			p := held
@@ -662,13 +698,18 @@ func (w *defaultsWalk) claim(plan *defaultsPlan, v reflect.Value) []uint64 {
 func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWalk, provided *providedFields) MultiError {
 	var errs MultiError
 	plan := &struc.defaults
+	grow := w.tracker()
 
 	// Allocate nil anonymous embedded pointer fields so their promoted
 	// fields stay reachable. One that cannot be set, as in a struct held by
 	// an unexported named field, stays nil: Set would panic.
 	for _, chain := range plan.allocs {
-		if field, _ := walkIndexChain(v, chain, nil); field.IsValid() && field.IsNil() && field.CanSet() {
-			field.Set(reflect.New(field.Type().Elem()))
+		field, err := walkIndexChain(v, chain, grow)
+		if err == nil && field.IsValid() && field.IsNil() && field.CanSet() {
+			err = grow.alloc(field, field.Type().Elem())
+		}
+		if err != nil {
+			errs = w.refuse(errs, v.Type().FieldByIndex(chain).Name)
 		}
 	}
 
@@ -688,7 +729,11 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 			continue
 		}
 		f := s.field
-		vCurrent, _ := walkIndexChain(v, s.index, nil) // nothing to refuse without a tracker
+		vCurrent, err := walkIndexChain(v, s.index, grow)
+		if err != nil {
+			errs = w.refuse(errs, f.name)
+			continue
+		}
 		if !vCurrent.IsValid() {
 			// Unreachable behind an unsettable nil embedded pointer.
 			continue
@@ -696,7 +741,7 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 
 		def := f.def
 		if def == nil {
-			if vCurrent.IsNil() {
+			if vCurrent.IsNil() || w.refused {
 				continue
 			}
 			// A struct the walk can do nothing in is neither walked nor
@@ -715,7 +760,9 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 				}
 			}
 			if w.enter(structAt(vCurrent.UnsafePointer(), elem)) {
+				w.depth++
 				errs = mergeErrors(errs, d.setDefaults(next, vCurrent.Elem(), w, provided))
+				w.depth--
 			}
 			continue
 		}
@@ -750,6 +797,10 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 			if !settable {
 				continue
 			}
+			if grow.charge(def.slice.Cap(), f.typ.Elem().Size()) != nil {
+				errs = w.refuse(errs, f.name)
+				continue
+			}
 			fresh := reflect.MakeSlice(f.typ, def.slice.Len(), def.slice.Cap())
 			reflect.Copy(fresh, def.slice)
 			vCurrent.Set(fresh)
@@ -759,6 +810,10 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 				errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
 			}
 			if def.val.IsValid() && settable {
+				if grow.charge(1, t1.Size()) != nil {
+					errs = w.refuse(errs, f.name)
+					continue
+				}
 				// *elem is assignable to the field even when the field's
 				// type is itself a named pointer type (type MyIntPtr *MyInt),
 				// where converting a *int directly would panic.
@@ -1303,7 +1358,7 @@ type growTracker struct {
 }
 
 // charge counts n values of size sz toward maxAllocBytes, unless g is nil, as
-// it is for the setDefaults walk. Checked before adding, so the count cannot
+// it is for the setDefaults walk in the destination itself. Checked before adding, so the count cannot
 // wrap and what is refused costs nothing. The product is taken in full, as a
 // slice of pointers charges once per element and a division would cost more
 // than the rest of the check; a high word means it cannot fit.
@@ -1325,7 +1380,7 @@ func (g *growTracker) room(sz uintptr) int {
 }
 
 // alloc points the nil pointer v at a new t, counted toward maxAllocBytes
-// unless g is nil, as it is for the setDefaults walk.
+// unless g is nil, as it is for the setDefaults walk in the destination itself.
 func (g *growTracker) alloc(v reflect.Value, t reflect.Type) error {
 	if err := g.charge(1, t.Size()); err != nil {
 		return err
