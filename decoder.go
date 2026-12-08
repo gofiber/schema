@@ -712,12 +712,12 @@ func (d *Decoder) growCap(n int, tracked bool) int {
 	if !tracked {
 		return n
 	}
+	// maxSize admits maxSize+1 elements, a sum that wraps when maxSize is
+	// math.MaxInt. The doubling is therefore held against it as c-1 > maxSize,
+	// and max keeps n where the sum wrapped.
 	c := 2 * n
-	if c < n || c > d.maxSize+1 { // overflow, or past what maxSize admits
-		c = d.maxSize + 1
-	}
-	if c < n {
-		c = n
+	if c < n || c-1 > d.maxSize { // overflow, or past what maxSize admits
+		c = max(n, d.maxSize+1)
 	}
 	return c
 }

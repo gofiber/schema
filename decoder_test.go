@@ -5719,7 +5719,8 @@ func TestLongPrefixedKeySuppressesDefault(t *testing.T) {
 }
 
 // growCap doubles the reservation, but maxSize+1 overflows at the extreme;
-// the slice must still come out the length the indices call for.
+// the slice must still come out the length the indices call for, and a
+// tracked slice must still get the room its charge to the budget assumes.
 func TestSliceGrowthWithExtremeMaxSize(t *testing.T) {
 	t.Parallel()
 
@@ -5746,8 +5747,30 @@ func TestSliceGrowthWithExtremeMaxSize(t *testing.T) {
 	if c.Items[0].V != "a" || c.Items[2].V != "c" || c.Items[5].V != "f" {
 		t.Fatalf("unexpected result: %+v", c.Items)
 	}
-	if d.growCap(4, true) != 4 {
-		t.Fatalf("growCap must not return less than the length asked for")
+	if got := d.growCap(4, true); got != 8 {
+		t.Fatalf("growCap(4, true) = %d, want room for another doubling", got)
+	}
+	if got := d.growCap(math.MaxInt, true); got != math.MaxInt {
+		t.Fatalf("growCap(math.MaxInt, true) = %d, must not return less than the length asked for", got)
+	}
+
+	// Ascending indices are the worst case: without room reserved ahead each
+	// one reallocates the slice, and only the element it adds is charged.
+	keys, values := make([]string, 64), make([]string, 64)
+	for i := range keys {
+		keys[i], values[i] = "items."+strconv.Itoa(i)+".v", "x"
+	}
+	below := NewDecoder()
+	below.MaxSize(math.MaxInt - 1)
+	var want, got cart
+	if err := below.DecodeValues(&want, keys, values); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DecodeValues(&got, keys, values); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Items) != len(keys) || cap(got.Items) == len(got.Items) || cap(got.Items) != cap(want.Items) {
+		t.Fatalf("len %d, cap %d: want the room reserved one below math.MaxInt, cap %d", len(got.Items), cap(got.Items), cap(want.Items))
 	}
 }
 
