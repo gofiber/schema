@@ -592,14 +592,36 @@ func (c *cache) get(t reflect.Type) *structInfo {
 	}
 	info := c.create(t, "")
 	if c.gen.Load() == gen {
-		e := &cacheEntry{info: info, typ: t, addr: addr, gen: gen}
-		c.m.Store(t, e)
+		e := c.publish(&cacheEntry{info: info, typ: t, addr: addr, gen: gen})
 		claimSlot(slot, cur, slot2, cur2, e)
+		return e.info
 	}
 	// If the configuration changed while building, serve the result once
 	// without caching it (or with a stale tag that hit-validation ignores);
 	// the next call rebuilds fresh.
 	return info
+}
+
+// publish stores e in c.m and returns it, unless a call that built the same
+// type at the same time stored its entry first: then that one is returned and
+// e is dropped, so that every call of a generation gets the same structInfo
+// for a type. Cached paths hold the fieldInfos they were parsed with, and
+// keyReaches compares them with those of a later parse. An entry of an older
+// generation, which a build racing a reconfiguration stored after the clear,
+// is replaced.
+func (c *cache) publish(e *cacheEntry) *cacheEntry {
+	for {
+		v, loaded := c.m.LoadOrStore(e.typ, e)
+		if !loaded {
+			return e
+		}
+		if won := v.(*cacheEntry); won.gen >= e.gen {
+			return won
+		}
+		if c.m.CompareAndSwap(e.typ, v, e) {
+			return e
+		}
+	}
 }
 
 // claimSlot stores e in slot, which held cur when get read it, unless cur is
@@ -1487,8 +1509,13 @@ func (c *cache) keyReaches(info *structInfo, key, path string) bool {
 	return errA == nil && errB == nil && slices.EqualFunc(a, b, samePart)
 }
 
+// samePart reports whether a and b, parts at the same place of two paths from
+// one struct, lead to the same field or element. The index chains of their
+// hops tell, as the fieldInfos do not: first calls racing to build a type's
+// metadata each return their own build, and a cached path keeps the one it
+// was parsed with.
 func samePart(a, b pathPart) bool {
-	return a.field == b.field && a.index == b.index &&
+	return a.index == b.index &&
 		slices.EqualFunc(a.hops, b.hops, func(g, h pathHop) bool { return slices.Equal(g.index, h.index) })
 }
 

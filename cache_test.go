@@ -609,6 +609,59 @@ func TestTypeCacheClaimLosingRace(t *testing.T) {
 	}
 }
 
+// A build that loses the race to store its type's metadata gets what the
+// winner stored, so that the calls of one generation share a structInfo and
+// the fieldInfos that cached paths hold stay the ones later parses find. An
+// entry left from an older configuration gives way to the current one, not
+// the other way around.
+func TestTypeCachePublishLosingRace(t *testing.T) {
+	t.Parallel()
+
+	c := newCache()
+	typ := slotTypes(1)[0]
+	winner := &cacheEntry{typ: typ, gen: c.gen.Load()}
+	if c.publish(winner) != winner {
+		t.Fatal("the first build was not published")
+	}
+	if c.publish(&cacheEntry{typ: typ, gen: winner.gen}) != winner {
+		t.Error("the losing build was published")
+	}
+	next := &cacheEntry{typ: typ, gen: winner.gen + 1}
+	if c.publish(next) != next {
+		t.Error("the stale entry was kept")
+	}
+	if c.publish(winner) != next {
+		t.Error("a stale build replaced the current entry")
+	}
+	if v, _ := c.m.Load(typ); v != next {
+		t.Error("the current entry is not the one stored")
+	}
+}
+
+// First lookups of a type that race each other all return one structInfo.
+func TestTypeCacheRacingBuilds(t *testing.T) {
+	typ := slotTypes(1)[0]
+	for range 2000 {
+		c := newCache()
+		var infos [8]*structInfo
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for g := range infos {
+			wg.Go(func() {
+				<-start
+				infos[g] = c.get(typ)
+			})
+		}
+		close(start)
+		wg.Wait()
+		for _, info := range infos {
+			if info != infos[0] {
+				t.Fatal("racing builds returned two structInfos of one type")
+			}
+		}
+	}
+}
+
 // Types at a regular stride, as the linker lays them out and as reflect
 // allocates the types it makes at run time, spread over the slots by their
 // second index, which matters most where the address's bits give them few
