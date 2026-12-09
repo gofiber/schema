@@ -919,26 +919,23 @@ func (r *defaultedElements) find(array unsafe.Pointer) *defaultedArray {
 
 // grew follows a slice from the array was to now; on its first growth, its
 // first fresh elements, the caller's, count as done.
-func (r *defaultedElements) grew(was, now unsafe.Pointer, fresh int, grow *growTracker) error {
+func (r *defaultedElements) grew(was, now unsafe.Pointer, fresh int) {
 	for i := range r.n {
 		if r.inline[i].array == was {
 			r.inline[i].array = now
-			return nil
+			return
 		}
 	}
 	if a, ok := r.more[was]; ok {
 		delete(r.more, was)
 		r.more[now] = a
-		return nil
-	}
-	if err := grow.charge(1, defaultedBytes); err != nil {
-		return err
+		return
 	}
 	if r.n < len(r.inline) {
 		r.inline[r.n].array = now
 		r.inline[r.n].markFirst(fresh)
 		r.n++
-		return nil
+		return
 	}
 	if r.more == nil {
 		r.more = make(map[unsafe.Pointer]*defaultedArray)
@@ -952,7 +949,6 @@ func (r *defaultedElements) grew(was, now unsafe.Pointer, fresh int, grow *growT
 	m.high = &m.words
 	m.markFirst(fresh)
 	r.more[now] = &m.defaultedArray
-	return nil
 }
 
 // markFirst sets the bits of the first n elements.
@@ -1809,6 +1805,13 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 		f := parts[0].field
 		if n := idx + 1; v.IsNil() || v.Len() < n {
 			fresh, was := v.Len(), v.UnsafePointer() // the elements from fresh on are new
+			if f.elemDefaults == elemDefaultsByValue && grow.defaulted.find(was) == nil {
+				// The slice's first growth makes its record, charged first so
+				// that a refusal leaves the slice as it was.
+				if err := grow.charge(1, defaultedBytes); err != nil {
+					return err
+				}
+			}
 			// Indices arrive in map order, so a slice is typically grown
 			// several times per call. Extending one this call allocated is
 			// free: the room past its length is ours and freshly zeroed.
@@ -1846,9 +1849,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 				}
 			}
 			if f.elemDefaults == elemDefaultsByValue {
-				if err := grow.defaulted.grew(was, v.UnsafePointer(), fresh, grow); err != nil {
-					return err
-				}
+				grow.defaulted.grew(was, v.UnsafePointer(), fresh)
 			}
 		}
 		if f.elemDefaults != elemDefaultsNone {

@@ -307,6 +307,31 @@ func TestDefaultsInSliceElementsDecodedWhole(t *testing.T) {
 	}
 }
 
+// A slice's record is charged before it first grows, so a growth that takes
+// the rest of the budget does not leave the record, and the key, refused in
+// one order of the keys only.
+func TestDefaultsInSliceElementsRecordBeforeGrowth(t *testing.T) {
+	t.Parallel()
+	type wide struct {
+		Pad  [16<<10 - 16]byte
+		Qty  int `schema:"qty"`
+		Note int `schema:"note,default:1"`
+	}
+	type form struct {
+		Lines []wide `schema:"lines"`
+	}
+	d := NewDecoder()
+	for _, keys := range [][]string{{"lines.500.qty", "lines.0.qty"}, {"lines.0.qty", "lines.500.qty"}} {
+		var f form
+		if err := d.DecodeValues(&f, keys, []string{"1", "1"}); err != nil {
+			t.Fatalf("%v: %v", keys, err)
+		}
+		if f.Lines[0].Note != 1 || f.Lines[500].Note != 1 {
+			t.Fatalf("%v: got notes %d and %d, want the defaults", keys, f.Lines[0].Note, f.Lines[500].Note)
+		}
+	}
+}
+
 // Setting an element's defaults counts toward the budget where it allocates,
 // the slice or pointer a default sets and the value behind an embedded pointer,
 // and a key it has no room for is refused. Scalar defaults allocate nothing, so
