@@ -609,6 +609,59 @@ func TestTypeCacheClaimLosingRace(t *testing.T) {
 	}
 }
 
+// A build that loses the race to store its type's metadata gets what the
+// winner stored, so that the calls of one generation share a structInfo and
+// the fieldInfos that cached paths hold stay the ones later parses find. An
+// entry left from an older configuration gives way to the current one, not
+// the other way around.
+func TestTypeCachePublishLosingRace(t *testing.T) {
+	t.Parallel()
+
+	c := newCache()
+	typ := slotTypes(1)[0]
+	winner := &cacheEntry{typ: typ, gen: c.gen.Load()}
+	if c.publish(winner) != winner {
+		t.Fatal("the first build was not published")
+	}
+	if c.publish(&cacheEntry{typ: typ, gen: winner.gen}) != winner {
+		t.Error("the losing build was published")
+	}
+	next := &cacheEntry{typ: typ, gen: winner.gen + 1}
+	if c.publish(next) != next {
+		t.Error("the stale entry was kept")
+	}
+	if c.publish(winner) != next {
+		t.Error("a stale build replaced the current entry")
+	}
+	if v, _ := c.m.Load(typ); v != next {
+		t.Error("the current entry is not the one stored")
+	}
+}
+
+// First lookups of a type that race each other all return one structInfo.
+func TestTypeCacheRacingBuilds(t *testing.T) {
+	typ := slotTypes(1)[0]
+	for range 2000 {
+		c := newCache()
+		var infos [8]*structInfo
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for g := range infos {
+			wg.Go(func() {
+				<-start
+				infos[g] = c.get(typ)
+			})
+		}
+		close(start)
+		wg.Wait()
+		for _, info := range infos {
+			if info != infos[0] {
+				t.Fatal("racing builds returned two structInfos of one type")
+			}
+		}
+	}
+}
+
 // Types at a regular stride, as the linker lays them out and as reflect
 // allocates the types it makes at run time, spread over the slots by their
 // second index, which matters most where the address's bits give them few
@@ -928,6 +981,194 @@ func TestPathCacheSpillStopsAtCap(t *testing.T) {
 	}
 	if got := len(cachedPathKeys(&c)); got != maxFastPaths+maxSpillPaths {
 		t.Fatalf("cache holds %d paths, want %d", got, maxFastPaths+maxSpillPaths)
+	}
+}
+
+// The request chooses how many new paths one call brings, so keeping them must
+// not copy the published map once per path: filling it would copy half of
+// maxFastPaths paths for each, megabytes for a form of a few kilobytes on a
+// decoder that has not seen its type.
+func TestPathCacheFillDoesNotCopyPerPath(t *testing.T) {
+	t.Parallel()
+
+	var c pathCache
+	var published *map[string][]pathPart
+	copied := 0
+	for i := range maxFastPaths {
+		key := strconv.Itoa(i)
+		c.loadOrStore(key, []pathPart{{index: i}}, 0)
+		if m := c.fast.Load(); m != published {
+			published = m
+			copied += len(*m)
+		}
+		// Published or not yet, the path is served from here on.
+		if parts, ok := c.load(key); !ok || parts[0].index != i {
+			t.Fatalf("path %d is not cached", i)
+		}
+	}
+	// A copy per path copies maxFastPaths/2 times the paths.
+	if limit := 32 * maxFastPaths; copied > limit {
+		t.Fatalf("%d new paths copied %d, more than %d: each path copies the map", maxFastPaths, copied, limit)
+	}
+	// The seal finds every path published, and spill left to the paths past it.
+	if got, kept := len(*c.fast.Load()), len(cachedPathKeys(&c)); got != maxFastPaths || kept != maxFastPaths {
+		t.Fatalf("full map holds %d of %d paths, want all %d published", got, kept, maxFastPaths)
+	}
+	c.loadOrStore("spilled", nil, 0)
+	// A caller that looked a path up before it was published, and stores it
+	// after the seal, is handed the published parts.
+	if parts, loaded := c.loadOrStore("0", []pathPart{{index: -1}}, 0); !loaded || parts[0].index != 0 {
+		t.Fatalf("storing a published path after the seal: loaded=%v parts=%v, want the published parts", loaded, parts)
+	}
+	if got := len(cachedPathKeys(&c)); !c.sealed.Load() || c.spillLen.Load() != 1 || got != maxFastPaths+1 {
+		t.Fatalf("sealed=%v spillLen=%d with %d paths, want sealed with 1 spilled of %d", c.sealed.Load(), c.spillLen.Load(), got, maxFastPaths+1)
+	}
+}
+
+// Through Decode: twice the new paths must cost about twice the bytes.
+// Not parallel: TotalAlloc counts the allocations of every running test.
+func TestDecodeNewPathsAllocateLinearly(t *testing.T) {
+	type Line struct {
+		SKU string `schema:"sku"`
+	}
+	type Order struct {
+		Lines []Line `schema:"lines"`
+	}
+	allocated := func(n int) uint64 {
+		src := make(map[string][]string, n)
+		for i := range n {
+			src["lines."+strconv.Itoa(i)+".sku"] = []string{"x"}
+		}
+		d := NewDecoder()
+		info := d.cache.get(reflect.TypeFor[Order]())
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		var o Order
+		if err := d.Decode(&o, src); err != nil {
+			t.Fatal(err)
+		}
+		runtime.ReadMemStats(&after)
+		if got := len(cachedPathKeys(&info.paths)); got != n {
+			t.Fatalf("cache holds %d paths, want %d", got, n)
+		}
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	half, all := allocated(maxFastPaths/2), allocated(maxFastPaths)
+	if all > 3*half {
+		t.Fatalf("%d new paths allocate %d bytes against %d for %d: each path copies the map", maxFastPaths, all, half, maxFastPaths/2)
+	}
+}
+
+// Paths that wait for the copy that publishes them are cached once, whoever
+// asks, and are published without a new path to bring the copy about, but
+// not before they have answered the lookups that pay for it.
+func TestPathCachePublishesWaitingPaths(t *testing.T) {
+	t.Parallel()
+
+	const n = 100
+	var c pathCache
+	fill := func() {
+		for i := range n {
+			c.loadOrStore(strconv.Itoa(i), []pathPart{{index: i}}, 1)
+		}
+	}
+	fill()
+	newest := strconv.Itoa(n - 1)
+	if parts, loaded := c.loadOrStore(newest, []pathPart{{index: -1}}, 1); !loaded || parts[0].index != n-1 {
+		t.Fatalf("storing a cached path again: loaded=%v parts=%v, want the cached parts", loaded, parts)
+	}
+	if got, kept := c.bytes.Load(), len(cachedPathKeys(&c)); got != n || kept != n {
+		t.Fatalf("cache holds %d paths weighing %d, want %d and %d", kept, got, n, n)
+	}
+
+	published := c.fast.Load()
+	for range len(*published) - 1 {
+		if parts, ok := c.load(newest); !ok || parts[0].index != n-1 {
+			t.Fatalf("newest path not served: %v, %v", parts, ok)
+		}
+	}
+	if c.fast.Load() != published {
+		t.Fatalf("map of %d paths copied within %d lookups", len(*published), len(*published)-1)
+	}
+	if _, ok := c.load(newest); !ok {
+		t.Fatal("newest path not served")
+	}
+	if got, kept := len(*c.fast.Load()), len(cachedPathKeys(&c)); got != n || kept != n {
+		t.Fatalf("published map holds %d of %d paths, want all %d", got, kept, n)
+	}
+	for i := range n {
+		if parts, ok := c.load(strconv.Itoa(i)); !ok || parts[0].index != i {
+			t.Fatalf("path %d: %v, %v", i, parts, ok)
+		}
+	}
+
+	// Clearing drops the waiting paths with the published ones.
+	c.clear()
+	fill()
+	c.clear()
+	if kept := len(cachedPathKeys(&c)); kept != 0 || c.bytes.Load() != 0 {
+		t.Fatalf("clear left %d paths weighing %d", kept, c.bytes.Load())
+	}
+	if _, ok := c.load(newest); ok {
+		t.Fatal("cleared path still served")
+	}
+}
+
+// Decodes that bring new paths race with decodes that ask for waiting ones and
+// with the copies both bring about; every key must still reach its own element.
+func TestPathCacheConcurrentFill(t *testing.T) {
+	t.Parallel()
+
+	type Item struct {
+		Value string `schema:"value"`
+	}
+	type S struct {
+		Items []Item `schema:"items"`
+	}
+	const goroutines, paths, rounds = 8, maxFastPaths / 2, 4
+
+	d := NewDecoder()
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines)
+	for g := range goroutines {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := range paths * rounds {
+				idx := (g*paths/goroutines + i) % paths
+				key := "items." + strconv.Itoa(idx) + ".value"
+				var s S
+				if err := d.Decode(&s, map[string][]string{key: {key}}); err != nil {
+					errs <- err
+					return
+				}
+				if len(s.Items) != idx+1 || s.Items[idx].Value != key {
+					errs <- fmt.Errorf("%s decoded into %d items", key, len(s.Items))
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	c := &d.cache.get(reflect.TypeFor[S]()).paths
+	if got := len(cachedPathKeys(c)); got != paths {
+		t.Fatalf("cache holds %d paths, want %d", got, paths)
+	}
+	// Whatever still waits is published by the lookups that follow.
+	for range paths {
+		for idx := range paths {
+			if _, ok := c.load("items." + strconv.Itoa(idx) + ".value"); !ok {
+				t.Fatalf("path %d is not cached", idx)
+			}
+		}
+	}
+	if got := len(*c.fast.Load()); got != paths {
+		t.Fatalf("published map holds %d paths, want %d", got, paths)
 	}
 }
 

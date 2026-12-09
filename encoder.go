@@ -471,7 +471,7 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string, st *encodeSta
 		// itself unencodable and not a pointer (e.g. []Struct), cannot be
 		// encoded — historically this errored unconditionally.
 		if fieldValue.Kind() != reflect.Slice || (f.elemEnc == nil && !f.elemPtrNil) {
-			errs = setError(errs, fieldValue.Type().String(), fmt.Errorf("schema: encoder not found for %v", fieldValue))
+			errs = setError(errs, fieldValue.Type().String(), errNoEncoder(fieldValue))
 			continue
 		}
 
@@ -492,7 +492,7 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string, st *encodeSta
 					values[j] = "null"
 					continue
 				}
-				errs = setError(errs, fieldValue.Type().String(), fmt.Errorf("schema: encoder not found for %v", fieldValue))
+				errs = setError(errs, fieldValue.Type().String(), errNoEncoder(fieldValue))
 				bad = true
 				break
 			}
@@ -511,6 +511,17 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string, st *encodeSta
 		return errs
 	}
 	return nil
+}
+
+// errNoEncoder is the error for a field that no encoder takes. A value that
+// holds others is named by its type: formatting it walks all it holds, and a
+// map or slice that holds itself without end, until the stack runs out.
+func errNoEncoder(v reflect.Value) error {
+	switch v.Kind() {
+	case reflect.Map, reflect.Slice, reflect.Array, reflect.Struct, reflect.Interface, reflect.Pointer:
+		return fmt.Errorf("schema: encoder not found for %v", v.Type())
+	}
+	return fmt.Errorf("schema: encoder not found for %v", v)
 }
 
 // setError lazily allocates m and stores err under key, overwriting any

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -471,8 +472,9 @@ func TestExactNamesRequiredOfAnotherField(t *testing.T) {
 	}
 }
 
-// A required field no key reaches under ExactNames, promoted from an embedded
-// struct but shadowed, stays required and is reported missing.
+// A required field no key reaches, with ExactNames or without, stays required
+// and is reported missing: one promoted from an embedded struct but shadowed,
+// and the second of two fields with one tag.
 func TestExactNamesShadowedRequiredStaysRequired(t *testing.T) {
 	t.Parallel()
 
@@ -483,6 +485,10 @@ func TestExactNamesShadowedRequiredStaysRequired(t *testing.T) {
 		E
 		Other string `schema:"v"`
 	}
+	type second struct {
+		First  string `schema:"v"`
+		Second string `schema:"v,required"`
+	}
 	for _, exact := range []bool{false, true} {
 		d := NewDecoder()
 		d.ExactNames(exact)
@@ -490,6 +496,14 @@ func TestExactNamesShadowedRequiredStaysRequired(t *testing.T) {
 			values := make([]string, len(keys))
 			requireMissing(t, d.DecodeValues(&F{}, keys, values), "E.v")
 			requireMissing(t, d.Decode(&F{}, pairsMap(keys, values)), "E.v")
+			requireMissing(t, d.DecodeValues(&second{}, keys, values), "v")
+			requireMissing(t, d.Decode(&second{}, pairsMap(keys, values)), "v")
+		}
+		// The key is the first field's.
+		var s second
+		requireMissing(t, d.DecodeValues(&s, []string{"v"}, []string{"x"}), "v")
+		if s != (second{First: "x"}) {
+			t.Fatalf("exact %v: decoded %+v, want the value in the first field", exact, s)
 		}
 	}
 }
@@ -546,6 +560,78 @@ func TestExactNamesRequiredUntaggedParent(t *testing.T) {
 	}
 	if len(got.Items) != 1 || got.Items[0].Name != "a" || got.Meta["k"] != "b" || got.Inner.X != "c" {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+// Such a key fills the field also when the cached path it is compared with
+// holds another build of a type's metadata than the cache serves, which first
+// calls racing to build the type leave behind.
+func TestExactNamesRequiredWithTwoBuildsOfOneType(t *testing.T) {
+	t.Parallel()
+
+	type Item struct {
+		Name string `schema:"name"`
+	}
+	type form struct {
+		Items []Item `schema:",required"`
+		Owner *Item  `schema:",required"`
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	if err := d.Decode(&form{}, map[string][]string{"Items.0.name": {"a"}, "Owner.name": {"b"}}); err != nil {
+		t.Fatalf("first Decode: %v", err)
+	}
+	// Drop Item's metadata, as if the build the cached paths hold had lost the race.
+	typ := reflect.TypeFor[Item]()
+	d.cache.m.Delete(typ)
+	for i := range d.cache.slots {
+		if e := d.cache.slots[i].Load(); e != nil && e.typ == typ {
+			d.cache.slots[i].Store(nil)
+		}
+	}
+
+	keys, values := splitPairs("items.0.name=c&owner.name=d")
+	var got form
+	if err := d.DecodeValues(&got, keys, values); err != nil {
+		t.Fatalf("DecodeValues: %v, with %+v decoded", err, got)
+	}
+	if err := d.Decode(&form{}, pairsMap(keys, values)); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(got.Items) != 1 || got.Items[0].Name != "c" || got.Owner == nil || got.Owner.Name != "d" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// Such a key fills the field whichever of a decoder's first calls built the
+// metadata of the element's type: calls racing to build it get one build, the
+// one the paths they cache hold.
+func TestExactNamesRequiredAfterRacingFirstDecodes(t *testing.T) {
+	type Item struct {
+		Name string `schema:"name"`
+	}
+	type form struct {
+		Items []Item `schema:",required"`
+	}
+	for n := range 1000 {
+		d := NewDecoder()
+		d.ExactNames(true)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range 8 {
+			wg.Go(func() {
+				<-start
+				if err := d.Decode(&form{}, map[string][]string{"Items.0.name": {"a"}}); err != nil {
+					t.Errorf("first Decode: %v", err)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		var got form
+		if err := d.Decode(&got, map[string][]string{"items.0.name": {"b"}}); err != nil {
+			t.Fatalf("decoder %d: %v, with Items decoded to %+v", n, err, got.Items)
+		}
 	}
 }
 

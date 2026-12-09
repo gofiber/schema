@@ -319,6 +319,7 @@ func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error
 				field:     field,
 				index:     int(index64),
 				soleIndex: soleHopIndex(hops),
+				checks:    c.elementChecksAt(field),
 			})
 
 			// Get the next struct type, dropping ptrs.
@@ -427,21 +428,38 @@ const (
 	maxPathCacheBytes = 8 << 20
 )
 
+// stagedShare is the share of the published paths, one in stagedShare, that
+// new paths may reach while they wait in spill for the copy that publishes
+// them together. The request chooses how many new paths a call brings, and a
+// copy of the map for each is quadratic in them; published by shares, each
+// path is copied a few times while the map fills. A map of fewer than
+// 2*stagedShare paths still takes every new path with a copy of its own.
+const stagedShare = 8
+
 // pathCache caches parsed paths for one struct type, keyed by the raw source
 // key. Lookups run against a plain string-keyed map published atomically —
 // sync.Map's interface keys cost a type hash and a trie walk, and
 // parsePathInfo probes once per source key. Writes copy the map under the
-// lock, so a reader only ever sees a complete one.
+// lock, so a reader only ever sees a complete one, and between two copies
+// new paths are staged in spill: see stagedShare.
 type pathCache struct {
 	fast atomic.Pointer[map[string][]pathPart]
 	// spill holds paths seen after fast was sealed, so a key space larger
-	// than maxFastPaths keeps its cache.
+	// than maxFastPaths keeps its cache, and until then the staged paths,
+	// which the next copy moves into fast.
 	spill    sync.Map // map[string][]pathPart
 	spillLen atomic.Int64
 	// bytes is what the kept paths weigh.
 	bytes  atomic.Int64
 	mu     sync.Mutex
 	sealed atomic.Bool
+	// staged counts, under mu, the staged paths.
+	staged int
+	// spilled reports that spill may hold a path, staged or spilled.
+	spilled atomic.Bool
+	// stagedHits counts the lookups that staged paths have answered since
+	// fast was published.
+	stagedHits atomic.Int64
 }
 
 // full reports whether a bound is reached; racing writers may overshoot it.
@@ -455,13 +473,31 @@ func (c *pathCache) load(key string) ([]pathPart, bool) {
 			return parts, true
 		}
 	}
-	// spill only ever receives entries once fast is sealed.
-	if c.sealed.Load() {
+	// spill only ever holds entries while paths are staged or fast is sealed.
+	if c.spilled.Load() {
 		if v, ok := c.spill.Load(key); ok {
+			if !c.sealed.Load() {
+				c.stagedHit()
+			}
 			return v.([]pathPart), true
 		}
 	}
 	return nil, false
+}
+
+// stagedHit counts a lookup that a staged path answered. Were no new path to
+// follow, the staged ones would be served from spill for good, so they are
+// also published once they have answered as many lookups as fast holds paths
+// for the copy to move, which keeps the copies linear in the lookups.
+func (c *pathCache) stagedHit() {
+	if m := c.fast.Load(); m == nil || c.stagedHits.Add(1) < int64(len(*m)) {
+		return
+	}
+	c.mu.Lock()
+	if c.staged > 0 {
+		c.publish("", nil)
+	}
+	c.mu.Unlock()
 }
 
 // loadOrStore caches parts under key, or returns what a concurrent call
@@ -469,29 +505,43 @@ func (c *pathCache) load(key string) ([]pathPart, bool) {
 func (c *pathCache) loadOrStore(key string, parts []pathPart, cost int) ([]pathPart, bool) {
 	if !c.sealed.Load() {
 		c.mu.Lock()
-		old := c.fast.Load()
-		if old != nil {
+		n := 0
+		if old := c.fast.Load(); old != nil {
 			if existing, ok := (*old)[key]; ok {
 				c.mu.Unlock()
 				return existing, true
 			}
+			n = len(*old)
 		}
-		if old == nil || len(*old) < maxFastPaths {
-			var next map[string][]pathPart
-			if old == nil {
-				next = make(map[string][]pathPart, 1)
-			} else {
-				next = make(map[string][]pathPart, len(*old)+1)
-				maps.Copy(next, *old)
+		if c.staged > 0 {
+			if v, ok := c.spill.Load(key); ok {
+				c.mu.Unlock()
+				return v.([]pathPart), true
 			}
-			next[key] = parts
-			c.fast.Store(&next)
+		}
+		if kept := n + c.staged + 1; kept <= maxFastPaths {
+			// The path that fills fast is published as well, so that the
+			// seal finds none staged.
+			if c.staged+1 >= n/stagedShare || kept == maxFastPaths {
+				c.publish(key, parts)
+			} else {
+				c.spilled.Store(true)
+				c.spill.Store(key, parts)
+				c.staged++
+			}
 			c.bytes.Add(int64(cost))
 			c.mu.Unlock()
 			return parts, false
 		}
+		c.spilled.Store(true)
 		c.sealed.Store(true)
 		c.mu.Unlock()
+	} else if m := c.fast.Load(); m != nil {
+		// The caller may have looked key up before fast took its last
+		// paths, key among them, and was sealed.
+		if existing, ok := (*m)[key]; ok {
+			return existing, true
+		}
 	}
 	v, loaded := c.spill.LoadOrStore(key, parts)
 	if !loaded {
@@ -501,14 +551,51 @@ func (c *pathCache) loadOrStore(key string, parts []pathPart, cost int) ([]pathP
 	return v.([]pathPart), loaded
 }
 
+// publish replaces the map fast holds by a copy that also holds the staged
+// paths and, unless key is empty, which no path is, parts under key. The
+// caller holds mu and fast is not sealed, so spill holds the staged paths and
+// nothing else. A reader that misses a path in the map it loaded earlier and
+// then in spill, emptied meanwhile, parses the path again, and loadOrStore
+// hands it the published parts.
+func (c *pathCache) publish(key string, parts []pathPart) {
+	old := c.fast.Load()
+	n := c.staged + 1
+	if old != nil {
+		n += len(*old)
+	}
+	next := make(map[string][]pathPart, n)
+	if old != nil {
+		maps.Copy(next, *old)
+	}
+	if c.staged > 0 {
+		c.spill.Range(func(k, v any) bool {
+			next[k.(string)] = v.([]pathPart)
+			return true
+		})
+	}
+	if key != "" {
+		next[key] = parts
+	}
+	c.fast.Store(&next)
+	if c.staged > 0 {
+		c.spill.Clear()
+		c.staged = 0
+		c.spilled.Store(false)
+		c.stagedHits.Store(0)
+	}
+}
+
 func (c *pathCache) clear() {
 	c.mu.Lock()
 	c.fast.Store(nil)
-	// Nothing reaches spill before the seal, so an unsealed cache has none.
-	if c.sealed.Load() {
+	// Nothing reaches spill unless spilled says so.
+	if c.spilled.Load() {
 		c.spill.Clear()
 		c.spillLen.Store(0)
 		c.sealed.Store(false)
+		c.staged = 0
+		c.spilled.Store(false)
+		c.stagedHits.Store(0)
 	}
 	c.bytes.Store(0)
 	c.mu.Unlock()
@@ -592,14 +679,36 @@ func (c *cache) get(t reflect.Type) *structInfo {
 	}
 	info := c.create(t, "")
 	if c.gen.Load() == gen {
-		e := &cacheEntry{info: info, typ: t, addr: addr, gen: gen}
-		c.m.Store(t, e)
+		e := c.publish(&cacheEntry{info: info, typ: t, addr: addr, gen: gen})
 		claimSlot(slot, cur, slot2, cur2, e)
+		info = e.info // the build that won, if another call stored its own first
 	}
 	// If the configuration changed while building, serve the result once
 	// without caching it (or with a stale tag that hit-validation ignores);
 	// the next call rebuilds fresh.
 	return info
+}
+
+// publish stores e in c.m and returns it, unless a call that built the same
+// type at the same time stored its entry first: then that one is returned and
+// e is dropped, so that every call of a generation gets the same structInfo
+// for a type. Cached paths hold the fieldInfos they were parsed with, and
+// keyReaches compares them with those of a later parse. An entry of an older
+// generation, which a build racing a reconfiguration stored after the clear,
+// is replaced.
+func (c *cache) publish(e *cacheEntry) *cacheEntry {
+	for {
+		v, loaded := c.m.LoadOrStore(e.typ, e)
+		if !loaded {
+			return e
+		}
+		if won := v.(*cacheEntry); won.gen >= e.gen {
+			return won
+		}
+		if c.m.CompareAndSwap(e.typ, v, e) {
+			return e
+		}
+	}
 }
 
 // claimSlot stores e in slot, which held cur when get read it, unless cur is
@@ -731,28 +840,17 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 	return info
 }
 
-// maxDefaultKeys bounds the spellings kept per field: each embedding level can
-// be spelled or skipped, so they double per level.
-const maxDefaultKeys = 8
-
 // buildDefaults plans every defaulted field of t, the struct info describes,
-// with its spellings through embedded structs, so the walk joins prefixes only
-// at named pointers.
+// through the structs it holds by value and behind embedded pointers, so the
+// walk starts anew only at named pointers. It plans no key: which fields the
+// keys of a call name is the decoder's to say, see providedFields.
 func (c *cache) buildDefaults(info *structInfo, t reflect.Type) defaultsPlan {
 	var p defaultsPlan
-	at := map[string]int{} // index chain -> step, merging the paths to one field
-	add := func(f *fieldInfo, index []int, keys ...string) {
-		chain := fmt.Sprint(index)
-		i, ok := at[chain]
-		if !ok {
-			i = len(p.steps)
-			at[chain] = i
+	at := map[string]bool{} // index chains planned, merging the paths to one field
+	add := func(f *fieldInfo, index []int) {
+		if chain := fmt.Sprint(index); !at[chain] {
+			at[chain] = true
 			p.steps = append(p.steps, defaultStep{field: f, index: index})
-		}
-		for _, key := range keys {
-			if !slices.Contains(p.steps[i].keys, key) {
-				p.steps[i].keys = append(p.steps[i].keys, key)
-			}
 		}
 	}
 	for _, idx := range info.anonymousPtrFields {
@@ -762,9 +860,8 @@ func (c *cache) buildDefaults(info *structInfo, t reflect.Type) defaultsPlan {
 		if len(f.index) > 1 && info.fieldsByName[info.key(f)] != f {
 			continue // shadowed promoted copy, reached through its embedded struct
 		}
-		names := info.names(f)
 		if f.def != nil {
-			add(f, f.index, names...)
+			add(f, f.index)
 		}
 		k := f.typ.Kind()
 		structPtr := k == reflect.Pointer && f.typ.Elem().Kind() == reflect.Struct
@@ -781,29 +878,10 @@ func (c *cache) buildDefaults(info *structInfo, t reflect.Type) defaultsPlan {
 				}
 			}
 			for _, s := range child.steps {
-				keys := make([]string, 0, len(names)*len(s.keys))
-				for _, name := range names {
-					for _, sk := range s.keys {
-						keys = append(keys, name+"."+sk)
-					}
-				}
-				add(s.field, slices.Concat(f.index, s.index), keys...)
+				add(s.field, slices.Concat(f.index, s.index))
 			}
 		case structPtr:
-			for _, name := range names {
-				add(f, f.index, name+".") // walked when set, under its keys
-			}
-			if len(names) == 0 {
-				add(f, f.index) // walked under no key
-			}
-		}
-	}
-	for i := range p.steps {
-		// Shortest first: a pointer step's first and last keys are its bare and full spellings.
-		keys := p.steps[i].keys
-		slices.SortStableFunc(keys, func(a, b string) int { return len(a) - len(b) })
-		if len(keys) > maxDefaultKeys {
-			p.steps[i].keys = append(keys[:maxDefaultKeys-1], keys[len(keys)-1])
+			add(f, f.index) // walked when set
 		}
 	}
 	p.locateSteps(t)
@@ -926,7 +1004,7 @@ func (f *fieldInfo) promotes() bool {
 
 // takesIndex reports whether a path through f must carry a slice element
 // index: f is a slice of structs walked element by element, not one handed to
-// a multipart binder or a TextUnmarshaler whole.
+// a multipart binder, a TextUnmarshaler or a converter of the slice type whole.
 func (f *fieldInfo) takesIndex() bool {
 	return f.isSliceOfStructs && !f.isMultipart &&
 		(!f.unmarshalerInfo.IsValid || f.unmarshalerInfo.IsSliceElement)
@@ -1176,12 +1254,24 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 		elemUnmarshaler:  elemU,
 		isMultipart:      isMultipartField(field.Type),
 		nativeSlice:      nativeSliceOf(derefT),
-		isSliceOfStructs: isSlice && isStruct,
+		// A slice type with a converter of its own is decoded as a whole from
+		// the field's own key, as one that unmarshals itself is, so no key
+		// names an index below it.
+		isSliceOfStructs: isSlice && isStruct && c.converter(derefT) == nil,
 		isAnonymous:      field.Anonymous,
 		isRequired:       options.Contains("required"),
 		defaultValue:     options.getDefaultOptionValue(),
 	}
 	f.whole = f.isMultipart || isStruct && (elemU.IsValid || c.converter(ft) != nil)
+	if f.takesIndex() && !f.whole && elemT.Kind() == reflect.Struct {
+		f.elemStruct = elemT
+		if c.needsDefaultsWalk(elemT, tag, map[reflect.Type]bool{}) {
+			f.elemDefaults = elemDefaultsByValue
+			if derefT.Elem().Kind() == reflect.Pointer {
+				f.elemDefaults = elemDefaultsByPointer
+			}
+		}
+	}
 	f.resolveDefault()
 	return f
 }
@@ -1285,6 +1375,14 @@ type structInfo struct {
 	defaults defaultsPlan
 	// pointed caches pointedTypes for a walk that starts at this struct.
 	pointed atomic.Pointer[pointedSet]
+	// asElement caches elementPlan, the struct as a slice element.
+	asElement atomic.Pointer[elementPlan]
+	// asElementDefaults caches elementDefaults, what the struct takes as a
+	// slice element the decoder makes.
+	asElementDefaults atomic.Pointer[elementDefaults]
+	// elementsChecked caches checksElements: 0 until asked, then 1 for no
+	// and 2 for yes.
+	elementsChecked atomic.Int32
 	// needsDefaultsWalk reports whether the setDefaults walk can have any
 	// effect on this struct tree: it is set when a default tag option or an
 	// anonymous embedded pointer field (which the walk allocates) exists
@@ -1320,24 +1418,24 @@ func (i *structInfo) key(f *fieldInfo) string {
 	return f.aliasLower
 }
 
-// names returns the names a key reaches f by in i: its alias, or under
-// ExactNames the one name that reaches f, none for an embedded struct.
+// names returns the names a key reaches f by in i: its alias unless another
+// field takes it, or under ExactNames the one name that reaches f, none for an
+// embedded struct. A name with a dot reaches nothing, as keys split there. A
+// path through an embedded struct is joined from that struct's own names.
 func (i *structInfo) names(f *fieldInfo) []string {
+	if strings.IndexByte(f.alias, '.') >= 0 {
+		return nil
+	}
 	if !i.exact {
-		return []string{f.alias}
+		if i.get(f.alias) == f {
+			return []string{f.alias}
+		}
+		return nil
 	}
 	if name, ok := i.exactName(f); ok {
 		return []string{name}
 	}
 	return nil
-}
-
-// requiredPaths is names plus, without ExactNames, the canonical alias.
-func (i *structInfo) requiredPaths(f *fieldInfo) []string {
-	if !i.exact {
-		return f.paths("")
-	}
-	return i.names(f)
 }
 
 // exactName returns the name ExactNames reaches f by in i: its alias, or for an
@@ -1386,42 +1484,48 @@ func (i *structInfo) get(alias string) *fieldInfo {
 
 func (c *cache) buildRequiredFields(info *structInfo) []requiredGroup {
 	var groups []requiredGroup
-	var byKey map[string]int
-	add := func(key string, f fieldWithPrefix) {
-		if i, ok := byKey[key]; ok {
+	// A group is one field, told by its index chain and not by its key: the
+	// field of an embedded struct and that of a named struct tagged with the
+	// embedded one's name share a key, and each stays required.
+	var byIndex map[string]int
+	add := func(key string, index []int, f fieldWithPrefix) {
+		chain := fmt.Sprint(index)
+		if i, ok := byIndex[chain]; ok {
 			groups[i].fields = append(groups[i].fields, f)
 			return
 		}
-		if byKey == nil {
-			byKey = make(map[string]int)
+		if byIndex == nil {
+			byIndex = make(map[string]int)
 		}
-		byKey[key] = len(groups)
-		groups = append(groups, requiredGroup{key: key, fields: []fieldWithPrefix{f}})
+		byIndex[chain] = len(groups)
+		groups = append(groups, requiredGroup{key: key, index: index, fields: []fieldWithPrefix{f}})
 	}
 	for _, field := range info.fields {
 		// Fields promoted through an embedded pointer are required as through a value.
 		if ft := indirectType(field.typ); ft.Kind() == reflect.Struct && (ft == field.typ || field.isAnonymous) && !field.whole {
 			nested := c.get(ft)
-			prefixes := info.requiredPaths(field)
+			prefixes := info.names(field)
 			for _, prefix := range prefixes {
 				nestedPrefix := prefix + "."
 				for _, group := range nested.requiredGroups {
 					requiredKey := field.canonicalAlias + "." + group.key
+					index := slices.Concat(field.index, group.index)
 					for _, nestedField := range group.fields {
-						add(requiredKey, nestedField.below(nestedPrefix))
+						add(requiredKey, index, nestedField.below(nestedPrefix))
 					}
 				}
 			}
 			if len(prefixes) == 0 { // no key reaches the struct, yet its fields stay required
 				for _, group := range nested.requiredGroups {
+					index := slices.Concat(field.index, group.index)
 					for _, nestedField := range group.fields {
-						add(field.canonicalAlias+"."+group.key, newFieldWithPaths(nestedField.fieldInfo, "", nil))
+						add(field.canonicalAlias+"."+group.key, index, newFieldWithPaths(nestedField.fieldInfo, "", nil))
 					}
 				}
 			}
 		}
 		if field.isRequired {
-			add(field.canonicalAlias, newFieldWithPaths(field, "", info.requiredPaths(field)))
+			add(field.canonicalAlias, field.index, newFieldWithPaths(field, "", info.names(field)))
 		}
 	}
 	return groups
@@ -1466,13 +1570,10 @@ func buildRequiredIndex(info *structInfo) {
 // addRequiredOwner adds group gi, reached by path, to index[key], once per
 // field type and path: several fields of a group can reach the same key.
 func addRequiredOwner(index map[string][]requiredPrefix, key, path string, gi int, typ reflect.Type) {
-	owners := index[key]
-	for _, o := range owners {
-		if o.group == gi && o.typ == typ && o.path == path {
-			return
-		}
+	owner := requiredPrefix{group: gi, typ: typ, path: path}
+	if owners := index[key]; !slices.Contains(owners, owner) {
+		index[key] = append(owners, owner)
 	}
-	index[key] = append(owners, requiredPrefix{group: gi, typ: typ, path: path})
 }
 
 // keyReaches reports whether key reaches what path, equal to the start of key but
@@ -1487,8 +1588,13 @@ func (c *cache) keyReaches(info *structInfo, key, path string) bool {
 	return errA == nil && errB == nil && slices.EqualFunc(a, b, samePart)
 }
 
+// samePart reports whether a and b, parts at the same place of two paths from
+// one struct, lead to the same field or element. The index chains of their
+// hops tell, as the fieldInfos do not: first calls racing to build a type's
+// metadata each return their own build, and a cached path keeps the one it
+// was parsed with.
 func samePart(a, b pathPart) bool {
-	return a.field == b.field && a.index == b.index &&
+	return a.index == b.index &&
 		slices.EqualFunc(a.hops, b.hops, func(g, h pathHop) bool { return slices.Equal(g.index, h.index) })
 }
 
@@ -1573,8 +1679,16 @@ type fieldInfo struct {
 	// at an index never meets one: only a slice of structs takes an index, and
 	// its element is a struct or an array.
 	nativeSlice uint8
-	// isSliceOfStructs indicates if the field type is a slice of structs.
+	// isSliceOfStructs indicates if the field type is a slice of structs, other
+	// than one its own converter fills as a whole.
 	isSliceOfStructs bool
+	// elemStruct is the struct of the elements of a slice of structs that keys
+	// name by index and go on below, nil for any other field.
+	elemStruct reflect.Type
+	// elemDefaults tells whether elemStruct has defaults to set or embedded
+	// pointers to allocate, and whether the slice holds its elements by value
+	// or by pointer, see defaultElement.
+	elemDefaults uint8
 	// isAnonymous indicates whether the field is embedded in the struct, and
 	// expanded as such: an embedded pointer leading back to the struct is a
 	// named field instead (see leadsBack).
@@ -1616,32 +1730,33 @@ type planStruct struct {
 	ptr    bool    // index ends at an embedded pointer
 }
 
-// defaultStep is a defaulted field, or a named struct pointer walked when set,
-// whose keys then end in the separator.
+// defaultStep is a defaulted field, or a named struct pointer walked when set.
 type defaultStep struct {
 	field *fieldInfo
 	index []int
-	keys  []string
 	in    int // the one of defaultsPlan.structs holding the field, or -1
 }
+
+// The values of fieldInfo.elemDefaults.
+const (
+	elemDefaultsNone      = iota // nothing to default in an element
+	elemDefaultsByValue          // struct elements to default
+	elemDefaultsByPointer        // pointer elements to default as they are allocated
+)
 
 // fieldDefault is what setDefaults assigns for a field's default option:
 // val for a scalar field (converted to the field type) or a pointer field
 // (converted to the pointee type), and slice, a template a slice field's
 // default is copied from. An element that failed to convert leaves the
 // template short and sets err, which is reported each time the default
-// applies. A kind that takes no default leaves all three unset.
+// applies. A kind that takes no default leaves val and slice unset and sets
+// unsupported.
 type fieldDefault struct {
 	val   reflect.Value
 	slice reflect.Value
 	err   error
-}
-
-func (f *fieldInfo) paths(prefix string) []string {
-	if f.alias == f.canonicalAlias {
-		return []string{prefix + f.alias}
-	}
-	return []string{prefix + f.alias, prefix + f.canonicalAlias}
+	// unsupported is set for a field of a kind that takes no default.
+	unsupported bool
 }
 
 type pathPart struct {
@@ -1655,6 +1770,9 @@ type pathPart struct {
 	// the decoder's value is then an element of the slice field rather than
 	// the field itself.
 	elem bool
+	// checks tells markElements whether the element a part names holds
+	// required checks, or one below it can; see elementChecksAt.
+	checks uint8
 	// keyStart is where, in the path, the key of the map entry that a
 	// terminal part through a map field names begins. Such a part is never
 	// cached, so the offset always refers to the path being decoded; an int32

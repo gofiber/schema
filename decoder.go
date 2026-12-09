@@ -46,9 +46,6 @@ var errValuesChanged = errors.New("schema: values changed while being decoded")
 // goes into is this package's own copy, so one slice serves every file key.
 var fileKeyValues = []string{""}
 
-// noKeys is the source below a field no key reaches.
-var noKeys source
-
 // NewDecoder returns a new Decoder.
 func NewDecoder() *Decoder {
 	return &Decoder{cache: newCache(), maxSize: defaultMaxSize}
@@ -278,23 +275,30 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		}
 	}
 	var grow growTracker
+	if rootInfo.needsDefaultsWalk {
+		// Declared here so a struct with no defaults never pays to zero it.
+		var provided providedFields
+		grow.provided = &provided
+	}
+	// The required state of the slice elements keys name, see markElements.
+	var elems *elementChecks
 	// The state decodeKey carries from key to key is kept in variables of
 	// its own rather than a struct: the compiler would let the stack values
 	// above escape along with the errors a struct holding both returns.
 	if p := src.pairs; p != nil {
 		for _, path := range p.keys[:p.files] {
-			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, satisfied, decided, path, fileKeyValues, errs, pending)
+			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, fileKeyValues, errs, pending)
 		}
 		// A key whose pairs are not adjacent gathers its values here.
 		var scratch [8]string
 		for i := p.files; i < len(p.keys); i++ {
 			if p.first(i) {
-				errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, satisfied, decided, p.keys[i], p.group(i, scratch[:0]), errs, pending)
+				errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, p.keys[i], p.group(i, scratch[:0]), errs, pending)
 			}
 		}
 	} else {
 		for path, values := range src.m {
-			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, satisfied, decided, path, values, errs, pending)
+			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, values, errs, pending)
 		}
 	}
 	if pending > 0 {
@@ -305,12 +309,21 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		}
 	}
 	if rootInfo.needsDefaultsWalk {
-		// The walk starts in the destination, which a pointer can lead back to.
-		w := defaultsWalk{root: rootInfo, n: 1}
+		// The walk starts in the destination, which a pointer can lead back
+		// to. It counts on from what the keys allocated, in a tracker of its
+		// own (see defaultsWalk).
+		w := defaultsWalk{root: rootInfo, n: 1, grow: growTracker{used: grow.used}}
 		w.walked[0] = structAt(reflect.ValueOf(dst).UnsafePointer(), t)
-		errs = mergeErrors(errs, d.setDefaults(rootInfo, v, &w, src, "", "", 0))
+		grow.provided.settle()
+		errs = mergeErrors(errs, d.setDefaults(rootInfo, v, &w, grow.provided))
+		// What the walk allocated counts toward what the element errors
+		// below may take.
+		grow.used = w.grow.used
 	}
 	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
+	if elems != nil {
+		errs = elems.missing(d.cache, rootInfo, v, errs, &grow)
+	}
 	if len(errs) > 0 {
 		return errs
 	}
@@ -319,10 +332,11 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 
 // decodeKey decodes the values of one source key into v, the struct whose
 // metadata is rootInfo, and returns errs with any error it met added, and
-// pending less the required groups the key settles in satisfied.
+// pending less the required groups the key settles in satisfied; those of the
+// slice elements it names it settles in *elems.
 func (d *Decoder) decodeKey(
 	v reflect.Value, rootInfo *structInfo, files map[string][]*multipart.FileHeader, grow *growTracker,
-	satisfied, decided []uint64, path string, values []string, errs MultiError, pending int,
+	elems **elementChecks, satisfied, decided []uint64, path string, values []string, errs MultiError, pending int,
 ) (MultiError, int) {
 	parts, err := d.cache.parsePathInfo(path, rootInfo)
 	if err == nil && rootInfo.exact && d.cache.spelledOther(path, parts, rootInfo) {
@@ -339,11 +353,18 @@ func (d *Decoder) decodeKey(
 				pending = markProvidedByNestedKey(d.cache, true, rootInfo, path, i+1, values, satisfied, pending)
 			}
 		}
-		var filesSlice []*multipart.FileHeader
-		if files != nil {
-			filesSlice = files[path]
+		// Only a path through an index, which names an element, has more than one part.
+		if len(parts) > 1 && parts[0].checks != 0 {
+			err = markElements(d.cache, elems, grow, parts, values, d.zeroEmpty, d.maxSize)
 		}
-		if err = d.decode(v, path, parts, values, filesSlice, grow, false); err != nil {
+		if err == nil {
+			var filesSlice []*multipart.FileHeader
+			if files != nil {
+				filesSlice = files[path]
+			}
+			err = d.decode(v, path, parts, values, filesSlice, grow, false)
+		}
+		if err != nil {
 			errs = appendError(errs, path, err)
 		}
 		// A key that names no field is by far the most common failure, and
@@ -379,6 +400,7 @@ func (f *fieldInfo) resolveDefault() {
 		elemT := f.typ.Elem()
 		conv := getBuiltinConverter(elemT.Kind())
 		if conv == nil {
+			def.unsupported = true
 			return
 		}
 		tmpl := reflect.MakeSlice(f.typ, 0, strings.Count(f.defaultValue, "|")+1)
@@ -395,13 +417,16 @@ func (f *fieldInfo) resolveDefault() {
 		def.slice = tmpl
 	case reflect.Pointer:
 		t1 := f.typ.Elem()
+		def.unsupported = t1.Kind() == reflect.Struct || t1.Kind() == reflect.Slice
 		if conv := getBuiltinConverter(t1.Kind()); conv != nil {
 			if v := conv(f.defaultValue); v.IsValid() {
 				def.val = v.Convert(t1)
 			}
 		}
 	default:
-		if conv := getBuiltinConverter(f.typ.Kind()); conv != nil {
+		conv := getBuiltinConverter(f.typ.Kind())
+		def.unsupported = conv == nil
+		if conv != nil {
 			if v := conv(f.defaultValue); v.IsValid() {
 				def.val = v.Convert(f.typ)
 			}
@@ -409,22 +434,68 @@ func (f *fieldInfo) resolveDefault() {
 	}
 }
 
+// setDefault sets the default of the field f in v, a zero field that can be
+// set, if it has one: a fresh slice or pointer, counted toward grow as at
+// least floor bytes, so that no two decoded values share one. It reports
+// false, setting nothing, when grow refuses that.
+func setDefault(f *fieldInfo, v reflect.Value, grow *growTracker, floor uintptr) bool {
+	def := f.def
+	switch {
+	case def.slice.IsValid():
+		// The capacity is the number of values in the tag, so the product is small.
+		if grow.charge(1, max(uintptr(def.slice.Cap())*f.typ.Elem().Size(), floor)) != nil {
+			return false
+		}
+		fresh := reflect.MakeSlice(f.typ, def.slice.Len(), def.slice.Cap())
+		reflect.Copy(fresh, def.slice)
+		v.Set(fresh)
+	case !def.val.IsValid():
+		// A value that does not convert sets nothing.
+	case f.typ.Kind() == reflect.Pointer:
+		t1 := f.typ.Elem()
+		if grow.charge(1, max(t1.Size(), floor)) != nil {
+			return false
+		}
+		// *elem is assignable to the field even when the field's type is
+		// itself a named pointer type (type MyIntPtr *MyInt), where
+		// converting a *int directly would panic.
+		p := reflect.New(t1)
+		p.Elem().Set(def.val)
+		v.Set(p)
+	default:
+		// The kind's own setter skips the checks Set makes; def.val is of
+		// v's type already.
+		switch v.Kind() {
+		case reflect.String:
+			v.SetString(def.val.String())
+		case reflect.Bool:
+			v.SetBool(def.val.Bool())
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			v.SetInt(def.val.Int())
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			v.SetUint(def.val.Uint())
+		default: // a float, the last of the kinds that take a default
+			v.SetFloat(def.val.Float())
+		}
+	}
+	return true
+}
+
 // defaultsWalk is the state of one setDefaults walk: the structs walked so
 // far. A destination the caller filled can hold a struct in several places,
 // under two pointers, or under a pointer and by value in another struct, and
 // can hold a pointer back to a struct the walk is inside. Each struct is
-// walked once, by the walk that reaches it first. A second walk would look
-// for the keys of its fields under another prefix and miss them, so that a
-// zero they set takes its default, and around a cycle it would recurse until
-// the stack ran out, a fatal error no recover catches.
+// walked once, by the walk that reaches it first. A second walk would find
+// nothing left to do, and around a cycle it would recurse until the stack ran
+// out, a fatal error no recover catches.
 //
 // A struct is reached through a pointer the walk follows, or by the walk of
 // the struct that holds it, by value or behind an embedded pointer: when that
 // walk starts, so that no pointer followed from there takes it first.
 //
-// The source whose keys the walk checks is not part of it. The structs
+// The record of the fields that keys named is not part of it. The structs
 // recorded go to the heap when there are many, and what is kept beside them
-// is then taken to go there as well, which would move the source off the
+// is then taken to go there as well, which would move the record off the
 // stack Decode keeps it on.
 type defaultsWalk struct {
 	// root describes the destination, for pointed.
@@ -444,6 +515,44 @@ type defaultsWalk struct {
 	walked [16]walkedStruct
 	n      int
 	more   walkedSet
+	// grow counts what the walk allocates in the structs it reaches through a
+	// pointer toward maxAllocBytes, on from what the keys allocated: the keys
+	// choose how many such structs there are, and the walk allocates in each.
+	// It counts in every such struct, also in those that were in the
+	// destination before the call. The walk cannot tell who made a struct, and
+	// one that the caller filled from the same request, with another decoder,
+	// is the client's choice as much as one a key made. What the walk
+	// allocates in the destination itself is bounded by the type, and not
+	// counted. The tracker is held here, by value, so that neither it nor the
+	// walk moves to the heap.
+	grow growTracker
+	// depth is the number of pointers the walk followed to the struct it is in.
+	depth int
+	// refused is set once the budget refused the walk an allocation.
+	refused bool
+}
+
+// tracker returns what the walk counts its allocations in the struct it is in
+// toward: nothing in the destination.
+func (w *defaultsWalk) tracker() *growTracker {
+	if w.depth == 0 {
+		return nil
+	}
+	return &w.grow
+}
+
+// refuse reports, the first time, that the budget leaves no room for what the
+// default of the field name allocates. From then on the walk follows no
+// pointer, and in the structs it reached through one it allocates nothing,
+// though it still sets the defaults that allocate nothing there and in the
+// destination.
+func (w *defaultsWalk) refuse(errs MultiError, name string) MultiError {
+	if w.refused {
+		return errs
+	}
+	w.refused = true
+	w.grow.used = maxAllocBytes
+	return appendError(errs, "default-"+name, errAllocLimit)
 }
 
 // walkedStruct is a struct by address and type: a struct and its first field
@@ -486,17 +595,29 @@ func (set *walkedSet) add(s walkedStruct) bool {
 
 // put is add for a set with a free slot.
 func (set *walkedSet) put(s walkedStruct) bool {
+	i := set.slot(s)
+	if set.slots[i] == s {
+		return false
+	}
+	set.slots[i] = s
+	set.n++
+	return true
+}
+
+// has reports whether s is in the set.
+func (set *walkedSet) has(s walkedStruct) bool {
+	return set.slots != nil && set.slots[set.slot(s)] == s
+}
+
+// slot returns the slot that holds s, or the free one it goes to, in a set
+// with a free slot.
+func (set *walkedSet) slot(s walkedStruct) int {
 	mask := len(set.slots) - 1
 	// Structs lie words apart, so the low bits of an address say little
 	// about it; the product spreads them over the high ones.
 	for i := int(uint64(uintptr(s.p))*0x9E3779B97F4A7C15>>32) & mask; ; i = (i + 1) & mask {
-		switch set.slots[i] {
-		case s:
-			return false
-		case walkedStruct{}:
-			set.slots[i] = s
-			set.n++
-			return true
+		if set.slots[i] == s || set.slots[i] == (walkedStruct{}) {
+			return i
 		}
 	}
 }
@@ -518,6 +639,67 @@ func (w *defaultsWalk) enter(s walkedStruct) bool {
 		w.more.add(moved)
 	}
 	return w.more.add(s)
+}
+
+// providedFields records the fields with a default option that a key of the
+// call named and left zero: the ones the setDefaults walk finds zero and has
+// to leave so. The decoder resolves the key, so the record follows every
+// spelling the decoder accepts, whichever embedded structs the key names on
+// the way and through any pointer, and holds no key the decoder refused. A
+// field is recorded by address and type, as a walkedStruct is: a struct and
+// its first field share an address, but not a type.
+//
+// Few keys send a zero to a field that has a default, so the first ones are
+// kept inline and an ordinary call allocates nothing for them.
+type providedFields struct {
+	// named is the field the last such key named. Its key is decoded after
+	// it is named, so whether the field was left zero shows only later: when
+	// the next field is named, or when the walk starts.
+	named reflect.Value
+	zero  [16]walkedStruct
+	n     int
+	more  walkedSet
+}
+
+// name notes that a key names the field v, before the key is decoded.
+func (p *providedFields) name(v reflect.Value) {
+	p.settle()
+	p.named = v
+}
+
+// settle records the field named last if its key left it zero.
+func (p *providedFields) settle() {
+	v := p.named
+	if !v.IsValid() || !v.IsZero() {
+		return
+	}
+	s := structAt(unsafe.Pointer(v.UnsafeAddr()), v.Type())
+	switch {
+	case p.more.slots != nil:
+		p.more.add(s)
+	case slices.Contains(p.zero[:p.n], s):
+		// Recorded for another key of the field.
+	case p.n < len(p.zero):
+		p.zero[p.n] = s
+		p.n++
+	default:
+		for _, moved := range p.zero {
+			p.more.add(moved)
+		}
+		p.more.add(s)
+	}
+}
+
+// has reports whether a key named v, a field the walk found zero.
+func (p *providedFields) has(v reflect.Value) bool {
+	if p.n == 0 {
+		return false // nothing recorded, as in nearly every call
+	}
+	s := structAt(unsafe.Pointer(v.UnsafeAddr()), v.Type())
+	if p.more.slots != nil {
+		return p.more.has(s)
+	}
+	return slices.Contains(p.zero[:p.n], s)
 }
 
 // claims reports whether the plan holds a struct that the walk has to claim:
@@ -544,10 +726,10 @@ func (w *defaultsWalk) claim(plan *defaultsPlan, v reflect.Value) []uint64 {
 			if !slices.Contains(w.pointed.types, s.typ) {
 				continue
 			}
-			held, _ := walkIndexChain(v, s.index, nil)
-			if !held.IsValid() || s.ptr && held.IsNil() {
-				// Behind a nil pointer that cannot be set, where no step
-				// finds anything either.
+			held, err := walkIndexChain(v, s.index, w.tracker())
+			if err != nil || !held.IsValid() || s.ptr && held.IsNil() {
+				// Behind a nil pointer that cannot be set, or that the budget
+				// refuses, where no step finds anything either.
 				continue
 			}
 			p := held
@@ -566,22 +748,26 @@ func (w *defaultsWalk) claim(plan *defaultsPlan, v reflect.Value) []uint64 {
 	return taken
 }
 
-// setDefaults runs the planned walk of v, the struct struc describes, reached
-// under prefix, the shortest path, and under long, the fully spelled one,
-// depth levels below the destination, with the keys of src. The caller has
+// setDefaults runs the planned walk of v, the struct struc describes. A zero
+// field in provided keeps its zero: a key of the call named it. The caller has
 // found that the walk can have an effect: it is skipped entirely where
 // struc.needsDefaultsWalk is unset (no default tags and no anonymous embedded
 // pointers to allocate anywhere in the tree), the overwhelmingly common case.
-func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWalk, src *source, prefix, long string, depth int) MultiError {
+func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWalk, provided *providedFields) MultiError {
 	var errs MultiError
 	plan := &struc.defaults
+	grow := w.tracker()
 
 	// Allocate nil anonymous embedded pointer fields so their promoted
 	// fields stay reachable. One that cannot be set, as in a struct held by
 	// an unexported named field, stays nil: Set would panic.
 	for _, chain := range plan.allocs {
-		if field, _ := walkIndexChain(v, chain, nil); field.IsValid() && field.IsNil() && field.CanSet() {
-			field.Set(reflect.New(field.Type().Elem()))
+		field, err := walkIndexChain(v, chain, grow)
+		if err == nil && field.IsValid() && field.IsNil() && field.CanSet() {
+			err = grow.alloc(field, field.Type().Elem())
+		}
+		if err != nil {
+			errs = w.refuse(errs, v.Type().FieldByIndex(chain).Name)
 		}
 	}
 
@@ -601,7 +787,11 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 			continue
 		}
 		f := s.field
-		vCurrent, _ := walkIndexChain(v, s.index, nil) // nothing to refuse without a tracker
+		vCurrent, err := walkIndexChain(v, s.index, grow)
+		if err != nil {
+			errs = w.refuse(errs, f.name)
+			continue
+		}
 		if !vCurrent.IsValid() {
 			// Unreachable behind an unsettable nil embedded pointer.
 			continue
@@ -609,7 +799,7 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 
 		def := f.def
 		if def == nil {
-			if vCurrent.IsNil() {
+			if vCurrent.IsNil() || w.refused {
 				continue
 			}
 			// A struct the walk can do nothing in is neither walked nor
@@ -628,21 +818,9 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 				}
 			}
 			if w.enter(structAt(vCurrent.UnsafePointer(), elem)) {
-				// Mixed spellings would multiply per level, and recursive types nest without limit.
-				np, nl, nsrc := prefix, long, src
-				// No key names more than maxPathDepth fields, so a deeper prefix could never match; a
-				// destination filled by another decoder can be far deeper, and each prefix would stay live.
-				switch {
-				case len(s.keys) == 0:
-					nsrc = &noKeys // ExactNames reaches the field by no key
-				case depth < maxPathDepth:
-					np = prefix + s.keys[0]
-					nl = np
-					if long != prefix || len(s.keys) > 1 {
-						nl = long + s.keys[len(s.keys)-1]
-					}
-				}
-				errs = mergeErrors(errs, d.setDefaults(next, vCurrent.Elem(), w, nsrc, np, nl, depth+1))
+				w.depth++
+				errs = mergeErrors(errs, d.setDefaults(next, vCurrent.Elem(), w, provided))
+				w.depth--
 			}
 			continue
 		}
@@ -650,59 +828,323 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 			errs = appendError(errs, "default-"+f.name, errRequiredDefault)
 			continue
 		}
-		if !vCurrent.IsZero() || depth < maxPathDepth && keysProvided(src, prefix, long, s.keys) {
+		if !vCurrent.IsZero() || provided.has(vCurrent) {
 			continue
 		}
-		kind := f.typ.Kind()
+		// The default itself was resolved when the metadata was built; see
+		// resolveDefault. Only the per-call parts remain: the errors of a
+		// default its kind does not take or whose value does not convert,
+		// and a fresh pointer or slice so no two decoded values share one.
+		if def.unsupported {
+			errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
+		}
+		if def.err != nil {
+			errs = appendError(errs, "default-"+f.name, def.err)
+		}
 		// A field that cannot be set, as an unexported one, or one of a
 		// struct held by an unexported named field, keeps its zero value, as
 		// it does when a key names it: Set would panic. Only the errors of
 		// its default are reported.
-		settable := vCurrent.CanSet()
-		// The default itself was resolved when the metadata was built; see
-		// resolveDefault. Only the per-call parts remain: the errors a kind
-		// that takes no default reports, and a fresh pointer or slice so no
-		// two decoded values share one.
-		switch kind {
-		case reflect.Struct:
-			errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
-		case reflect.Slice:
-			if !def.slice.IsValid() {
-				errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
-				continue
-			}
-			if def.err != nil {
-				errs = appendError(errs, "default-"+f.name, def.err)
-			}
-			if !settable {
-				continue
-			}
-			fresh := reflect.MakeSlice(f.typ, def.slice.Len(), def.slice.Cap())
-			reflect.Copy(fresh, def.slice)
-			vCurrent.Set(fresh)
-		case reflect.Pointer:
-			t1 := f.typ.Elem()
-			if t1.Kind() == reflect.Struct || t1.Kind() == reflect.Slice {
-				errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
-			}
-			if def.val.IsValid() && settable {
-				// *elem is assignable to the field even when the field's
-				// type is itself a named pointer type (type MyIntPtr *MyInt),
-				// where converting a *int directly would panic.
-				p := reflect.New(t1)
-				p.Elem().Set(def.val)
-				vCurrent.Set(p)
-			}
-		default:
-			if getBuiltinConverter(kind) == nil {
-				errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
-			} else if def.val.IsValid() && settable {
-				vCurrent.Set(def.val)
-			}
+		if vCurrent.CanSet() && !setDefault(f, vCurrent, grow, 0) {
+			errs = w.refuse(errs, f.name)
 		}
 	}
 
 	return errs
+}
+
+// defaultElement defaults the element idx of v, the slice field f holds, when a
+// key first names one the call made: before the keys below it, so they win. An
+// element no key names stays zero, as one key can add a thousand of them.
+func (d *Decoder) defaultElement(v reflect.Value, idx int, f *fieldInfo, grow *growTracker) error {
+	e := v.Index(idx)
+	if f.elemDefaults == elemDefaultsByPointer {
+		if !e.IsNil() || !e.CanSet() {
+			return nil
+		}
+		if err := grow.alloc(e, f.elemStruct); err != nil {
+			return err
+		}
+		e = e.Elem()
+	} else if !grow.defaulted.take(v.UnsafePointer(), idx) {
+		return nil
+	}
+	def := d.cache.elementDefaults(d.cache.get(f.elemStruct))
+	if def.filled.IsValid() {
+		e.Set(def.filled)
+	}
+	return def.allocate(e, grow)
+}
+
+// defaultedElements records, per array of a slice the call grew, the elements
+// that took their defaults. Holding the arrays keeps their addresses unique.
+type defaultedElements struct {
+	inline [2]defaultedArray
+	n      int
+	more   map[unsafe.Pointer]*defaultedArray
+}
+
+// defaultedArray is the record of one array: bit i for element i, past the
+// first 64 only once an index goes there.
+type defaultedArray struct {
+	array unsafe.Pointer
+	low   uint64
+	high  *[maxParserIndex / 64]uint64
+}
+
+// defaultedBytes is what each array recorded counts toward maxAllocBytes,
+// inline or not, so that the count does not depend on the order of the keys.
+const defaultedBytes = unsafe.Sizeof(defaultedArray{}) + unsafe.Sizeof([maxParserIndex / 64]uint64{}) + elementIndexBytes
+
+// word returns the word that holds the bit of element i.
+func (a *defaultedArray) word(i int) *uint64 {
+	if i < 64 {
+		return &a.low
+	}
+	if a.high == nil {
+		a.high = new([maxParserIndex / 64]uint64)
+	}
+	return &a.high[i/64-1]
+}
+
+// find returns the record of the array, nil if it has none.
+func (r *defaultedElements) find(array unsafe.Pointer) *defaultedArray {
+	for i := range r.n {
+		if r.inline[i].array == array {
+			return &r.inline[i]
+		}
+	}
+	return r.more[array]
+}
+
+// grew follows a slice from the array was to now; on its first growth, its
+// first fresh elements, the caller's, count as done.
+func (r *defaultedElements) grew(was, now unsafe.Pointer, fresh int) {
+	for i := range r.n {
+		if r.inline[i].array == was {
+			r.inline[i].array = now
+			return
+		}
+	}
+	if a, ok := r.more[was]; ok {
+		delete(r.more, was)
+		r.more[now] = a
+		return
+	}
+	if r.n < len(r.inline) {
+		r.inline[r.n].array = now
+		r.inline[r.n].markFirst(fresh)
+		r.n++
+		return
+	}
+	if r.more == nil {
+		r.more = make(map[unsafe.Pointer]*defaultedArray)
+	}
+	// Kept apart from the inline records, which would otherwise be taken to
+	// go to the heap with it; its words past 64 come in the same allocation.
+	m := new(struct {
+		defaultedArray
+		words [maxParserIndex / 64]uint64
+	})
+	m.high = &m.words
+	m.markFirst(fresh)
+	r.more[now] = &m.defaultedArray
+}
+
+// markFirst sets the bits of the first n elements.
+func (a *defaultedArray) markFirst(n int) {
+	for i := 0; i < n; i += 64 {
+		*a.word(i) = ^uint64(0) >> max(64-(n-i), 0)
+	}
+}
+
+// take reports whether the element idx of the array is one the call added
+// that has not taken its defaults yet, and records that it has.
+func (r *defaultedElements) take(array unsafe.Pointer, idx int) bool {
+	a := r.find(array)
+	if a == nil {
+		return false // a slice the call did not grow
+	}
+	w, bit := a.word(idx), uint64(1)<<(idx%64)
+	if *w&bit != 0 {
+		return false
+	}
+	*w |= bit
+	return true
+}
+
+// elemAllocFloor is the least an allocation made in a new slice element counts
+// toward maxAllocBytes: the value behind an embedded pointer, or the slice or
+// pointer a default sets. An allocation of a few bytes costs far more than its
+// bytes do.
+const elemAllocFloor = 64
+
+// elementDefaults is what a struct takes as a slice element the decoder
+// makes: the defaults setDefaults would set in a zero struct of its type, and
+// the embedded pointers it would allocate. A named struct pointer in a new
+// element is nil, so no struct is reached through one, and a default
+// setDefaults reports an error for is left unset, as there is no key to
+// report it under.
+type elementDefaults struct {
+	info *structInfo
+	// filled is an element holding the defaults that allocate nothing and
+	// lie behind no pointer, which every element shares; invalid if there
+	// are none.
+	filled reflect.Value
+	// allocs lists the embedded pointers an element allocates, a pointer
+	// before those behind it, and steps the defaults that are fresh in each
+	// element, a slice or a pointer, as indexes into the plan's steps. Each
+	// is one an element can take, so an element they are run for allocates
+	// for each of them, and counts.
+	allocs []elementAlloc
+	steps  []int
+}
+
+// elementAlloc is an embedded pointer that a new element allocates.
+type elementAlloc struct {
+	chain []int        // to the pointer, from the element
+	typ   reflect.Type // what it points to
+	// filled is what the new value starts as: the defaults in it that
+	// allocate nothing and lie behind no further pointer, set once and
+	// copied in with the value; invalid if there are none.
+	filled reflect.Value
+}
+
+// elementDefaults returns what info's struct takes as a slice element, worked
+// out when first asked.
+func (c *cache) elementDefaults(info *structInfo) *elementDefaults {
+	if d := info.asElementDefaults.Load(); d != nil {
+		return d
+	}
+	plan := &info.defaults
+	d := &elementDefaults{info: info}
+	// Worked out on two elements of its own: one given what every element
+	// shares, which becomes filled, and one that allocates as an element
+	// would, which tells the pointers and fields that can be set at all.
+	shared, probe := reflect.New(info.typ).Elem(), reflect.New(info.typ).Elem()
+
+	// The pointers an element allocates are the plan's, and any other on the
+	// way to one of its steps, which the walk allocates as it comes to it
+	// (see setDefaults): each is listed, so that none is left to be allocated
+	// on the way, and a pointer comes before those behind it.
+	chains := slices.Clone(plan.allocs)
+	for i := range plan.steps {
+		for _, prefix := range pointerPrefixes(info.typ, plan.steps[i].index) {
+			if !slices.ContainsFunc(chains, func(chain []int) bool { return slices.Equal(chain, prefix) }) {
+				chains = append(chains, prefix)
+			}
+		}
+	}
+	slices.SortStableFunc(chains, func(a, b []int) int { return len(a) - len(b) })
+	for _, chain := range chains {
+		if field, _ := walkIndexChain(probe, chain, nil); field.IsValid() && field.IsNil() && field.CanSet() { //nolint:errcheck // nothing refuses without a tracker
+			t := field.Type().Elem()
+			field.Set(reflect.New(t))
+			d.allocs = append(d.allocs, elementAlloc{chain: chain, typ: t})
+		}
+	}
+
+	fills, fill := false, make([]bool, len(d.allocs))
+	for i := range plan.steps {
+		s := &plan.steps[i]
+		f := s.field
+		if f.def == nil || f.isRequired || f.def.unsupported || f.def.err != nil ||
+			!f.def.slice.IsValid() && !f.def.val.IsValid() { // a value that does not convert sets nothing
+			continue
+		}
+		// The field lies in the element, or in the value behind the last
+		// pointer on the way to it, which is one of those the element
+		// allocates if the field can be reached at all.
+		rest, behind := s.index, -1
+		if prefixes := pointerPrefixes(info.typ, s.index); len(prefixes) > 0 {
+			last := prefixes[len(prefixes)-1]
+			rest = s.index[len(last):]
+			behind = slices.IndexFunc(d.allocs, func(a elementAlloc) bool { return slices.Equal(a.chain, last) })
+		}
+		field, _ := walkIndexChain(probe, s.index, nil) //nolint:errcheck // nothing refuses without a tracker
+		if !field.IsValid() || !field.CanSet() || len(rest) < len(s.index) && behind < 0 {
+			continue // no element can take it
+		}
+		if f.def.slice.IsValid() || f.typ.Kind() == reflect.Pointer {
+			d.steps = append(d.steps, i) // fresh in each element
+			continue
+		}
+		// A default that allocates nothing is set once, in what its field
+		// lies in. No pointer lies on what is left of the way to it.
+		into := shared
+		if behind >= 0 {
+			if !d.allocs[behind].filled.IsValid() {
+				d.allocs[behind].filled = reflect.New(d.allocs[behind].typ).Elem()
+			}
+			into = d.allocs[behind].filled
+		}
+		own, _ := walkIndexChain(into, rest, nil) //nolint:errcheck // no pointer lies on the way
+		setDefault(f, own, nil, 0)
+		if behind >= 0 {
+			fill[behind] = fill[behind] || !own.IsZero()
+		} else {
+			fills = fills || !own.IsZero()
+		}
+	}
+	for j := range d.allocs {
+		if !fill[j] {
+			d.allocs[j].filled = reflect.Value{} // nothing but zeros to copy
+		}
+	}
+	if fills {
+		d.filled = shared
+	}
+	info.asElementDefaults.Store(d)
+	return d
+}
+
+// pointerPrefixes returns the prefixes of the field index chain from the
+// struct t that end at a pointer the chain passes through, the shortest
+// first.
+func pointerPrefixes(t reflect.Type, chain []int) [][]int {
+	var prefixes [][]int
+	for j, fi := range chain[:len(chain)-1] {
+		if t = t.Field(fi).Type; t.Kind() == reflect.Pointer {
+			prefixes = append(prefixes, chain[:j+1])
+			t = t.Elem()
+		}
+	}
+	return prefixes
+}
+
+// allocate allocates the embedded pointers of v, a new element, each with the
+// defaults its value shares with every other, and sets the defaults that are
+// fresh in each element, all counted toward grow, an allocation as at least
+// elemAllocFloor. Every pointer on the way to one of them is one of those the
+// element allocates, and comes before it, so the walks allocate nothing.
+func (d *elementDefaults) allocate(v reflect.Value, grow *growTracker) error {
+	for i := range d.allocs {
+		a := &d.allocs[i]
+		field, err := walkIndexChain(v, a.chain, grow)
+		if err == nil && field.IsValid() && field.IsNil() && field.CanSet() {
+			if err = grow.charge(1, max(a.typ.Size(), elemAllocFloor)); err == nil {
+				p := reflect.New(a.typ)
+				if a.filled.IsValid() {
+					p.Elem().Set(a.filled)
+				}
+				field.Set(p)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	for _, i := range d.steps {
+		s := &d.info.defaults.steps[i]
+		field, err := walkIndexChain(v, s.index, grow)
+		if err == nil && field.IsValid() && field.CanSet() && field.IsZero() && !setDefault(s.field, field, grow, elemAllocFloor) {
+			err = errAllocLimit
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // growCap is the capacity to give a slice being grown to n elements: room for
@@ -712,39 +1154,14 @@ func (d *Decoder) growCap(n int, tracked bool) int {
 	if !tracked {
 		return n
 	}
+	// maxSize admits maxSize+1 elements, a sum that wraps when maxSize is
+	// math.MaxInt. The doubling is therefore held against it as c-1 > maxSize,
+	// and max keeps n where the sum wrapped.
 	c := 2 * n
-	if c < n || c > d.maxSize+1 { // overflow, or past what maxSize admits
-		c = d.maxSize + 1
-	}
-	if c < n {
-		c = n
+	if c < n || c-1 > d.maxSize { // overflow, or past what maxSize admits
+		c = max(n, d.maxSize+1)
 	}
 	return c
-}
-
-func keysProvided(src *source, prefix, long string, keys []string) bool {
-	for _, key := range keys {
-		if keyProvided(src, prefix, key) || long != prefix && keyProvided(src, long, key) {
-			return true
-		}
-	}
-	return false
-}
-
-// keyProvided reports whether prefix+name is a key of src, assembling the key
-// in a stack buffer when it fits so the probe allocates nothing.
-func keyProvided(src *source, prefix, name string) bool {
-	if prefix == "" {
-		_, ok := src.lookup(name)
-		return ok
-	}
-	if n := len(prefix) + len(name); n <= maxDirectKeyLen {
-		var buf [maxDirectKeyLen]byte
-		copy(buf[copy(buf[:], prefix):], name)
-		return src.hasBytes(buf[:n])
-	}
-	_, ok := src.lookup(prefix + name)
-	return ok
 }
 
 // The set of required fields (including those of nested structs) is
@@ -1009,10 +1426,11 @@ func (d *Decoder) checkRequired(info *structInfo, src map[string][]string) Multi
 	return missingRequired(info.requiredGroups, satisfied, pending)
 }
 
-// requiredGroup is one required key together with the fields that can
-// satisfy it; its position in structInfo.requiredGroups is its bitset index.
+// requiredGroup is one required field together with the ways to reach it; its
+// position in structInfo.requiredGroups is its bitset index.
 type requiredGroup struct {
-	key    string
+	key    string // names the field in the error; two fields can share one
+	index  []int  // the field's index chain from the struct the groups belong to
 	fields []fieldWithPrefix
 }
 
@@ -1248,13 +1666,19 @@ type growTracker struct {
 	arrays [8]unsafe.Pointer
 	n      int
 	used   int
+	// provided takes the fields with a default option that keys name, for
+	// the setDefaults walk; nil for a destination that has no walk.
+	provided *providedFields
+	// defaulted takes the slice elements that took their defaults.
+	defaulted defaultedElements
 }
 
 // charge counts n values of size sz toward maxAllocBytes, unless g is nil, as
-// it is for the setDefaults walk. Checked before adding, so the count cannot
-// wrap and what is refused costs nothing. The product is taken in full, as a
-// slice of pointers charges once per element and a division would cost more
-// than the rest of the check; a high word means it cannot fit.
+// it is for the setDefaults walk in the destination itself. Checked before
+// adding, so the count cannot wrap and what is refused costs nothing. The
+// product is taken in full, as a slice of pointers charges once per element
+// and a division would cost more than the rest of the check; a high word
+// means it cannot fit.
 func (g *growTracker) charge(n int, sz uintptr) error {
 	if g == nil {
 		return nil
@@ -1273,7 +1697,7 @@ func (g *growTracker) room(sz uintptr) int {
 }
 
 // alloc points the nil pointer v at a new t, counted toward maxAllocBytes
-// unless g is nil, as it is for the setDefaults walk.
+// unless g is nil, as it is for the setDefaults walk in the destination itself.
 func (g *growTracker) alloc(v reflect.Value, t reflect.Type) error {
 	if err := g.charge(1, t.Size()); err != nil {
 		return err
@@ -1319,6 +1743,12 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 	// Don't even bother for unexported fields.
 	if !v.CanSet() {
 		return nil
+	}
+
+	// The setDefaults walk leaves a zero in a field with a default option
+	// that a key names. Not below an index: the walk enters no slice element.
+	if grow.provided != nil && !nested && len(parts) == 1 && parts[0].field.def != nil {
+		grow.provided.name(v)
 	}
 
 	// Fast path: plain builtin scalar fields skip the converter/unmarshaler
@@ -1372,13 +1802,22 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 		if idx > d.maxSize {
 			return fmt.Errorf("%v index %d is larger than the configured maxSize %d", v.Kind(), idx, d.maxSize)
 		}
+		f := parts[0].field
 		if n := idx + 1; v.IsNil() || v.Len() < n {
+			fresh, was := v.Len(), v.UnsafePointer() // the elements from fresh on are new
+			if f.elemDefaults == elemDefaultsByValue && grow.defaulted.find(was) == nil {
+				// The slice's first growth makes its record, charged first so
+				// that a refusal leaves the slice as it was.
+				if err := grow.charge(1, defaultedBytes); err != nil {
+					return err
+				}
+			}
 			// Indices arrive in map order, so a slice is typically grown
 			// several times per call. Extending one this call allocated is
 			// free: the room past its length is ours and freshly zeroed.
 			slot, root := -1, false
 			if !nested {
-				slot, root = grow.slot(v.UnsafePointer()), parts[0].soleIndex >= 0
+				slot, root = grow.slot(was), parts[0].soleIndex >= 0
 			}
 			ours := slot >= 0 && slot < grow.n
 			if ours && n <= v.Cap() {
@@ -1409,6 +1848,14 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 					grow.record(slot, value.UnsafePointer())
 				}
 			}
+			if f.elemDefaults == elemDefaultsByValue {
+				grow.defaulted.grew(was, v.UnsafePointer(), fresh)
+			}
+		}
+		if f.elemDefaults != elemDefaultsNone {
+			if err := d.defaultElement(v, idx, f, grow); err != nil {
+				return err
+			}
 		}
 		return d.decode(v.Index(idx), path, parts[1:], values, files, grow, true)
 	}
@@ -1435,12 +1882,15 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 		var conv valueConverter
 		if customConv != nil {
 			conv = *customConv
+			// A registered converter takes priority over the element's
+			// encoding.TextUnmarshaler, as it does for a single value below.
+			m.IsValid = false
 		} else if builtin := getBuiltinConverter(elemT.Kind()); builtin != nil {
 			conv.plain = builtin
 		} else if !m.IsValid {
 			// An element that unmarshals itself, such as an array type, needs
 			// no converter: the unmarshaler paths below never consult conv.
-			return fmt.Errorf("schema: converter not found for %v", elemT)
+			return converterNotFoundError{Type: elemT}
 		}
 
 		// Fast path: builtin element kinds without unmarshalers, custom
@@ -1529,7 +1979,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 				}
 			}
 		} else {
-			return fmt.Errorf("schema: converter not found for %v", t)
+			return converterNotFoundError{Type: t}
 		}
 	}
 	return nil
@@ -1564,6 +2014,7 @@ func (d *Decoder) decodeMapEntry(v reflect.Value, path string, part *pathPart, v
 		keyStart = strings.IndexByte(path, '.') + 1
 	}
 	e, _ := f.entries.Get().(*mapEntry)
+	val := e.val
 	var err error
 	if k := f.mapValue[0].field.fastKind; k != reflect.Invalid {
 		// decode's fast path for a plain scalar, without the call that reaches
@@ -1578,7 +2029,15 @@ func (d *Decoder) decodeMapEntry(v reflect.Value, path string, part *pathPart, v
 			}
 		}
 	} else {
-		err = d.decode(e.val, path, f.mapValue, values, nil, grow, false)
+		if f.mapValue[0].field.unmarshalerInfo.IsPtr {
+			// decode hands UnmarshalText the address of the zero value it
+			// fills, and a type may keep it, as one that points into its own
+			// storage does. The map's copy then still points there, so such a
+			// value is the entry's own: the pooled one is the next entry's,
+			// and another call's.
+			val = reflect.New(val.Type()).Elem()
+		}
+		err = d.decode(val, path, f.mapValue, values, nil, grow, false)
 	}
 	if err == nil {
 		if v.IsNil() {
@@ -1586,7 +2045,7 @@ func (d *Decoder) decodeMapEntry(v reflect.Value, path string, part *pathPart, v
 		}
 		// The key may alias the caller's buffer.
 		e.key.SetString(strings.Clone(path[keyStart:]))
-		v.SetMapIndex(e.key, e.val)
+		v.SetMapIndex(e.key, val)
 	}
 	// The map holds copies; zero the pair so the pool keeps none of the request's data.
 	e.val.SetZero()
@@ -2202,6 +2661,18 @@ func (e ConversionError) Error() string {
 // Unwrap returns Err, so errors.Is and errors.As reach the converter's error.
 func (e ConversionError) Unwrap() error {
 	return e.Err
+}
+
+// converterNotFoundError reports a value of a type that nothing converts.
+// Like ConversionError it keeps the type and not its text, which for an
+// anonymous struct spells out every field and tag: a client can raise one of
+// these per key, and each would otherwise hold its own copy.
+type converterNotFoundError struct {
+	Type reflect.Type // type no converter, unmarshaler or builtin kind sets.
+}
+
+func (e converterNotFoundError) Error() string {
+	return "schema: converter not found for " + e.Type.String()
 }
 
 // UnknownKeyError stores information about an unknown key in the source map.

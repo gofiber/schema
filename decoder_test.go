@@ -1719,6 +1719,112 @@ func TestRegisterConverterESliceType(t *testing.T) {
 	}
 }
 
+type convEItems []convEItem
+
+// A converter registered for a slice-of-structs type converts the field as a
+// whole too: a key naming an index below the field is an unknown key, so it
+// sets no element past the converter and satisfies no required field.
+func TestRegisterConverterESliceOfStructsType(t *testing.T) {
+	t.Parallel()
+
+	errEmpty := errors.New("empty item")
+	split := func(input string) ([]convEItem, error) {
+		var items []convEItem
+		for v := range strings.SplitSeq(input, ";") {
+			if v == "" {
+				return nil, errEmpty
+			}
+			items = append(items, convEItem{V: v})
+		}
+		return items, nil
+	}
+	type form struct {
+		Items convEItems  `schema:"items,required"`
+		Ptr   *convEItems `schema:"ptr"`
+		Plain []convEItem `schema:"plain"`
+	}
+	newDecoder := func(ignore bool) *Decoder {
+		d := NewDecoder()
+		d.IgnoreUnknownKeys(ignore)
+		d.RegisterConverterE(convEItems{}, func(input string) (reflect.Value, error) {
+			items, err := split(input)
+			return reflect.ValueOf(convEItems(items)), err
+		})
+		d.RegisterConverterE([]convEItem{}, func(input string) (reflect.Value, error) {
+			items, err := split(input)
+			return reflect.ValueOf(items), err
+		})
+		return d
+	}
+
+	decoder := newDecoder(false)
+	keys := []string{"items", "ptr", "plain"}
+	values := []string{"a;b", "c", "d"}
+	want := form{Items: convEItems{{"a"}, {"b"}}, Ptr: &convEItems{{"c"}}, Plain: []convEItem{{"d"}}}
+	var got form
+	if err := decoder.Decode(&got, map[string][]string{keys[0]: {values[0]}, keys[1]: {values[1]}, keys[2]: {values[2]}}); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Decode: got %+v, want %+v", got, want)
+	}
+	got = form{}
+	if err := decoder.DecodeValues(&got, keys, values); err != nil {
+		t.Fatalf("DecodeValues: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("DecodeValues: got %+v, want %+v", got, want)
+	}
+	err := decoder.Decode(&got, map[string][]string{"items": {"a;;b"}})
+	if conv := conversionErrorAt(t, err, "items"); conv.Index != -1 || !errors.Is(conv.Err, errEmpty) {
+		t.Fatalf("got %#v, want the converter's error for the whole field", conv)
+	}
+
+	below := []string{"items.0", "items.0.v", "Items.00.V", "ptr.0.v", "plain.0.v", "plain.1"}
+	belowValues := make([]string, len(below))
+	src := map[string][]string{}
+	for i, k := range below {
+		belowValues[i] = "x"
+		src[k] = belowValues[i : i+1]
+	}
+	for _, ignore := range []bool{false, true} {
+		t.Run(fmt.Sprintf("IgnoreUnknownKeys(%v)", ignore), func(t *testing.T) {
+			t.Parallel()
+
+			d := newDecoder(ignore)
+			check := func(t *testing.T, got form, err error) {
+				t.Helper()
+				if !reflect.DeepEqual(got, form{}) {
+					t.Fatalf("got %+v, want nothing set past the converters", got)
+				}
+				unknown := below
+				if ignore {
+					unknown = nil
+				}
+				var errs MultiError
+				if !errors.As(err, &errs) || len(errs) != len(unknown)+1 {
+					t.Fatalf("got %v, want items missing and an unknown key error for each of %v", err, unknown)
+				}
+				if _, ok := errs["items"].(EmptyFieldError); !ok {
+					t.Fatalf("items: got %v, want it missing", errs["items"])
+				}
+				for _, k := range unknown {
+					if _, ok := errs[k].(UnknownKeyError); !ok {
+						t.Fatalf("%s: got %v, want an unknown key error", k, errs[k])
+					}
+				}
+			}
+
+			var got form
+			err := d.Decode(&got, src)
+			check(t, got, err)
+			got = form{}
+			err = d.DecodeValues(&got, below, belowValues)
+			check(t, got, err)
+		})
+	}
+}
+
 type S13 struct {
 	Value []S14
 }
@@ -2311,6 +2417,107 @@ func TestRegisterConverterOverridesTextUnmarshaler(t *testing.T) {
 	}
 }
 
+// fromText unmarshals any text and marks the value as its own, so a test can
+// tell it from what a registered converter returns.
+type fromText string
+
+func (f *fromText) UnmarshalText(text []byte) error {
+	*f = fromText("text " + string(text))
+	return nil
+}
+
+// fromTextStruct is fromText as a struct.
+type fromTextStruct struct{ V string }
+
+func (f *fromTextStruct) UnmarshalText(text []byte) error {
+	f.V = "text " + string(text)
+	return nil
+}
+
+// A registered converter overrides the type's encoding.TextUnmarshaler for the
+// elements of a slice as it does for a single value: a value the converter
+// refuses fails its key and an element is what the converter returns, whether
+// the slice is a field, behind a pointer or a map value, and whether it holds
+// values or pointers.
+func TestRegisterConverterOverridesTextUnmarshalerInSlices(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		One      fromText                     `schema:"one"`
+		Ptr      *fromText                    `schema:"ptr"`
+		Map      map[string]fromText          `schema:"map"`
+		List     []fromText                   `schema:"list"`
+		Ptrs     []*fromText                  `schema:"ptrs"`
+		PList    *[]fromText                  `schema:"plist"`
+		PPtrs    *[]*fromText                 `schema:"pptrs"`
+		Lists    map[string][]fromText        `schema:"lists"`
+		PLists   map[string][]*fromText       `schema:"plists"`
+		Structs  []fromTextStruct             `schema:"structs"`
+		SLists   map[string][]fromTextStruct  `schema:"slists"`
+		SPLists  map[string][]*fromTextStruct `schema:"splists"`
+		SPtrList map[string]*[]fromTextStruct `schema:"sptrlist"`
+	}
+	errRefused := errors.New("refused")
+	d := NewDecoder()
+	d.RegisterConverterE(fromText(""), func(s string) (reflect.Value, error) {
+		if s == "bad" {
+			return reflect.Value{}, errRefused
+		}
+		return reflect.ValueOf(fromText("conv " + s)), nil
+	})
+	d.RegisterConverterE(fromTextStruct{}, func(s string) (reflect.Value, error) {
+		if s == "bad" {
+			return reflect.Value{}, errRefused
+		}
+		return reflect.ValueOf(fromTextStruct{V: "conv " + s}), nil
+	})
+	keys := []string{
+		"one", "ptr", "map.k", "list", "ptrs", "plist", "pptrs", "lists.k", "plists.k",
+		"structs.0", "slists.k", "splists.k", "sptrlist.k",
+	}
+	for _, key := range keys {
+		// The refused value comes last, as a single value takes the last one.
+		values := []string{"ok", "bad"}
+		for name, err := range map[string]error{
+			"Decode":       d.Decode(new(S), map[string][]string{key: values}),
+			"DecodeValues": d.DecodeValues(new(S), []string{key, key}, values),
+		} {
+			var me MultiError
+			if !errors.As(err, &me) || !errors.Is(me[key], errRefused) {
+				t.Errorf("%s, %s: got %v, want the converter's error", name, key, err)
+			}
+		}
+	}
+
+	src := make(map[string][]string, len(keys))
+	for _, key := range keys {
+		src[key] = []string{"ok"}
+	}
+	var s S
+	if err := d.Decode(&s, src); err != nil {
+		t.Fatal(err)
+	}
+	one, st := fromText("conv ok"), fromTextStruct{V: "conv ok"}
+	want := S{
+		One:      one,
+		Ptr:      &one,
+		Map:      map[string]fromText{"k": one},
+		List:     []fromText{one},
+		Ptrs:     []*fromText{&one},
+		PList:    &[]fromText{one},
+		PPtrs:    &[]*fromText{&one},
+		Lists:    map[string][]fromText{"k": {one}},
+		PLists:   map[string][]*fromText{"k": {&one}},
+		Structs:  []fromTextStruct{st},
+		SLists:   map[string][]fromTextStruct{"k": {st}},
+		SPLists:  map[string][]*fromTextStruct{"k": {&st}},
+		SPtrList: map[string]*[]fromTextStruct{"k": {st}},
+	}
+	if !reflect.DeepEqual(s, want) {
+		t.Errorf("got %+v, want every value from the converter", s)
+	}
+}
+
 type S20E string
 
 func (e *S20E) UnmarshalText(text []byte) error {
@@ -2660,6 +2867,71 @@ func TestShadowedPromotedRequiredField(t *testing.T) {
 	var p SignUpPtr
 	if err := d.Decode(&p, map[string][]string{"name": {"x"}}); !reflect.DeepEqual(err, missing) || p.Name != "x" || p.Contact != nil && p.Contact.Name != "" {
 		t.Fatalf("embedded pointer: got %v and %+v, want %v", err, p, missing)
+	}
+}
+
+// A required field of an embedded struct and that of a named struct tagged with
+// the embedded one's name share a key, yet they are two fields: each stays
+// required, and only a key that reaches a field provides it.
+func TestRequiredFieldsSharingAKey(t *testing.T) {
+	t.Parallel()
+
+	type address struct {
+		Zip string `schema:"zip,required"`
+	}
+	type named struct { // address.zip is Billing.Zip
+		Billing address `schema:"address"`
+		address
+	}
+	type embedded struct { // address.zip is the promoted Zip, or Billing.Zip under ExactNames
+		address
+		Billing address `schema:"address"`
+	}
+	for _, exact := range []bool{false, true} {
+		d := NewDecoder()
+		d.ExactNames(exact)
+		for _, key := range []string{"zip", "address.zip"} {
+			for _, dst := range []any{&named{}, &embedded{}} {
+				requireMissing(t, d.Decode(dst, map[string][]string{key: {"x"}}), "address.zip")
+				requireMissing(t, d.DecodeValues(dst, []string{key}, []string{"x"}), "address.zip")
+			}
+		}
+		keys, values := []string{"zip", "address.zip"}, []string{"x", "y"}
+		var s, v named
+		for _, err := range []error{d.Decode(&s, pairsMap(keys, values)), d.DecodeValues(&v, keys, values)} {
+			if err != nil {
+				t.Fatalf("exact %v: unexpected error: %v", exact, err)
+			}
+		}
+		if want := (named{Billing: address{"y"}, address: address{"x"}}); s != want || v != want {
+			t.Fatalf("exact %v: decoded %+v and %+v, want %+v", exact, s, v, want)
+		}
+		var e embedded
+		err := d.DecodeValues(&e, keys, values)
+		if !exact {
+			// The embedded struct declared first takes the name, so no key reaches Billing.Zip.
+			requireMissing(t, err, "address.zip")
+		} else if err != nil || e != (embedded{address{"x"}, address{"y"}}) {
+			t.Fatalf("exact: decoded %+v, %v", e, err)
+		}
+	}
+
+	// Under ExactNames an untagged field and one tagged with its Go name have a
+	// name each, Token the tagged one and token the untagged one, and both stay
+	// required.
+	type twins struct {
+		Token string `schema:",required"`
+		Other string `schema:"Token,required"`
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	for _, key := range []string{"Token", "token"} {
+		requireMissing(t, d.Decode(&twins{}, map[string][]string{key: {"x"}}), "Token")
+		requireMissing(t, d.DecodeValues(&twins{}, []string{key}, []string{"x"}), "Token")
+	}
+	var tw twins
+	if err := d.DecodeValues(&tw, []string{"token", "Token"}, []string{"a", "b"}); err != nil || tw != (twins{Token: "a", Other: "b"}) {
+		t.Fatalf("exact: decoded %+v, %v", tw, err)
 	}
 }
 
@@ -4893,10 +5165,11 @@ func TestDecodeCountsPointerTargets(t *testing.T) {
 	pad := int(reflect.TypeFor[Pad]().Size())
 	tests := []struct {
 		dst        func() any
-		first, per int // what the first key allocates on top of per, and what each key does
+		first, per int    // what the first key allocates on top of per, and what each key does
+		walk       string // the walk's error, where the refused key leaves a node without its embedded pointer
 	}{
-		{func() any { return new(chain) }, 0, int(reflect.TypeFor[chain]().Size())},
-		{func() any { return new(embedded) }, pad, int(reflect.TypeFor[embedded]().Size()) + pad},
+		{func() any { return new(chain) }, 0, int(reflect.TypeFor[chain]().Size()), ""},
+		{func() any { return new(embedded) }, pad, int(reflect.TypeFor[embedded]().Size()) + pad, "default-Pad"},
 	}
 	for _, tt := range tests {
 		// Each key reaches one node deeper than the last.
@@ -4910,7 +5183,11 @@ func TestDecodeCountsPointerTargets(t *testing.T) {
 			t.Fatalf("%d keys: %v", fit, err)
 		}
 		err := d.DecodeValues(tt.dst(), keys, values)
-		if want := (MultiError{keys[fit]: errAllocLimit}); !reflect.DeepEqual(err, want) {
+		want := MultiError{keys[fit]: errAllocLimit}
+		if tt.walk != "" {
+			want[tt.walk] = errAllocLimit
+		}
+		if !reflect.DeepEqual(err, want) {
 			t.Fatalf("%d keys: got %v, want %v", fit+1, err, want)
 		}
 	}
@@ -5202,12 +5479,12 @@ type DefaultsMid struct {
 }
 
 // DefaultsOuter's defaulted embedded pointer leaves its own embedded pointer to the
-// setDefaults walk, which allocates it without a growTracker.
+// setDefaults walk, which allocates it on the way to the default behind it.
 type DefaultsOuter struct {
 	*DefaultsMid `schema:"mid,default:1"`
 }
 
-func TestDefaultsWalkAllocatesWithoutTracker(t *testing.T) {
+func TestDefaultsWalkAllocatesNestedEmbeddedPointer(t *testing.T) {
 	t.Parallel()
 	var s DefaultsOuter
 	if err := NewDecoder().Decode(&s, map[string][]string{}); err != nil {
@@ -5215,6 +5492,232 @@ func TestDefaultsWalkAllocatesWithoutTracker(t *testing.T) {
 	}
 	if s.DefaultsMid == nil || s.DefaultsDeep == nil {
 		t.Fatalf("embedded pointers left nil: %+v", s.DefaultsMid)
+	}
+}
+
+// The keys choose how many structs the defaults walk comes to through pointers, and it
+// allocates in each of them, so that counts toward the budget as well: the value behind an
+// embedded pointer that no key's path allocates, and the slice or pointer a default sets. On
+// a type that points to itself twice it would otherwise multiply what the budget lets the
+// keys allocate.
+func TestDefaultsWalkCountsTowardBudget(t *testing.T) {
+	t.Parallel()
+	type Options struct {
+		X   int `schema:"x,default:5"`
+		Pad [4096]byte
+	}
+	type Held struct{ *Options }
+	// below holds its embedded pointer a level down, which the walk allocates.
+	type below struct {
+		Held
+		L, R *below
+		Name string
+	}
+	// behind reaches its default through an embedded pointer the walk allocates on
+	// the way; the keys, which pass through every struct, allocate the first.
+	type behind struct {
+		*Held `schema:"held,default:1"`
+		L, R  *behind
+		Name  string
+	}
+	// The structs of the last two are large, so that few keys fill the budget.
+	type sliced struct {
+		Tags []string `schema:"tags,default:a|b|c|d|e|f|g|h"`
+		L, R *sliced
+		Name string
+		Pad  [4096]byte
+	}
+	type pointed struct {
+		N    *uint64 `schema:"n,default:7"`
+		L, R *pointed
+		Name string
+		Pad  [4096]byte
+	}
+	size := func(t reflect.Type) int { return int(t.Size()) }
+	options := size(reflect.TypeFor[Options]())
+	tests := []struct {
+		dst      func() any
+		made, in int    // what a key allocates for the struct it makes, and what lies in each struct beside it
+		refused  string // the field the walk finds no room for
+	}{
+		{func() any { return new(below) }, size(reflect.TypeFor[below]()), options, "default-Options"},
+		{func() any { return new(behind) }, size(reflect.TypeFor[behind]()), size(reflect.TypeFor[Held]()) + options, "default-X"},
+		{func() any { return new(sliced) }, size(reflect.TypeFor[sliced]()), 8 * size(reflect.TypeFor[string]()), "default-Tags"},
+		{func() any { return new(pointed) }, size(reflect.TypeFor[pointed]()), size(reflect.TypeFor[uint64]()), "default-N"},
+	}
+	for _, tt := range tests {
+		// Each key makes one struct more, under one an earlier key made, and the
+		// walk comes to them all. What it allocates in the destination itself
+		// is bounded by the type, and not counted.
+		fit := maxAllocBytes / (tt.made + tt.in)
+		keys, values := make([]string, fit+1), make([]string, fit+1)
+		for i := range keys {
+			var key []byte
+			for n := i + 2; n > 1; n >>= 1 {
+				key = append(key, "lr"[n&1], '.')
+			}
+			keys[i], values[i] = string(key)+"name", "x"
+		}
+		d := NewDecoder()
+		if err := d.DecodeValues(tt.dst(), keys[:fit], values[:fit]); err != nil {
+			t.Fatalf("%T, %d keys: %v", tt.dst(), fit, err)
+		}
+		err := d.DecodeValues(tt.dst(), keys, values)
+		if want := (MultiError{tt.refused: errAllocLimit}); !reflect.DeepEqual(err, want) {
+			t.Fatalf("%T, %d keys: got %v, want %v", tt.dst(), fit+1, err, want)
+		}
+	}
+}
+
+// What the defaults walk allocates in the destination itself is bounded by its type, so it
+// is not counted: keys that fill the budget leave the destination's own defaults set.
+func TestDefaultsWalkLeavesTheDestinationUncounted(t *testing.T) {
+	t.Parallel()
+	type row struct {
+		X   string `schema:"x"`
+		Pad [8 << 10]byte
+	}
+	type req struct {
+		Rows  []row    `schema:"rows"`
+		Words []string `schema:"words"`
+		Tags  []string `schema:"tags,default:a|b"`
+		Page  int      `schema:"page,default:7"`
+		Limit *int     `schema:"limit,default:20"`
+	}
+	words := make([]string, maxAllocBytes/int(reflect.TypeFor[string]().Size()))
+	for i := range words {
+		words[i] = "w"
+	}
+	d := NewDecoder()
+	for _, src := range []map[string][]string{
+		{"rows.1000.x": {"v"}},
+		{"words": words},
+	} {
+		var r req
+		if err := d.Decode(&r, src); err != nil {
+			t.Fatalf("%d keys: %v", len(src), err)
+		}
+		if !reflect.DeepEqual(r.Tags, []string{"a", "b"}) || r.Page != 7 || r.Limit == nil || *r.Limit != 20 {
+			t.Fatalf("got Tags %v, Page %d, Limit %v, want the defaults", r.Tags, r.Page, r.Limit)
+		}
+	}
+}
+
+// The walk counts what it allocates behind pointers in every struct it comes to, also in those
+// the caller put in the destination before the call: it cannot tell who made a struct, and one
+// the caller filled from the same request with another decoder is the client's choice as much
+// as one a key made. A destination the caller built so gets the budget's worth of such
+// defaults and an error, with or without keys, and one that needs less gets them all.
+func TestDefaultsWalkCountsInCallersStructs(t *testing.T) {
+	t.Parallel()
+	type Options struct {
+		X   int `schema:"x,default:5"`
+		Pad [4096]byte
+	}
+	type Held struct{ *Options }
+	type node struct {
+		Held
+		L, R  *node
+		Name  string   `schema:"name"`
+		Words []string `schema:"words"`
+	}
+	options := int(reflect.TypeFor[Options]().Size())
+	// A tree of nodes whose options come to about bytes.
+	build := func(bytes int) []*node {
+		nodes := []*node{{}}
+		for i := 0; len(nodes)*options < bytes; i++ {
+			n := nodes[i]
+			n.L, n.R = &node{}, &node{}
+			nodes = append(nodes, n.L, n.R)
+		}
+		return nodes
+	}
+	defaulted := func(nodes []*node) int {
+		n := 0
+		for _, node := range nodes {
+			if node.Options != nil && node.X == 5 {
+				n++
+			}
+		}
+		return n
+	}
+	d := NewDecoder()
+	for _, src := range []map[string][]string{
+		{},
+		{"name": {"x"}, "words": {"a", "b"}, "l.r.name": {"y"}},
+	} {
+		// More than the budget has room for: refused, the destination's own aside.
+		nodes := build(3 * maxAllocBytes / 2)
+		err := d.Decode(nodes[0], src)
+		if want := (MultiError{"default-Options": errAllocLimit}); !reflect.DeepEqual(err, want) {
+			t.Fatalf("%d keys: got %v, want %v", len(src), err, want)
+		}
+		if got, most := defaulted(nodes), maxAllocBytes/options+1; got < most-2 || got > most {
+			t.Fatalf("%d keys: %d of %d nodes got their defaults, want what the budget has room for, about %d", len(src), got, len(nodes), most)
+		}
+
+		// Half the budget: all of them.
+		nodes = build(maxAllocBytes / 2)
+		if err := d.Decode(nodes[0], src); err != nil {
+			t.Fatalf("%d keys: %v", len(src), err)
+		}
+		if got := defaulted(nodes); got != len(nodes) {
+			t.Fatalf("%d keys: %d of %d nodes got their defaults", len(src), got, len(nodes))
+		}
+	}
+}
+
+// Once the budget refuses the walk, it follows no more pointers and allocates nothing more in
+// the structs it reached through one, but it still sets the defaults that allocate nothing,
+// there and in the destination.
+func TestDefaultsWalkRefusedSetsWhatAllocatesNothing(t *testing.T) {
+	t.Parallel()
+	type node struct {
+		L, R *node
+		Name string
+		Tags []string `schema:"tags,default:a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z"`
+		X    int      `schema:"x,default:5"`
+	}
+	tags := 26 * int(reflect.TypeFor[string]().Size())
+	n := 2 * maxAllocBytes / (tags + int(reflect.TypeFor[node]().Size()))
+	keys, values := make([]string, n), make([]string, n)
+	for i := range keys {
+		var key []byte
+		for j := i + 2; j > 1; j >>= 1 {
+			key = append(key, "lr"[j&1], '.')
+		}
+		keys[i], values[i] = string(key)+"name", "x"
+	}
+	var root node
+	err := NewDecoder().DecodeValues(&root, keys, values)
+	if want := (MultiError{"default-Tags": errAllocLimit}); !reflect.DeepEqual(err, want) {
+		t.Fatalf("got %v, want %v", err, want)
+	}
+	if len(root.Tags) != 26 || root.X != 5 {
+		t.Fatalf("destination got Tags %v and X %d, want its defaults", root.Tags, root.X)
+	}
+	// The struct refused its slice, and the ones the walk was in then, still get X; the
+	// ones it would have come to after are left as the keys left them.
+	var refused, left, wrong int
+	var visit func(*node)
+	visit = func(p *node) {
+		if p == nil {
+			return
+		}
+		switch {
+		case p.Tags == nil && p.X == 5:
+			refused++
+		case p.Tags == nil && p.X == 0:
+			left++
+		case len(p.Tags) != 26 || p.X != 5:
+			wrong++
+		}
+		visit(p.L)
+		visit(p.R)
+	}
+	visit(&root)
+	if refused == 0 || left == 0 || wrong != 0 {
+		t.Fatalf("%d structs refused with X set, %d left, %d otherwise: want some of the first two only", refused, left, wrong)
 	}
 }
 
@@ -5719,7 +6222,8 @@ func TestLongPrefixedKeySuppressesDefault(t *testing.T) {
 }
 
 // growCap doubles the reservation, but maxSize+1 overflows at the extreme;
-// the slice must still come out the length the indices call for.
+// the slice must still come out the length the indices call for, and a
+// tracked slice must still get the room its charge to the budget assumes.
 func TestSliceGrowthWithExtremeMaxSize(t *testing.T) {
 	t.Parallel()
 
@@ -5746,8 +6250,30 @@ func TestSliceGrowthWithExtremeMaxSize(t *testing.T) {
 	if c.Items[0].V != "a" || c.Items[2].V != "c" || c.Items[5].V != "f" {
 		t.Fatalf("unexpected result: %+v", c.Items)
 	}
-	if d.growCap(4, true) != 4 {
-		t.Fatalf("growCap must not return less than the length asked for")
+	if got := d.growCap(4, true); got != 8 {
+		t.Fatalf("growCap(4, true) = %d, want room for another doubling", got)
+	}
+	if got := d.growCap(math.MaxInt, true); got != math.MaxInt {
+		t.Fatalf("growCap(math.MaxInt, true) = %d, must not return less than the length asked for", got)
+	}
+
+	// Ascending indices are the worst case: without room reserved ahead each
+	// one reallocates the slice, and only the element it adds is charged.
+	keys, values := make([]string, 64), make([]string, 64)
+	for i := range keys {
+		keys[i], values[i] = "items."+strconv.Itoa(i)+".v", "x"
+	}
+	below := NewDecoder()
+	below.MaxSize(math.MaxInt - 1)
+	var want, got cart
+	if err := below.DecodeValues(&want, keys, values); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DecodeValues(&got, keys, values); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Items) != len(keys) || cap(got.Items) == len(got.Items) || cap(got.Items) != cap(want.Items) {
+		t.Fatalf("len %d, cap %d: want the room reserved one below math.MaxInt, cap %d", len(got.Items), cap(got.Items), cap(want.Items))
 	}
 }
 
@@ -8043,6 +8569,54 @@ func TestDecodeMapFieldEntriesAreIndependent(t *testing.T) {
 	}
 }
 
+// inlineText keeps a short text in its own array and points into it, as a type
+// that saves an allocation per value does.
+type inlineText struct {
+	inline [16]byte
+	text   []byte
+}
+
+func (x *inlineText) UnmarshalText(text []byte) error {
+	x.text = append(x.inline[:0], text...)
+	return nil
+}
+
+// UnmarshalText may keep the address of the value it fills. A map value that
+// does must not be filled in the pooled value: its copy in the map would read
+// what the pool holds next, zeroes and then the entries of other calls.
+func TestDecodeMapFieldValueKeepingItsAddress(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		Labels map[string]inlineText `schema:"labels"`
+	}
+	texts := func(s S) map[string]string {
+		got := map[string]string{}
+		for key, label := range s.Labels {
+			got[key] = string(label.text)
+		}
+		return got
+	}
+	d := NewDecoder()
+	var first, second S
+	if err := d.Decode(&first, map[string][]string{"labels.a": {"one"}, "labels.b": {"two"}}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"a": "one", "b": "two"}
+	if got := texts(first); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after its own call: Labels = %q, want %q", got, want)
+	}
+	if err := d.DecodeValues(&second, []string{"labels.c", "labels.d"}, []string{"three", "four"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := texts(first); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after another call: Labels = %q, want %q", got, want)
+	}
+	if got, want := texts(second), (map[string]string{"c": "three", "d": "four"}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Labels = %q, want %q", got, want)
+	}
+}
+
 func TestDecodeMapFieldNamedTypes(t *testing.T) {
 	t.Parallel()
 
@@ -8248,7 +8822,7 @@ func TestDecodeUnmarshalerSliceDoesNotReuseTheOldArray(t *testing.T) {
 }
 
 // bigUnmarshaler is large enough that sizing a slice of them by the client's
-// value count would reserve memory; tests register a converter for it, never called.
+// value count would reserve memory.
 type bigUnmarshaler [64 << 10]byte
 
 func (b *bigUnmarshaler) UnmarshalText(text []byte) error {
@@ -8272,7 +8846,6 @@ func TestDecodeUnmarshalerSliceClaimsWhatItAccepts(t *testing.T) {
 		invalid[i] = "bad"
 	}
 	d := NewDecoder()
-	d.RegisterConverter(bigUnmarshaler{}, func(string) reflect.Value { return reflect.Value{} })
 	for _, tc := range []struct {
 		name    string
 		values  []string
@@ -8338,7 +8911,6 @@ func TestDecodeCountsUnmarshalerSlices(t *testing.T) {
 		}
 		d := NewDecoder()
 		d.ZeroEmpty(tc.zeroEmpty)
-		d.RegisterConverter(bigUnmarshaler{}, func(string) reflect.Value { return reflect.Value{} })
 		var s S
 		if err := d.Decode(&s, map[string][]string{"big": values(fit)}); err != nil {
 			t.Fatalf("%s, %d accepted: %v", tc.name, fit, err)
@@ -8426,7 +8998,6 @@ func TestDecodeCountsBoxedSlices(t *testing.T) {
 		}
 		d := NewDecoder()
 		d.ZeroEmpty(tt.zeroEmpty)
-		d.RegisterConverter(chunkUnmarshaler{}, func(string) reflect.Value { return reflect.Value{} })
 		d.RegisterConverter(convECustom(0), func(s string) reflect.Value {
 			n, err := strconv.Atoi(s)
 			if err != nil {
@@ -8519,7 +9090,6 @@ func TestDecodeUnmarshalerSliceGrows(t *testing.T) {
 		{"only the empty value", true, []string{""}, "\x00"},
 	} {
 		d := NewDecoder()
-		d.RegisterConverter(chunkUnmarshaler{}, func(string) reflect.Value { return reflect.Value{} })
 		d.ZeroEmpty(tc.zeroEmpty)
 		var s S
 		if err := d.Decode(&s, map[string][]string{"c": tc.in}); err != nil {
@@ -8547,7 +9117,6 @@ func TestDecodeUnmarshalerSliceZeroSizeElements(t *testing.T) {
 		N []nothing `schema:"n"`
 	}
 	d := NewDecoder()
-	d.RegisterConverter(nothing{}, func(string) reflect.Value { return reflect.Value{} })
 	if err := d.Decode(&s, map[string][]string{"n": {"x", "", "y", "z"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -8925,5 +9494,125 @@ func TestDecodeSlicesOfSelfUnmarshalingTypes(t *testing.T) {
 		if want := (MultiError{key: UnknownKeyError{Key: key}}); !reflect.DeepEqual(err, want) {
 			t.Errorf("%s: got %v, want %v", key, err, want)
 		}
+	}
+}
+
+// A key that ends at a slice element is an error naming the element's type. An
+// anonymous struct's name is its whole definition, tags included, so an error
+// must not hold a copy of it: a client raises one per spelling of the key.
+//
+// Not parallel: TotalAlloc counts the allocations of every running test.
+func TestConverterNotFoundErrorDoesNotCopyTypeText(t *testing.T) {
+	elem := reflect.StructOf([]reflect.StructField{{
+		Name: "Note",
+		Type: reflect.TypeFor[string](),
+		Tag:  reflect.StructTag(`schema:"note" validate:"` + strings.Repeat("x", 8000) + `"`),
+	}})
+	form := reflect.StructOf([]reflect.StructField{{Name: "Lines", Type: reflect.SliceOf(elem), Tag: `schema:"lines"`}})
+	const n = 500
+	src := make(map[string][]string, n)
+	for i := range n {
+		src["lines."+strings.Repeat("0", i%20)+strconv.Itoa(i/20+1)] = []string{"x"}
+	}
+	d := NewDecoder()
+	dst := reflect.New(form).Interface()
+	_ = d.Decode(dst, src) // the first decode fills the caches
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := d.Decode(dst, src)
+	runtime.ReadMemStats(&after)
+
+	var me MultiError
+	if !errors.As(err, &me) || len(me) != n {
+		t.Fatalf("got %.100v, want %d errors", err, n)
+	}
+	if got, want := me["lines.1"].Error(), "schema: converter not found for "+elem.String(); got != want {
+		t.Fatalf("got %.100q, want %.100q", got, want)
+	}
+	if got, limit := after.TotalAlloc-before.TotalAlloc, uint64(n*1000); got >= limit {
+		t.Fatalf("%d errors naming a type of %d bytes allocated %d bytes, want under %d", n, len(elem.String()), got, limit)
+	}
+}
+
+// A key fills a required field, or keeps a default away, only through a name
+// that reaches the field: not the name of an embedded struct that a field
+// declared before it takes, whatever that field does with the key, nor a tag
+// holding a dot.
+func TestRequiredAndDefaultThroughTakenName(t *testing.T) {
+	t.Parallel()
+
+	type Auth struct {
+		Token string `schema:"token,required"`
+		TTL   int    `schema:"ttl,default:60"`
+	}
+	type Client struct {
+		Token string `schema:"token"`
+	}
+	type scalar struct { // drops auth.token
+		Scheme string `schema:"auth"`
+		Auth
+	}
+	type named struct { // decodes auth.token into Client
+		Client Client `schema:"auth"`
+		Auth
+	}
+	type mapped struct { // decodes auth.token into an entry of Meta
+		Meta map[string]string `schema:"auth"`
+		*Auth
+	}
+	type embeddedFirst struct { // Auth takes the name, so auth.token is its Token
+		Auth
+		Scheme string `schema:"auth"`
+	}
+	d := NewDecoder()
+	d.IgnoreUnknownKeys(true)
+	for _, tc := range []struct {
+		dst   func() any
+		taken bool
+	}{
+		{dst: func() any { return &scalar{} }, taken: true},
+		{dst: func() any { return &named{} }, taken: true},
+		{dst: func() any { return &mapped{} }, taken: true},
+		{dst: func() any { return &embeddedFirst{} }},
+	} {
+		for _, prefix := range []string{"Auth.", "auth.", "AUTH."} {
+			keys, values := []string{prefix + "token", prefix + "ttl"}, []string{"x", "0"}
+			m, v := tc.dst(), tc.dst()
+			for i, err := range []error{d.Decode(m, pairsMap(keys, values)), d.DecodeValues(v, keys, values)} {
+				got := reflect.ValueOf([]any{m, v}[i]).Elem()
+				token, ttl := got.FieldByName("Token").String(), got.FieldByName("TTL").Int()
+				if !tc.taken {
+					if err != nil || token != "x" {
+						t.Fatalf("%T, %q: decoded %+v, %v", m, prefix, got, err)
+					}
+					continue
+				}
+				requireMissing(t, err, "Auth.token")
+				if token != "" || ttl != 60 {
+					t.Fatalf("%T, %q: decoded %+v, want no token and the default", m, prefix, got)
+				}
+			}
+		}
+		// The promoted names still reach the fields.
+		dst := tc.dst()
+		if err := d.Decode(dst, map[string][]string{"token": {"x"}, "ttl": {"0"}}); err != nil {
+			t.Fatalf("%T: %v", dst, err)
+		}
+	}
+	var n named
+	requireMissing(t, d.Decode(&n, map[string][]string{"auth.token": {"x"}}), "Auth.token")
+	if n.Client.Token != "x" {
+		t.Fatalf("decoded %+v, want the key in Client", n)
+	}
+
+	type dotted struct {
+		Token string `schema:"auth.token,required"`
+		TTL   int    `schema:"auth.ttl,default:60"`
+	}
+	var s dotted
+	requireMissing(t, d.Decode(&s, map[string][]string{"auth.token": {"x"}, "auth.ttl": {"0"}}), "auth.token")
+	if s.TTL != 60 {
+		t.Fatalf("decoded %+v, want the default", s)
 	}
 }

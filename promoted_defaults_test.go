@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/mail"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -475,22 +476,29 @@ type (
 	DeepL10 struct{ DeepL9 }
 )
 
-// Spellings double per embedding level; the bare and the full one must survive the cap.
+// Spellings double per embedding level, and each of them keeps a provided zero.
 func TestDefaultsThroughDeepEmbeddingChain(t *testing.T) {
 	t.Parallel()
 
-	full := "DeepL9.DeepL8.DeepL7.DeepL6.DeepL5.DeepL4.DeepL3.DeepL2.DeepL1.DeepL0.x"
-	for _, key := range []string{"x", full} {
-		var v DeepL10
-		if err := NewDecoder().Decode(&v, map[string][]string{key: {"0"}}); err != nil {
-			t.Fatal(err)
+	levels := []string{"DeepL9", "DeepL8", "DeepL7", "DeepL6", "DeepL5", "DeepL4", "DeepL3", "DeepL2", "DeepL1", "DeepL0"}
+	d := NewDecoder()
+	for mask := range 1 << len(levels) {
+		var segs []string
+		for i, level := range levels {
+			if mask&(1<<i) != 0 {
+				segs = append(segs, level)
+			}
 		}
-		if v.X != 0 {
-			t.Errorf("%s=0: got %d, want 0", key, v.X)
+		key := strings.Join(append(segs, "x"), ".")
+		for _, sent := range []int{42, 0} {
+			var v DeepL10
+			if err := d.Decode(&v, map[string][]string{key: {strconv.Itoa(sent)}}); err != nil {
+				t.Fatal(err)
+			}
+			if v.X != sent {
+				t.Errorf("%s=%d: got %d", key, sent, v.X)
+			}
 		}
-	}
-	if keys := NewDecoder().cache.get(reflect.TypeFor[DeepL10]()).defaults.steps[0].keys; len(keys) > maxDefaultKeys {
-		t.Errorf("got %d keys, want at most %d", len(keys), maxDefaultKeys)
 	}
 }
 
@@ -537,6 +545,210 @@ func TestDefaultsBehindPromotedPointerWithReembedding(t *testing.T) {
 		}
 		if v.Next == nil || v.Next.V != 0 {
 			t.Errorf("%s=0: got %+v, want v=0", key, v.Next)
+		}
+	}
+}
+
+// A struct behind a named pointer is reached whichever of the embedded structs
+// above the pointer the key names, and a zero sent under any of those
+// spellings is kept, as the decoder is the one to say which field a key names.
+func TestDefaultsBehindPointerRespectEverySpellingAbove(t *testing.T) {
+	t.Parallel()
+
+	type Sort struct {
+		By    string `schema:"by"`
+		Limit int    `schema:"limit,default:20"`
+	}
+	type Paging struct {
+		Sort *Sort `schema:"sort"`
+	}
+	type Common struct{ Paging }
+	type List struct {
+		Common
+		Query string `schema:"q"`
+	}
+
+	type P2 struct {
+		X int `schema:"x,default:5"`
+	}
+	type E2 struct {
+		P2 *P2 `schema:"p2"`
+	}
+	type P1 struct{ E2 }
+	type E1 struct {
+		P1 *P1 `schema:"p1"`
+	}
+	type Chain struct{ E1 }
+
+	d := NewDecoder()
+	decode := func(dst any, key, value string, pairs bool) {
+		t.Helper()
+		var err error
+		if pairs {
+			err = d.DecodeValues(dst, []string{key}, []string{value})
+		} else {
+			err = d.Decode(dst, map[string][]string{key: {value}})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		keys []string
+		got  func(key, value string, pairs bool) int
+	}{
+		{
+			keys: []string{"sort.limit", "Paging.sort.limit", "Common.sort.limit", "Common.Paging.sort.limit"},
+			got: func(key, value string, pairs bool) int {
+				var l List
+				decode(&l, key, value, pairs)
+				return l.Sort.Limit
+			},
+		},
+		{
+			keys: []string{"p1.p2.x", "E1.p1.p2.x", "p1.E2.p2.x", "E1.p1.E2.p2.x"},
+			got: func(key, value string, pairs bool) int {
+				var c Chain
+				decode(&c, key, value, pairs)
+				return c.P1.P2.X
+			},
+		},
+	}
+	for _, tc := range tests {
+		for _, key := range tc.keys {
+			for _, sent := range []int{7, 0} {
+				for _, pairs := range []bool{false, true} {
+					if got := tc.got(key, strconv.Itoa(sent), pairs); got != sent {
+						t.Errorf("%s=%d (pairs=%v): got %d", key, sent, pairs, got)
+					}
+				}
+			}
+		}
+	}
+}
+
+// The decoder matches a key to a field in any case, so a zero sent in another
+// case is kept as one sent in the declared case is, and so is an empty value
+// that ZeroEmpty turns into a zero.
+func TestDefaultsKeepProvidedZeroInAnotherCase(t *testing.T) {
+	t.Parallel()
+
+	type Paging struct {
+		Limit int `schema:"limit,default:20"`
+	}
+	type S struct {
+		Paging
+		Public bool   `schema:"public,default:true"`
+		Sort   string `schema:"sort,default:newest"`
+	}
+	d := NewDecoder()
+	d.ZeroEmpty(true)
+	for _, src := range []map[string][]string{
+		{"limit": {"0"}, "public": {"false"}, "sort": {""}},
+		{"Limit": {"0"}, "PUBLIC": {"false"}, "Sort": {""}},
+		{"PAGING.LIMIT": {"0"}, "Public": {"false"}, "SORT": {""}},
+	} {
+		var s S
+		if err := d.Decode(&s, src); err != nil {
+			t.Fatal(err)
+		}
+		if s != (S{}) {
+			t.Errorf("%v: got %+v, want every field zero", src, s)
+		}
+	}
+	var s S
+	if err := d.Decode(&s, map[string][]string{"LIMIT": {"0"}}); err != nil {
+		t.Fatal(err)
+	}
+	if want := (S{Public: true, Sort: "newest"}); s != want {
+		t.Errorf("LIMIT=0: got %+v, want %+v", s, want)
+	}
+}
+
+type providedNode struct {
+	V    int           `schema:"v,default:1"`
+	On   bool          `schema:"on,default:true"`
+	Next *providedNode `schema:"next"`
+}
+
+// More zeros than the record of them holds inline are kept as well, and the
+// fields beside them that no key names still take their defaults.
+func TestDefaultsKeepManyProvidedZeros(t *testing.T) {
+	t.Parallel()
+
+	const nodes = 61
+	var keys, values []string
+	prefix := ""
+	for i := range nodes {
+		if i%2 == 0 {
+			keys, values = append(keys, prefix+"v", prefix+"V"), append(values, "0", "0")
+		}
+		if i%3 == 0 {
+			keys, values = append(keys, prefix+"on"), append(values, "false")
+		}
+		prefix += "next."
+	}
+	src := make(map[string][]string, len(keys))
+	for i, key := range keys {
+		src[key] = values[i : i+1]
+	}
+	check := func(t *testing.T, n *providedNode) {
+		t.Helper()
+		for i := range nodes {
+			if n == nil {
+				t.Fatalf("node %d is nil", i)
+			}
+			if wantV, wantOn := i%2, i%3 != 0; n.V != wantV || n.On != wantOn {
+				t.Errorf("node %d: got v=%d on=%v, want v=%d on=%v", i, n.V, n.On, wantV, wantOn)
+			}
+			n = n.Next
+		}
+	}
+	d := NewDecoder()
+	var fromMap, fromPairs providedNode
+	if err := d.Decode(&fromMap, src); err != nil {
+		t.Fatal(err)
+	}
+	check(t, &fromMap)
+	if err := d.DecodeValues(&fromPairs, keys, values); err != nil {
+		t.Fatal(err)
+	}
+	check(t, &fromPairs)
+}
+
+// Naming the fields that have a default costs a call no allocation, whether
+// the keys send zeros or not, and neither does the walk that then looks at
+// them.
+func TestDefaultsOfProvidedFieldsDoNotAllocate(t *testing.T) { //nolint:paralleltest // testing.AllocsPerRun panics in a parallel test
+	type S struct {
+		A int    `schema:"a,default:1"`
+		B int    `schema:"b,default:2"`
+		C int    `schema:"c,default:3"`
+		D int    `schema:"d,default:4"`
+		E bool   `schema:"e,default:true"`
+		F bool   `schema:"f,default:true"`
+		G bool   `schema:"g,default:true"`
+		H bool   `schema:"h,default:true"`
+		I string `schema:"i,default:x"`
+		J string `schema:"j,default:y"`
+	}
+	keys := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"}
+	d := NewDecoder()
+	for _, values := range [][]string{
+		{"5", "6", "7", "8", "false", "false", "false", "false", "v", "w"},
+		{"0", "0", "0", "0", "false", "false", "false", "false", "v", "w"},
+	} {
+		var s S
+		if err := d.DecodeValues(&s, keys, values); err != nil {
+			t.Fatal(err)
+		}
+		if s.A != 5 && s.A != 0 || s.E || s.H || s.J != "w" {
+			t.Fatalf("%v: got %+v", values, s)
+		}
+		if allocs := testing.AllocsPerRun(100, func() {
+			_ = d.DecodeValues(&s, keys, values) //nolint:errcheck // checked above
+		}); allocs != 0 {
+			t.Errorf("%v: DecodeValues allocated %v times per run", values, allocs)
 		}
 	}
 }
@@ -622,5 +834,16 @@ func TestDefaultsInsideStructsDecodedWhole(t *testing.T) {
 	}
 	if addr := sent.Primary.Address; sent.At.Zone != "UTC" || sent.At.Year() != 2026 || addr == nil || addr.Address != "a@b.c" {
 		t.Errorf("sent: got at %+v, primary %+v", sent.At, addr)
+	}
+
+	// A key below such a struct is unknown, and keeps no default from the field it spells.
+	var below S
+	d := newDecoder()
+	d.IgnoreUnknownKeys(true)
+	if err := d.Decode(&below, map[string][]string{"price.amount": {"0"}, "at.zone": {""}}); err != nil {
+		t.Fatal(err)
+	}
+	if below.Price.Amount != 7 || below.At.Zone != "UTC" {
+		t.Errorf("keys below: got amount %d and zone %q, want 7 and UTC", below.Price.Amount, below.At.Zone)
 	}
 }
