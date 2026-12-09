@@ -3891,6 +3891,56 @@ func TestRequiredFileKeepsFileOverTextKey(t *testing.T) {
 	}
 }
 
+// An empty list of files holds no file, as a key with no values holds no
+// value, so it leaves a required file field missing, of the destination and of
+// a slice element alike, and does not unsettle a file another spelling bound.
+func TestRequiredFileEmptyListIsMissing(t *testing.T) {
+	t.Parallel()
+
+	type upload struct {
+		Manual *multipart.FileHeader   `schema:"manual,required"`
+		Docs   []*multipart.FileHeader `schema:"docs,required"`
+	}
+	type order struct {
+		Items []upload `schema:"items"`
+	}
+	file := &multipart.FileHeader{Filename: "a.pdf"}
+	for _, zeroEmpty := range []bool{false, true} {
+		d := NewDecoder()
+		d.ZeroEmpty(zeroEmpty)
+		for _, list := range [][]*multipart.FileHeader{{}, nil} {
+			name := fmt.Sprintf("ZeroEmpty(%v), list %#v", zeroEmpty, list)
+			// A text value under the key does not count either: the files' key replaces it.
+			src := map[string][]string{"manual": {"x"}}
+			keys, values := []string{"manual"}, []string{"x"}
+			files := map[string][]*multipart.FileHeader{"manual": list, "docs": list}
+			var got upload
+			requireMissing(t, d.Decode(&got, src, files), "manual", "docs")
+			requireMissing(t, d.DecodeValues(&got, keys, values, files), "manual", "docs")
+			if got.Manual != nil || got.Docs != nil {
+				t.Fatalf("%s: decoded %+v", name, got)
+			}
+
+			files = map[string][]*multipart.FileHeader{"items.0.manual": list, "items.0.docs": {file}}
+			requireMissing(t, d.Decode(&order{}, nil, files), "items.0.manual")
+			requireMissing(t, d.DecodeValues(&order{}, nil, nil, files), "items.0.manual")
+
+			// Another spelling's file still fills the field, whichever key decodes last.
+			files = map[string][]*multipart.FileHeader{"manual": list, "MANUAL": {file}, "docs": {file}, "Docs": list}
+			for range 16 {
+				got = upload{}
+				if err := d.Decode(&got, nil, files); err != nil || got.Manual != file || len(got.Docs) != 1 {
+					t.Fatalf("%s: Decode got %v and %+v, want both files", name, err, got)
+				}
+			}
+			got = upload{}
+			if err := d.DecodeValues(&got, nil, nil, files); err != nil || got.Manual != file || len(got.Docs) != 1 {
+				t.Fatalf("%s: DecodeValues got %v and %+v, want both files", name, err, got)
+			}
+		}
+	}
+}
+
 // An untagged field's alias is its Go name, which the folded index must lowercase.
 func TestRequiredUntaggedFieldMatchesAnyCase(t *testing.T) {
 	t.Parallel()
@@ -4537,8 +4587,9 @@ func TestDecoderMultipartFiles(t *testing.T) {
 
 	decoder := NewDecoder()
 	err := decoder.Decode(&s, data, fileHeaders)
-	if err != nil {
-		t.Fatalf("Failed to decode: %v", err)
+	// The empty list holds no file, so d.f4 is missing, as a key with no values would leave it.
+	if want := (MultiError{"d.f4": EmptyFieldError{Key: "d.f4"}}); !reflect.DeepEqual(err, want) {
+		t.Fatalf("Failed to decode: got %v, want %v", err, want)
 	}
 
 	if s.A != "abc" {

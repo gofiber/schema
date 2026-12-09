@@ -46,6 +46,16 @@ var errValuesChanged = errors.New("schema: values changed while being decoded")
 // goes into is this package's own copy, so one slice serves every file key.
 var fileKeyValues = []string{""}
 
+// valuesOfFileKey returns the values a key of the files map decodes with:
+// fileKeyValues, or none for an empty list. Such a list holds no file, as a
+// key with no values holds no value, so a required field it names is missing.
+func valuesOfFileKey(files []*multipart.FileHeader) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	return fileKeyValues
+}
+
 // NewDecoder returns a new Decoder.
 func NewDecoder() *Decoder {
 	return &Decoder{cache: newCache(), maxSize: defaultMaxSize}
@@ -156,8 +166,8 @@ func (d *Decoder) Decode(dst any, src map[string][]string, files ...map[string][
 	if len(multipartFiles) > 0 {
 		merged := make(map[string][]string, len(src)+len(multipartFiles))
 		maps.Copy(merged, src)
-		for path := range multipartFiles {
-			merged[path] = fileKeyValues
+		for path, fhs := range multipartFiles {
+			merged[path] = valuesOfFileKey(fhs)
 		}
 		src = merged
 	}
@@ -252,7 +262,7 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 	t := v.Type()
 	rootInfo := d.cache.get(t)
 	var errs MultiError
-	src := &source{m: m, pairs: pairs}
+	src := &source{m: m, pairs: pairs, files: multipartFiles}
 	// Required-key bookkeeping rides along with the loop below so src is
 	// walked once: the direct lookups settle almost every group here, and
 	// the rest are answered by the nested keys the loop visits anyway.
@@ -287,7 +297,7 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 	// above escape along with the errors a struct holding both returns.
 	if p := src.pairs; p != nil {
 		for _, path := range p.keys[:p.files] {
-			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, fileKeyValues, errs, pending)
+			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, valuesOfFileKey(multipartFiles[path]), errs, pending)
 		}
 		// A key whose pairs are not adjacent gathers its values here.
 		var scratch [8]string
@@ -1300,9 +1310,11 @@ func markProvidedFolded(c *cache, info *structInfo, src *source, satisfied []uin
 			if !p.first(i) {
 				continue
 			}
-			val := fileKeyValues
+			var val []string
 			if i >= p.files {
 				val = p.group(i, scratch[:0])
+			} else if val = valuesOfFileKey(src.files[key]); val == nil {
+				continue // an empty list of files, which provides nothing
 			}
 			if pending = markProvidedByFoldedKey(c, info, key, val, satisfied, pending); pending == 0 {
 				break

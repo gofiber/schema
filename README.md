@@ -137,7 +137,7 @@ err := decoder.DecodeValues(&person, keys, values)
 
 `values[i]` is a value of the key `keys[i]`, and a key given more than once has all of its values in the order given, as it would in the map. The two slices must be the same length.
 
-Multipart files go in as a last argument, as for `Decode`, and decode in the same pass, so a file fills a required file field. A map has no order, so the files' keys decode first and in sorted order: of the keys that name one file field, such as `Avatar` and `avatar`, the last in that order wins, here `avatar`, and a slice field gets that key's files only, as a text slice gets the values of the last of its keys. A file's key replaces the values a pair gives it, as in `Decode`.
+Multipart files go in as a last argument, as for `Decode`, and decode in the same pass, so a file fills a required file field, while an empty list of files, like a key with no values, leaves it missing. A map has no order, so the files' keys decode first and in sorted order: of the keys that name one file field, such as `Avatar` and `avatar`, the last in that order wins, here `avatar`, and a slice field gets that key's files only, as a text slice gets the values of the last of its keys. A file's key replaces the values a pair gives it, as in `Decode`.
 
 ## Exact Names
 
