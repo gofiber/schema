@@ -944,10 +944,14 @@ func (r *defaultedElements) grew(was, now unsafe.Pointer, fresh int, grow *growT
 		r.more = make(map[unsafe.Pointer]*defaultedArray)
 	}
 	// Kept apart from the inline records, which would otherwise be taken to
-	// go to the heap with it.
-	a := new(defaultedArray)
-	a.markFirst(fresh)
-	r.more[now] = a
+	// go to the heap with it; its words past 64 come in the same allocation.
+	m := new(struct {
+		defaultedArray
+		words [maxParserIndex / 64]uint64
+	})
+	m.high = &m.words
+	m.markFirst(fresh)
+	r.more[now] = &m.defaultedArray
 	return nil
 }
 
