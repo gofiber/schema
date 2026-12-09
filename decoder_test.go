@@ -5019,18 +5019,17 @@ func TestDecodeNestedSliceLimit(t *testing.T) {
 	if want := (MultiError{keys[fit]: errAllocLimit}); !reflect.DeepEqual(err, want) {
 		t.Fatalf("%d keys: got %v, want %v", fit+2, err, want)
 	}
-	// Inside a slice element every reallocation counts, so an ascending fill stops early.
-	size, used, refused := int(reflect.TypeFor[node]().Size()), 0, 0
-	for ; used+(refused+1)*size <= maxAllocBytes; refused++ {
-		used += (refused + 1) * size
-	}
-	keys, values = make([]string, refused+1), make([]string, refused+1)
+	// Inside a slice element an ascending fill grows geometrically too, so it reaches the index limit.
+	keys, values = make([]string, maxParserIndex+1), make([]string, maxParserIndex+1)
 	for i := range keys {
 		keys[i], values[i] = "children.0.children."+strconv.Itoa(i)+".name", "x"
 	}
-	err = NewDecoder().DecodeValues(presized(1), keys, values)
-	if want := (MultiError{keys[refused]: errAllocLimit}); !reflect.DeepEqual(err, want) {
-		t.Fatalf("ascending fill: got %v, want %v", err, want)
+	dst := presized(1)
+	if err := NewDecoder().DecodeValues(dst, keys, values); err != nil {
+		t.Fatalf("ascending fill: %v", err)
+	}
+	if got := dst.Children[0].Children; len(got) != len(keys) || cap(got) == len(got) {
+		t.Fatalf("ascending fill: len %d, cap %d: want room reserved ahead", len(got), cap(got))
 	}
 }
 
@@ -5108,22 +5107,20 @@ func TestDecodeFirstIndexGrowsGeometrically(t *testing.T) {
 	if got := dst.Left.Items; len(got) != len(keys) || cap(got) == len(got) {
 		t.Fatalf("len %d, cap %d: want room reserved ahead", len(got), cap(got))
 	}
-	// Once every tracked entry is taken, each reallocation counts toward the budget.
+	// A slice the call grows after eight others does as well.
 	keys, values = nil, nil
 	for _, p := range []string{"l.", "r.", "l.l.", "l.r.", "r.l.", "r.r.", "l.l.l.", "l.l.r."} {
 		keys, values = append(keys, p+"items.0.name"), append(values, "x")
 	}
-	size := int(reflect.TypeFor[item]().Size())
-	used, refused := len(keys)*size, 0
-	for ; used+(refused+1)*size <= maxAllocBytes; refused++ {
-		used += (refused + 1) * size
-	}
-	for i := range refused + 1 {
+	for i := range maxParserIndex + 1 {
 		keys, values = append(keys, "r.r.r.items."+strconv.Itoa(i)+".name"), append(values, "x")
 	}
-	err := NewDecoder().DecodeValues(new(tree), keys, values)
-	if want := (MultiError{keys[len(keys)-1]: errAllocLimit}); !reflect.DeepEqual(err, want) {
-		t.Fatalf("got %v, want %v", err, want)
+	dst = tree{}
+	if err := NewDecoder().DecodeValues(&dst, keys, values); err != nil {
+		t.Fatal(err)
+	}
+	if got := dst.Right.Right.Right.Items; len(got) != maxParserIndex+1 || cap(got) == len(got) {
+		t.Fatalf("ninth slice: len %d, cap %d: want room reserved ahead", len(got), cap(got))
 	}
 }
 
@@ -5197,6 +5194,87 @@ func TestDecodeRootSliceFillsWithinBudget(t *testing.T) {
 		if err := d.Decode(shuffled, src); err != nil || rows(shuffled) != len(keys) {
 			t.Fatalf("%T map order: got %v and %d rows, want %d", shuffled, err, rows(shuffled), len(keys))
 		}
+	}
+}
+
+// A slice below an index grows geometrically as a root slice does, counting the room each growth
+// adds, so rows filled in index order, as a browser sends a form, fit in any key order, while
+// rows past the budget are still refused.
+func TestDecodeNestedSliceFillsWithinBudget(t *testing.T) {
+	t.Parallel()
+	type item struct{ A, B int }
+	type row struct {
+		Items []item `schema:"items"`
+	}
+	type form struct {
+		Rows []row `schema:"rows"`
+	}
+	const items = maxParserIndex + 1
+	ascending := func(rows int) (keys, values []string) {
+		for r := range rows {
+			for i := range items {
+				keys = append(keys, "rows."+strconv.Itoa(r)+".items."+strconv.Itoa(i)+".a")
+				values = append(values, strconv.Itoa(i))
+			}
+		}
+		return keys, values
+	}
+	keys, values := ascending(2)
+	src := pairsMap(keys, values)
+	d := NewDecoder()
+	check := func(name string, f *form, err error, reserved bool) {
+		t.Helper()
+		if err != nil || len(f.Rows) != 2 {
+			t.Fatalf("%s: got %v and %d rows, want 2", name, err, len(f.Rows))
+		}
+		for r, row := range f.Rows {
+			if len(row.Items) != items || row.Items[items-1].A != items-1 || reserved && cap(row.Items) == items {
+				t.Fatalf("%s: row %d has len %d, cap %d", name, r, len(row.Items), cap(row.Items))
+			}
+		}
+	}
+	var asc, desc, shuffled form
+	check("ascending", &asc, d.DecodeValues(&asc, keys, values), true)
+	slices.Reverse(keys)
+	slices.Reverse(values)
+	check("descending", &desc, d.DecodeValues(&desc, keys, values), false)
+	check("map order", &shuffled, d.Decode(&shuffled, src), false)
+
+	// Rows of large items: those the budget holds fill, the rest are refused, and the arrays
+	// left in the destination stay within the budget.
+	type bigItem struct {
+		A   int `schema:"a"`
+		Pad [1 << 10]byte
+	}
+	type bigForm struct {
+		Rows []struct {
+			Items []bigItem `schema:"items"`
+		} `schema:"rows"`
+	}
+	const rows = 16
+	size := int(reflect.TypeFor[bigItem]().Size())
+	full := maxAllocBytes / (2 * items * size) // rows that fit with every growth reserving ahead
+	keys, values = ascending(rows)
+	var big bigForm
+	err := d.DecodeValues(&big, keys, values)
+	var errs MultiError
+	if !errors.As(err, &errs) || len(errs) == 0 {
+		t.Fatalf("%d rows: got %v, want keys refused", rows, err)
+	}
+	for key, e := range errs {
+		if !errors.Is(e, errAllocLimit) {
+			t.Fatalf("%s: got %v, want %v", key, e, errAllocLimit)
+		}
+	}
+	held := cap(big.Rows) * int(reflect.TypeFor[struct{ Items []bigItem }]().Size())
+	for r, row := range big.Rows {
+		if r < full && len(row.Items) != items {
+			t.Fatalf("row %d: got %d items, want %d", r, len(row.Items), items)
+		}
+		held += cap(row.Items) * size
+	}
+	if held > maxAllocBytes {
+		t.Fatalf("%d rows hold %d bytes, past the budget of %d", rows, held, maxAllocBytes)
 	}
 }
 
