@@ -46,6 +46,16 @@ var errValuesChanged = errors.New("schema: values changed while being decoded")
 // goes into is this package's own copy, so one slice serves every file key.
 var fileKeyValues = []string{""}
 
+// valuesOfFileKey returns the values a key of the files map decodes with:
+// fileKeyValues, or none for an empty list. Such a list holds no file, as a
+// key with no values holds no value, so a required field it names is missing.
+func valuesOfFileKey(files []*multipart.FileHeader) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	return fileKeyValues
+}
+
 // NewDecoder returns a new Decoder.
 func NewDecoder() *Decoder {
 	return &Decoder{cache: newCache(), maxSize: defaultMaxSize}
@@ -156,8 +166,8 @@ func (d *Decoder) Decode(dst any, src map[string][]string, files ...map[string][
 	if len(multipartFiles) > 0 {
 		merged := make(map[string][]string, len(src)+len(multipartFiles))
 		maps.Copy(merged, src)
-		for path := range multipartFiles {
-			merged[path] = fileKeyValues
+		for path, fhs := range multipartFiles {
+			merged[path] = valuesOfFileKey(fhs)
 		}
 		src = merged
 	}
@@ -252,7 +262,7 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 	t := v.Type()
 	rootInfo := d.cache.get(t)
 	var errs MultiError
-	src := &source{m: m, pairs: pairs}
+	src := &source{m: m, pairs: pairs, files: multipartFiles}
 	// Required-key bookkeeping rides along with the loop below so src is
 	// walked once: the direct lookups settle almost every group here, and
 	// the rest are answered by the nested keys the loop visits anyway.
@@ -287,7 +297,7 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 	// above escape along with the errors a struct holding both returns.
 	if p := src.pairs; p != nil {
 		for _, path := range p.keys[:p.files] {
-			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, fileKeyValues, errs, pending)
+			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, valuesOfFileKey(multipartFiles[path]), errs, pending)
 		}
 		// A key whose pairs are not adjacent gathers its values here.
 		var scratch [8]string
@@ -1148,10 +1158,10 @@ func (d *elementDefaults) allocate(v reflect.Value, grow *growTracker) error {
 }
 
 // growCap is the capacity to give a slice being grown to n elements: room for
-// another doubling when the slice is tracked, so later indices mostly land
-// inside it, and exactly n when it is not, since the extra would go unused.
-func (d *Decoder) growCap(n int, tracked bool) int {
-	if !tracked {
+// another doubling when the slice reserves ahead, so later indices mostly land
+// inside it, and exactly n when it does not, since the extra could go unused.
+func (d *Decoder) growCap(n int, ahead bool) int {
+	if !ahead {
 		return n
 	}
 	// maxSize admits maxSize+1 elements, a sum that wraps when maxSize is
@@ -1300,9 +1310,11 @@ func markProvidedFolded(c *cache, info *structInfo, src *source, satisfied []uin
 			if !p.first(i) {
 				continue
 			}
-			val := fileKeyValues
+			var val []string
 			if i >= p.files {
 				val = p.group(i, scratch[:0])
+			} else if val = valuesOfFileKey(src.files[key]); val == nil {
+				continue // an empty list of files, which provides nothing
 			}
 			if pending = markProvidedByFoldedKey(c, info, key, val, satisfied, pending); pending == 0 {
 				break
@@ -1660,12 +1672,16 @@ func walkIndexChain(v reflect.Value, chain []int, grow *growTracker) (reflect.Va
 	return v, nil
 }
 
-// growTracker counts what a Decode call allocates toward maxAllocBytes and lets the
-// first eight arrays it grows at a key's first index grow geometrically.
+// growTracker counts what a Decode call allocates toward maxAllocBytes and
+// records the arrays it grows slices into by index, which then grow
+// geometrically: the room past the length of one is the call's own.
 type growTracker struct {
 	arrays [8]unsafe.Pointer
 	n      int
-	used   int
+	// more holds the arrays past the first eight, as a slice below an index
+	// grows in each element that keys name.
+	more map[unsafe.Pointer]struct{}
+	used int
 	// provided takes the fields with a default option that keys name, for
 	// the setDefaults walk; nil for a destination that has no walk.
 	provided *providedFields
@@ -1706,27 +1722,44 @@ func (g *growTracker) alloc(v reflect.Value, t reflect.Type) error {
 	return nil
 }
 
-// slot returns the entry of the array p if this call allocated it, else the
-// next free entry, or -1 when every entry is taken.
-func (g *growTracker) slot(p unsafe.Pointer) int {
+// owns reports whether this call grew a slice into the array p.
+func (g *growTracker) owns(p unsafe.Pointer) bool {
 	for i := range g.n {
 		if g.arrays[i] == p {
-			return i
+			return true
 		}
 	}
-	if g.n == len(g.arrays) {
-		return -1
-	}
-	return g.n
+	_, ok := g.more[p]
+	return ok
 }
 
-func (g *growTracker) record(i int, p unsafe.Pointer) {
-	g.arrays[i] = p
-	g.n = max(g.n, i+1)
+// grew records that a slice grew from the array was into now, which this
+// call allocated.
+func (g *growTracker) grew(was, now unsafe.Pointer) {
+	for i := range g.n {
+		if g.arrays[i] == was {
+			g.arrays[i] = now
+			return
+		}
+	}
+	if _, ok := g.more[was]; ok {
+		delete(g.more, was)
+		g.more[now] = struct{}{}
+		return
+	}
+	if g.n < len(g.arrays) {
+		g.arrays[g.n] = now
+		g.n++
+		return
+	}
+	if g.more == nil {
+		g.more = make(map[unsafe.Pointer]struct{})
+	}
+	g.more[now] = struct{}{}
 }
 
 // decode fills a struct field using a parsed path. nested is set below a key's
-// first index; the outermost call is the one place slice growth can be tracked.
+// first index, where a slice is no field of the destination.
 func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values []string, files []*multipart.FileHeader, grow *growTracker, nested bool) error {
 	// Get the field walking the struct fields by index. Almost every path is
 	// one hop into a field of v, which needs none of the loop's bookkeeping.
@@ -1815,11 +1848,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 			// Indices arrive in map order, so a slice is typically grown
 			// several times per call. Extending one this call allocated is
 			// free: the room past its length is ours and freshly zeroed.
-			slot, root := -1, false
-			if !nested {
-				slot, root = grow.slot(was), parts[0].soleIndex >= 0
-			}
-			ours := slot >= 0 && slot < grow.n
+			ours := grow.owns(was)
 			if ours && n <= v.Cap() {
 				v.SetLen(n)
 			} else {
@@ -1828,7 +1857,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 				// Every array counts, the room it reserves too. An array this call
 				// allocated was charged already, so its successor counts only the room
 				// it adds, and reserves no more than the budget still takes.
-				c := d.growCap(n, slot >= 0 && (root || ours))
+				c := d.growCap(n, ours || !nested && parts[0].soleIndex >= 0)
 				have := 0
 				if ours {
 					have = v.Cap()
@@ -1844,9 +1873,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 					reflect.Copy(value, v)
 				}
 				v.Set(value)
-				if slot >= 0 {
-					grow.record(slot, value.UnsafePointer())
-				}
+				grow.grew(was, value.UnsafePointer())
 			}
 			if f.elemDefaults == elemDefaultsByValue {
 				grow.defaulted.grew(was, v.UnsafePointer(), fresh)

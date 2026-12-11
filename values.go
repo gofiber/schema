@@ -3,6 +3,7 @@ package schema
 import (
 	"errors"
 	"hash/maphash"
+	"mime/multipart"
 	"slices"
 )
 
@@ -21,12 +22,14 @@ const (
 )
 
 // source is what a decode reads the values of a key from: the map Decode was
-// given, or the pairs DecodeValues was, grouped by key. It is a struct rather
+// given, or the pairs DecodeValues was, grouped by key, with the files whose
+// keys come first among the pairs. It is a struct rather
 // than an interface so that a DecodeValues call's index, held on its stack,
 // does not escape through a method call the compiler cannot see into.
 type source struct {
 	m     map[string][]string
 	pairs *pairIndex
+	files map[string][]*multipart.FileHeader
 }
 
 // lookup returns the values of key as far as the required-key checks read
@@ -39,7 +42,7 @@ func (src *source) lookup(key string) ([]string, bool) {
 			l := src.pairs.last[i]
 			return src.pairs.values[l : l+1 : l+1], true
 		} else if i >= 0 {
-			return fileKeyValues, true
+			return valuesOfFileKey(src.files[key]), true
 		}
 		return nil, false
 	}
@@ -77,7 +80,7 @@ type pairIndex struct {
 	last []int32
 	mask uint64
 	// files is how many pairs, from the first, are the keys of multipart files,
-	// whose values are fileKeyValues; see withFileKeys
+	// whose values are those valuesOfFileKey gives; see withFileKeys
 	files int
 }
 
