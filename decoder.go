@@ -2079,14 +2079,12 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 			return converterNotFoundError{Type: elemT}
 		}
 
-		// Fast path: builtin element kinds without unmarshalers, custom
-		// converters or pointer elements decode straight into a fresh slice,
-		// avoiding one reflect.Value allocation per element. A field's own
-		// slice is dispatched there above, from its metadata.
-		if customConv == nil && !m.IsValid && !isPtrElem {
-			return d.decodeBuiltinSlice(v, t, path, values, grow)
-		}
-
+		// A slice of a builtin kind with no unmarshaler or converter went to
+		// decodeBuiltinSlice above, as its field's metadata says. One gets
+		// here only in a call that runs while the decoder is reconfigured:
+		// its metadata was built with a converter for the slice or its
+		// elements that has been dropped since. decodeBoxedSlice decodes it
+		// as well.
 		if m.IsValid && !isPtrElem {
 			return d.decodeUnmarshalerSlice(v, t, path, values, grow)
 		}

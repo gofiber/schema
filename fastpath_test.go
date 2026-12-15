@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // Keys served by the direct-path map must behave exactly like the generic
@@ -367,6 +368,27 @@ func TestNativeKindsConversionErrors(t *testing.T) {
 		if !reflect.DeepEqual(got, before) {
 			t.Fatalf("%s=%v: the destination changed to %+v", tc.key, values, got)
 		}
+	}
+}
+
+// The native decoders take the builtin kinds only, which is all their callers
+// hand them: a scalar of another kind is not stored, and a slice of one is
+// refused as nothing converts it.
+func TestNativeDecodersRefuseOtherKinds(t *testing.T) {
+	t.Parallel()
+
+	c := complex64(2)
+	if setScalar(unsafe.Pointer(&c), reflect.Complex64, "1") || c != 2 {
+		t.Fatalf("setScalar took a complex64: %v", c)
+	}
+	var s struct {
+		C []complex64
+	}
+	v := reflect.ValueOf(&s).Elem().Field(0)
+	err := NewDecoder().decodeBuiltinSlice(v, v.Type(), "c", []string{"1"}, &growTracker{})
+	var notFound converterNotFoundError
+	if !errors.As(err, &notFound) || notFound.Type != reflect.TypeFor[complex64]() || s.C != nil {
+		t.Fatalf("got %v, %v", err, s.C)
 	}
 }
 
