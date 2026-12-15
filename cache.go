@@ -1240,13 +1240,14 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 	// cache, so this build-time decision stays valid.
 	fastKind := reflect.Invalid
 	if k := field.Type.Kind(); k != reflect.Pointer && !m.IsValid &&
-		getBuiltinConverter(k) != nil && c.converter(field.Type) == nil {
+		getBuiltinConverter(k) != nil && c.converter(field.Type) == nil && field.IsExported() {
 		fastKind = k
 	}
 
 	f := &fieldInfo{
 		typ:              field.Type,
 		fastKind:         fastKind,
+		offset:           field.Offset,
 		name:             field.Name,
 		alias:            alias,
 		aliasLower:       utilstrings.ToLower(alias),
@@ -1256,7 +1257,7 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 		derefUnmarshaler: derefU,
 		elemUnmarshaler:  elemU,
 		isMultipart:      isMultipartField(field.Type),
-		nativeSlice:      nativeSliceOf(derefT),
+		nativeSlice:      c.decodesNatively(derefT, derefU),
 		// A slice type with a converter of its own is decoded as a whole from
 		// the field's own key, as one that unmarshals itself is, so no key
 		// names an index below it.
@@ -1333,6 +1334,16 @@ func (c *cache) decodesFromText(f *fieldInfo) bool {
 		return f.derefUnmarshaler.IsValid || c.converter(t) != nil
 	}
 	return true
+}
+
+// decodesNatively reports whether decode hands a value of t, whose
+// encoding.TextUnmarshaler facts are u, to decodeBuiltinSlice: a slice whose
+// elements are of a builtin kind, where neither the slice nor its elements
+// unmarshal themselves or have a converter. Registering a converter resets the
+// cache, so what this reports for a field holds for as long as its metadata.
+func (c *cache) decodesNatively(t reflect.Type, u unmarshaler) bool {
+	return isNativeSlice(t) && u.IsSliceElement && !u.IsValid &&
+		c.converter(t) == nil && c.converter(t.Elem()) == nil
 }
 
 // converter returns the converter registered for a type, or nil.
@@ -1640,8 +1651,14 @@ func containsAlias(infos []*structInfo, f *fieldInfo) bool {
 type fieldInfo struct {
 	typ reflect.Type
 	// fastKind is the field's builtin scalar kind when decode can set it
-	// directly (no pointer, unmarshaler, or custom converter); else Invalid.
+	// directly (an exported field, no pointer, unmarshaler, or custom
+	// converter); else Invalid. Decode sets no unexported field, and never
+	// asks an unexported field's kind.
 	fastKind reflect.Kind
+	// offset is the field's place in its struct, where decode sets one of
+	// fastKind in place when the field is one of the struct's own, not
+	// promoted from an embedded struct.
+	offset uintptr
 	// index is the field index chain relative to the struct type whose
 	// structInfo holds this fieldInfo; promoted fields carry the full chain
 	// through the embedded structs (a copy is made per promotion level).
@@ -1680,11 +1697,12 @@ type fieldInfo struct {
 	// whole marks a file field, or a struct (or slice of them) that a converter or
 	// encoding.TextUnmarshaler fills: no key continues into the struct's own fields.
 	whole bool
-	// nativeSlice says which exact builtin slice type, if any, the field type
-	// is after one pointer dereference, as for derefUnmarshaler. A path ending
-	// at an index never meets one: only a slice of structs takes an index, and
-	// its element is a struct or an array.
-	nativeSlice uint8
+	// nativeSlice is set when the field type after one pointer dereference,
+	// as for derefUnmarshaler, is a slice that decode hands decodeBuiltinSlice
+	// directly; see decodesNatively. A path ending at an index never meets
+	// one: only a slice of structs takes an index, and its element is a struct
+	// or an array.
+	nativeSlice bool
 	// isSliceOfStructs indicates if the field type is a slice of structs, other
 	// than one its own converter fills as a whole.
 	isSliceOfStructs bool
@@ -1879,6 +1897,26 @@ type foldIndex struct {
 	slots []foldSlot
 	mask  uint64
 	len   int
+	// lens has bit lenBit(len(key)) set for each key held.
+	lens uint64
+}
+
+// lenBit returns the bit of foldIndex.lens for keys of length n. Lengths 64
+// apart share one, which only lets a key through to the probe that settles it.
+func lenBit(n int) uint64 {
+	return 1 << (uint(n) & 63)
+}
+
+// unknownLengths returns the lengths no key of the index has, as the bits
+// lenBit gives them, or none for an empty index. The index holds the direct
+// paths, which name every field a key without a dot can name: such a key of
+// one of these lengths names no field, as parsePathInfo would find as well,
+// and the decoder tells it without hashing it.
+func (x *foldIndex) unknownLengths() uint64 {
+	if x.len == 0 {
+		return 0
+	}
+	return ^x.lens
 }
 
 type foldSlot struct {
@@ -1903,6 +1941,7 @@ func newFoldIndex(paths map[string][]pathPart) foldIndex {
 			i = (i + 1) & x.mask
 		}
 		x.slots[i] = foldSlot{key: key, parts: parts}
+		x.lens |= lenBit(len(key))
 	}
 	return x
 }

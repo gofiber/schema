@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"reflect"
 	"strconv"
+	"sync"
 	"unsafe"
 )
 
@@ -183,7 +184,7 @@ func (c *cache) reachesCheckedElements(info *structInfo, seen map[reflect.Type]b
 }
 
 // elementChecks holds the required state of the slice elements that the keys
-// of one call name. It is made for the first such key, and it and each
+// of one call name. It is taken for the first such key, and it and each
 // element it records count toward the call's budget, as the keys choose how
 // many there are.
 type elementChecks struct {
@@ -260,7 +261,7 @@ func markElements(c *cache, elems **elementChecks, grow *growTracker, parts []pa
 			if err := grow.charge(1, unsafe.Sizeof(elementChecks{})); err != nil {
 				return err
 			}
-			e = newElementChecks()
+			e = acquireElementChecks()
 			*elems = e
 		}
 		st, err := e.element(id, plan, grow)
@@ -279,6 +280,32 @@ func newElementChecks() *elementChecks {
 	e := new(elementChecks)
 	e.elems, e.ids, e.plans = e.inlineElems[:0], e.inlineIDs[:0], e.inlinePlans[:0]
 	return e
+}
+
+// elementChecksPool keeps the elementChecks of calls that are done for the
+// calls to come: one is a few hundred bytes, which a call naming a checked
+// element would otherwise allocate.
+var elementChecksPool = sync.Pool{New: func() any { return newElementChecks() }}
+
+// acquireElementChecks returns an empty elementChecks.
+func acquireElementChecks() *elementChecks {
+	e, _ := elementChecksPool.Get().(*elementChecks)
+	return e
+}
+
+// release empties e, which nothing reads any more, and returns it to the
+// pool, unless it outgrew its inline arrays: what it allocated past them is
+// left to the collector with it, so that the pool keeps no more than an
+// ordinary call needs.
+func (e *elementChecks) release() {
+	if cap(e.elems) > len(e.inlineElems) || cap(e.ids) > len(e.inlineIDs) || cap(e.plans) > len(e.inlinePlans) ||
+		e.words != nil || e.index != nil {
+		return
+	}
+	clear(e.plans)
+	e.elems, e.ids, e.plans = e.elems[:0], e.ids[:0], e.plans[:0]
+	e.last, e.planField, e.plan = 0, nil, nil
+	elementChecksPool.Put(e)
 }
 
 // appendElementID appends to id what tells the element p names apart from the

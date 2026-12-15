@@ -343,6 +343,62 @@ func TestRequiredInSliceElementsCountTowardBudget(t *testing.T) {
 	}
 }
 
+// The state of the elements is reused from call to call: each call sees only
+// the elements its own keys name, whether the call before it named fewer, more
+// than the state holds inline, or as many with other checks provided, and
+// calls running at once do not share it.
+func TestRequiredInSliceElementsReused(t *testing.T) {
+	t.Parallel()
+
+	type line struct {
+		SKU string `schema:"sku,required"`
+		Qty int    `schema:"qty,required"`
+	}
+	type order struct {
+		Lines []line `schema:"lines"`
+	}
+	many := make([]string, 0, 40)
+	var manyMissing []string
+	for i := range 20 {
+		many = append(many, "lines."+strconv.Itoa(i)+".sku=s")
+		manyMissing = append(manyMissing, "lines."+strconv.Itoa(i)+".qty")
+	}
+	calls := []struct {
+		pairs   string
+		missing []string
+	}{
+		{"lines.0.sku=a&lines.1.qty=2", []string{"lines.0.qty", "lines.1.sku"}},
+		{"lines.0.qty=1", []string{"lines.0.sku"}},
+		{strings.Join(many, "&"), manyMissing},
+		{"lines.1.sku=a&lines.1.qty=1", nil},
+		{"lines.2.sku=b", []string{"lines.2.qty"}},
+	}
+	d := NewDecoder()
+	run := func(t *testing.T) {
+		t.Helper()
+		for range 3 {
+			for _, c := range calls {
+				keys, values := splitPairs(c.pairs)
+				var o order
+				err := d.DecodeValues(&o, keys, values)
+				if len(c.missing) == 0 {
+					if err != nil {
+						t.Fatalf("%s: unexpected error %v", c.pairs, err)
+					}
+					continue
+				}
+				requireMissing(t, err, c.missing...)
+			}
+		}
+	}
+	for i := range 4 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			run(t)
+		})
+	}
+}
+
 // A type with no required field in its slices' elements records nothing, and
 // one that has some records the elements of a form without allocating per
 // element.
