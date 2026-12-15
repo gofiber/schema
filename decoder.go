@@ -330,7 +330,7 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		// below may take.
 		grow.used = w.grow.used
 	}
-	if pending < len(rootInfo.requiredGroups) {
+	if rootInfo.requiredBehindUnexported && pending < len(rootInfo.requiredGroups) {
 		pending = dropUnreachable(rootInfo.requiredGroups, satisfied, pending, v)
 	}
 	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
@@ -1444,6 +1444,22 @@ func fieldReachable(v reflect.Value, chain []int) bool {
 		v = v.Field(i)
 	}
 	return v.CanSet()
+}
+
+// behindUnexportedPointer reports whether the field index chain from the
+// struct t passes through an unexported pointer, which the decoder cannot
+// allocate.
+func behindUnexportedPointer(t reflect.Type, chain []int) bool {
+	for _, fi := range chain[:len(chain)-1] {
+		f := t.Field(fi)
+		if t = f.Type; t.Kind() == reflect.Pointer {
+			if !f.IsExported() {
+				return true
+			}
+			t = t.Elem()
+		}
+	}
+	return false
 }
 
 // missingRequired reports the required keys nothing in src answered.

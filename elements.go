@@ -450,7 +450,7 @@ func (e *elementChecks) missing(c *cache, root *structInfo, dst reflect.Value, e
 		var elem reflect.Value
 		made := func() bool {
 			if !loaded {
-				elem = elementMadeValue(dst, e.idOf(i))
+				elem, loaded = elementMadeValue(dst, e.idOf(i)), true
 			}
 			return elem.IsValid()
 		}
@@ -459,7 +459,7 @@ func (e *elementChecks) missing(c *cache, root *structInfo, dst reflect.Value, e
 				// A key the decoder dropped below an unsettable nil pointer
 				// provides nothing: the check is missing as for any key the
 				// decoder could not apply (issue #127).
-				if !made() || fieldReachable(elem, plan.checks[bit].chain) {
+				if !plan.info.requiredBehindUnexported || !made() || fieldReachable(elem, plan.checks[bit].chain) {
 					continue
 				}
 			} else if !made() {

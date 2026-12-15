@@ -6463,8 +6463,6 @@ func TestCheckRequiredBeyondInlineBitset(t *testing.T) {
 	}
 }
 
-// A field promoted through an unexported embedded pointer cannot be reached:
-// the pointer is nil and unsettable, so the walk stops and the key is a no-op.
 // A key for a required field behind an unsettable nil embedded pointer does
 // not count as provided: the decoder cannot allocate the pointer and drops the
 // key, so the field is missing as it is in the destination (issue #127). The
@@ -6504,6 +6502,13 @@ func TestRequiredBehindUnsettableEmbeddedPointer(t *testing.T) {
 		}
 	}
 
+	// The unexported pointer can sit below an exported one the decoder allocates.
+	type wrapped struct {
+		*Contact
+	}
+	var w wrapped
+	requireMissing(t, d.Decode(&w, map[string][]string{"number": {"1"}}), "Contact.details.number")
+
 	// An exported embedded pointer is allocated, so there the key provides
 	// the field as ever.
 	type ExportedDetails struct {
@@ -6524,6 +6529,8 @@ func TestRequiredBehindUnsettableEmbeddedPointer(t *testing.T) {
 	}
 }
 
+// A field promoted through an unexported embedded pointer cannot be reached:
+// the pointer is nil and unsettable, so the walk stops and the key is a no-op.
 func TestWalkStopsAtUnsettableEmbeddedPointer(t *testing.T) {
 	t.Parallel()
 
