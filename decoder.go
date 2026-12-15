@@ -330,6 +330,9 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		// below may take.
 		grow.used = w.grow.used
 	}
+	if pending < len(rootInfo.requiredGroups) {
+		pending = dropUnreachable(rootInfo.requiredGroups, satisfied, pending, v)
+	}
 	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
 	if elems != nil {
 		errs = elems.missing(d.cache, rootInfo, v, errs, &grow)
@@ -1399,6 +1402,48 @@ func markProvided(owners []requiredPrefix, val []string, satisfied []uint64, pen
 		}
 	}
 	return pending
+}
+
+// dropUnreachable clears the satisfied bit of every group whose field the
+// decoder cannot set in v, the destination, and counts it pending again. A key
+// that names such a field is passed over (see walkHops), so the field is
+// missing whether or not src named it: required counts only keys the decoder
+// can apply.
+func dropUnreachable(groups []requiredGroup, satisfied []uint64, pending int, v reflect.Value) int {
+	for gi := range groups {
+		bit := uint64(1) << uint(gi&63)
+		if satisfied[gi>>6]&bit == 0 || fieldReachable(v, groups[gi].index) {
+			continue
+		}
+		satisfied[gi>>6] &^= bit
+		pending++
+	}
+	return pending
+}
+
+// fieldReachable reports whether the decoder can set the field whose index
+// chain from the struct v is chain: every nil pointer on the way must be
+// settable, as walkHops allocates those, and the field itself must be
+// settable. A value or index that is no struct field is left to the normal
+// decode path and reported reachable.
+func fieldReachable(v reflect.Value, chain []int) bool {
+	for _, i := range chain {
+		for v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				if !v.CanSet() {
+					return false
+				}
+				v = reflect.New(v.Type().Elem()).Elem()
+			} else {
+				v = v.Elem()
+			}
+		}
+		if v.Kind() != reflect.Struct || i < 0 || i >= v.NumField() {
+			return true
+		}
+		v = v.Field(i)
+	}
+	return v.CanSet()
 }
 
 // missingRequired reports the required keys nothing in src answered.

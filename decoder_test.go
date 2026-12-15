@@ -6465,6 +6465,65 @@ func TestCheckRequiredBeyondInlineBitset(t *testing.T) {
 
 // A field promoted through an unexported embedded pointer cannot be reached:
 // the pointer is nil and unsettable, so the walk stops and the key is a no-op.
+// A key for a required field behind an unsettable nil embedded pointer does
+// not count as provided: the decoder cannot allocate the pointer and drops the
+// key, so the field is missing as it is in the destination (issue #127). The
+// same holds for the key below a slice element.
+func TestRequiredBehindUnsettableEmbeddedPointer(t *testing.T) {
+	t.Parallel()
+
+	type details struct {
+		Number string `schema:"number,required"`
+	}
+	type Contact struct {
+		*details
+		Kind string `schema:"kind"`
+	}
+	type form struct {
+		Contacts []Contact `schema:"contacts"`
+		Kind     string    `schema:"kind"`
+	}
+	d := NewDecoder()
+
+	for _, zeroEmpty := range []bool{false, true} {
+		d.ZeroEmpty(zeroEmpty)
+		var c Contact
+		requireMissing(t, d.Decode(&c, map[string][]string{"number": {"1"}, "kind": {"home"}}), "details.number")
+		if c.details != nil || c.Kind != "home" {
+			t.Fatalf("ZeroEmpty %v: got %+v, want a nil embedded pointer and Kind=home", zeroEmpty, c)
+		}
+		requireMissing(t, d.DecodeValues(&c, []string{"number", "kind"}, []string{"1", "home"}), "details.number")
+
+		// In a slice of structs the element is made, and its check is
+		// missing alike.
+		var f form
+		requireMissing(t, d.Decode(&f, map[string][]string{"contacts.0.details.number": {"1"}, "contacts.0.kind": {"home"}, "kind": {"x"}}), "contacts.0.details.number")
+		requireMissing(t, d.DecodeValues(&f, []string{"contacts.0.details.number", "contacts.0.kind", "kind"}, []string{"1", "home", "x"}), "contacts.0.details.number")
+		if len(f.Contacts) != 1 || f.Contacts[0].details != nil || f.Contacts[0].Kind != "home" {
+			t.Fatalf("ZeroEmpty %v: slice got %+v, want one element with a nil embedded pointer and Kind=home", zeroEmpty, f.Contacts)
+		}
+	}
+
+	// An exported embedded pointer is allocated, so there the key provides
+	// the field as ever.
+	type ExportedDetails struct {
+		Number string `schema:"number,required"`
+	}
+	type exported struct {
+		*ExportedDetails
+	}
+	var e exported
+	if err := d.Decode(&e, map[string][]string{"number": {"1"}}); err != nil || e.ExportedDetails == nil || e.Number != "1" {
+		t.Fatalf("exported embedded pointer: got %+v, %v", e, err)
+	}
+
+	// A pointer the caller set is reachable, so the key provides the field.
+	c := Contact{details: &details{}}
+	if err := d.Decode(&c, map[string][]string{"number": {"7"}}); err != nil || c.Number != "7" {
+		t.Fatalf("set embedded pointer: got %+v, %v", c, err)
+	}
+}
+
 func TestWalkStopsAtUnsettableEmbeddedPointer(t *testing.T) {
 	t.Parallel()
 
