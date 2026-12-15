@@ -446,14 +446,26 @@ func (e *elementChecks) missing(c *cache, root *structInfo, dst reflect.Value, e
 		st := &e.elems[i]
 		plan := e.plans[st.plan]
 		name := ""
+		loaded := false
+		var elem reflect.Value
+		made := func() bool {
+			if !loaded {
+				elem, loaded = elementMadeValue(dst, e.idOf(i)), true
+			}
+			return elem.IsValid()
+		}
 		for bit := range plan.checks {
 			if word, mask := e.word(st, bit); *word&mask != 0 {
-				continue
+				// A key the decoder dropped below an unsettable nil pointer
+				// provides nothing: the check is missing as for any key the
+				// decoder could not apply (issue #127).
+				if !plan.info.requiredBehindUnexported || !made() || fieldReachable(elem, plan.checks[bit].chain) {
+					continue
+				}
+			} else if !made() {
+				break
 			}
 			if name == "" {
-				if !elementMade(dst, e.idOf(i)) {
-					break
-				}
 				name = elementName(c, root, e.idOf(i))
 			}
 			key := name + "." + plan.checks[bit].key
@@ -472,11 +484,19 @@ func (e *elementChecks) missing(c *cache, root *structInfo, dst reflect.Value, e
 // should never lead to, leaves the element to be reported, as an element
 // passed over is one whose required keys go unchecked.
 func elementMade(dst reflect.Value, id string) bool {
+	return elementMadeValue(dst, id).IsValid()
+}
+
+// elementMadeValue returns the value of the element whose identity is id in
+// dst, or an invalid Value when the element was not made. The value has
+// pointers at the element dereferenced, so its fields can be asked whether
+// the decoder can reach them.
+func elementMadeValue(dst reflect.Value, id string) reflect.Value {
 	v := dst
 	for i := 0; i < len(id); {
 		if v.Kind() == reflect.Pointer { // to a slice, to an element, or a struct's
 			if v.IsNil() {
-				return false
+				return reflect.Value{}
 			}
 			v = v.Elem()
 		}
@@ -484,10 +504,10 @@ func elementMade(dst reflect.Value, id string) bool {
 			index, n := uvarint(id[i+1:])
 			i += 1 + n
 			if v.Kind() != reflect.Slice {
-				return true
+				return v
 			}
 			if uint64(v.Len()) <= index {
-				return false
+				return reflect.Value{}
 			}
 			v = v.Index(int(index))
 			continue
@@ -495,11 +515,17 @@ func elementMade(dst reflect.Value, id string) bool {
 		x, n := uvarint(id[i:])
 		i += n
 		if v.Kind() != reflect.Struct || x == 0 || x > uint64(v.NumField()) {
-			return true
+			return v
 		}
 		v = v.Field(int(x - 1))
 	}
-	return v.Kind() != reflect.Pointer || !v.IsNil()
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return reflect.Value{}
+		}
+		v = v.Elem()
+	}
+	return v
 }
 
 // elementName returns the name of the element whose identity, built from
