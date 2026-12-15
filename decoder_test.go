@@ -6529,6 +6529,32 @@ func TestRequiredBehindUnsettableEmbeddedPointer(t *testing.T) {
 	}
 }
 
+func TestFieldReachable(t *testing.T) {
+	t.Parallel()
+
+	type plain struct {
+		V string
+	}
+	type hidden struct {
+		*plain
+	}
+	type outer struct {
+		Hidden *hidden
+		Plain  *plain
+	}
+	v := reflect.ValueOf(&outer{}).Elem()
+	// A nil exported pointer is allocated by the walk, so what lies below it decides.
+	if fieldReachable(v, []int{0, 0, 0}) {
+		t.Fatal("field below a nil unexported pointer reported reachable")
+	}
+	if !fieldReachable(v, []int{1, 0}) {
+		t.Fatal("field below a nil exported pointer reported unreachable")
+	}
+	if !fieldReachable(reflect.ValueOf(1), []int{0}) {
+		t.Fatal("a value that is no struct is left to the decode path")
+	}
+}
+
 // A field promoted through an unexported embedded pointer cannot be reached:
 // the pointer is nil and unsettable, so the walk stops and the key is a no-op.
 func TestWalkStopsAtUnsettableEmbeddedPointer(t *testing.T) {
