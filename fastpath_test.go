@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -160,8 +161,8 @@ func TestNativeSliceDecode(t *testing.T) {
 	}
 }
 
-// Named slice types take the generic reflect loop, not the native path; its
-// semantics must match the native path's exactly.
+// Named slice types decode through a native slice of their kind as unnamed
+// ones do; the semantics must match exactly.
 func TestGenericSliceNamedTypes(t *testing.T) {
 	type IDs []int
 	type Tags []string
@@ -207,6 +208,188 @@ func TestGenericSliceNamedTypes(t *testing.T) {
 		if _, ok := err.(MultiError)["ids"].(ConversionError); !ok {
 			t.Fatalf("value %q: want ConversionError, got %v", bad, err)
 		}
+	}
+}
+
+type (
+	namedBool    bool
+	namedInt     int
+	namedInt8    int8
+	namedInt16   int16
+	namedInt32   int32
+	namedInt64   int64
+	namedUint    uint
+	namedUint8   uint8
+	namedUint16  uint16
+	namedUint32  uint32
+	namedUint64  uint64
+	namedFloat32 float32
+	namedFloat64 float64
+	namedString  string
+	namedInts    []namedInt8
+)
+
+// nativeKinds has a slice and a scalar field of every builtin kind, unnamed
+// and named: each decodes through a native slice or in place, by its kind.
+type nativeKinds struct {
+	Bools    []bool         `schema:"bools"`
+	Ints     []int          `schema:"ints"`
+	Int8s    []int8         `schema:"int8s"`
+	Int16s   []int16        `schema:"int16s"`
+	Int32s   []int32        `schema:"int32s"`
+	Int64s   []int64        `schema:"int64s"`
+	Uints    []uint         `schema:"uints"`
+	Uint8s   []uint8        `schema:"uint8s"`
+	Uint16s  []uint16       `schema:"uint16s"`
+	Uint32s  []uint32       `schema:"uint32s"`
+	Uint64s  []uint64       `schema:"uint64s"`
+	Float32s []float32      `schema:"float32s"`
+	Float64s []float64      `schema:"float64s"`
+	Strings  []string       `schema:"strings"`
+	NBools   []namedBool    `schema:"nbools"`
+	NInt8s   namedInts      `schema:"nint8s"`
+	NInt16s  []namedInt16   `schema:"nint16s"`
+	NInt32s  []namedInt32   `schema:"nint32s"`
+	NUint8s  []namedUint8   `schema:"nuint8s"`
+	NUint32s []namedUint32  `schema:"nuint32s"`
+	NF32s    []namedFloat32 `schema:"nf32s"`
+	NStrings []namedString  `schema:"nstrings"`
+
+	Bool    namedBool    `schema:"bool"`
+	Int     namedInt     `schema:"int"`
+	Int8    namedInt8    `schema:"int8"`
+	Int16   namedInt16   `schema:"int16"`
+	Int32   namedInt32   `schema:"int32"`
+	Int64   namedInt64   `schema:"int64"`
+	Uint    namedUint    `schema:"uint"`
+	Uint8   namedUint8   `schema:"uint8"`
+	Uint16  namedUint16  `schema:"uint16"`
+	Uint32  namedUint32  `schema:"uint32"`
+	Uint64  namedUint64  `schema:"uint64"`
+	Float32 namedFloat32 `schema:"float32"`
+	Float64 namedFloat64 `schema:"float64"`
+	String  namedString  `schema:"string"`
+	F32     float32      `schema:"f32"`
+	U8      uint8        `schema:"u8"`
+	I16     int16        `schema:"i16"`
+}
+
+var nativeKindsValues = map[string][]string{
+	"bools": {"true", "on,false"}, "ints": {"-1,2"}, "int8s": {"-128", "127"}, "int16s": {"-32768,32767"},
+	"int32s": {"-2147483648", "2147483647"}, "int64s": {"-9223372036854775808"}, "uints": {"0,7"},
+	"uint8s": {"255", "0"}, "uint16s": {"65535"}, "uint32s": {"4294967295,1"}, "uint64s": {"18446744073709551615"},
+	"float32s": {"1.5,-2.25"}, "float64s": {"0.1"}, "strings": {"a,b", "c"},
+	"nbools": {"on"}, "nint8s": {"-1,1"}, "nint16s": {"300"}, "nint32s": {"-5,6"}, "nuint8s": {"9"},
+	"nuint32s": {"10,11"}, "nf32s": {"3.5"}, "nstrings": {"x,y", "z"},
+	"bool": {"on"}, "int": {"-42"}, "int8": {"-8"}, "int16": {"16"}, "int32": {"-32"}, "int64": {"64"},
+	"uint": {"1"}, "uint8": {"8"}, "uint16": {"16"}, "uint32": {"32"}, "uint64": {"64"}, "float32": {"1.1"},
+	"float64": {"6.4"}, "string": {"s"}, "f32": {"-0.5"}, "u8": {"200"}, "i16": {"-300"},
+}
+
+var nativeKindsWant = nativeKinds{
+	Bools: []bool{true, true, false}, Ints: []int{-1, 2}, Int8s: []int8{-128, 127}, Int16s: []int16{-32768, 32767},
+	Int32s: []int32{-2147483648, 2147483647}, Int64s: []int64{-9223372036854775808}, Uints: []uint{0, 7},
+	Uint8s: []uint8{255, 0}, Uint16s: []uint16{65535}, Uint32s: []uint32{4294967295, 1},
+	Uint64s: []uint64{18446744073709551615}, Float32s: []float32{1.5, -2.25}, Float64s: []float64{0.1},
+	Strings: []string{"a,b", "c"}, NBools: []namedBool{true}, NInt8s: namedInts{-1, 1}, NInt16s: []namedInt16{300},
+	NInt32s: []namedInt32{-5, 6}, NUint8s: []namedUint8{9}, NUint32s: []namedUint32{10, 11},
+	NF32s: []namedFloat32{3.5}, NStrings: []namedString{"x,y", "z"},
+	Bool: true, Int: -42, Int8: -8, Int16: 16, Int32: -32, Int64: 64, Uint: 1, Uint8: 8, Uint16: 16, Uint32: 32,
+	Uint64: 64, Float32: 1.1, Float64: 6.4, String: "s", F32: -0.5, U8: 200, I16: -300,
+}
+
+// Every builtin kind decodes, as a slice element and as a field of its own,
+// unnamed or named, whether the struct is the destination or a slice element.
+func TestNativeKinds(t *testing.T) {
+	t.Parallel()
+
+	var got nativeKinds
+	if err := NewDecoder().Decode(&got, nativeKindsValues); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, nativeKindsWant) {
+		t.Fatalf("got %+v\nwant %+v", got, nativeKindsWant)
+	}
+	var keys, values []string
+	for key, vals := range nativeKindsValues {
+		for _, v := range vals {
+			keys, values = append(keys, "items.1."+key), append(values, v)
+		}
+	}
+	var nested struct {
+		Items []nativeKinds `schema:"items"`
+	}
+	if err := NewDecoder().DecodeValues(&nested, keys, values); err != nil {
+		t.Fatal(err)
+	}
+	if len(nested.Items) != 2 || !reflect.DeepEqual(nested.Items[1], nativeKindsWant) || !reflect.DeepEqual(nested.Items[0], nativeKinds{}) {
+		t.Fatalf("got %+v", nested.Items)
+	}
+}
+
+// A value of a builtin kind that does not parse names the field's own type,
+// named or not, and leaves the field as it was.
+func TestNativeKindsConversionErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		key, value string
+		typ        reflect.Type
+		index      int
+	}{
+		{"int8s", "128", reflect.TypeFor[int8](), 0},
+		{"nint8s", "1,x", reflect.TypeFor[namedInt8](), 0},
+		{"nint16s", "1", reflect.TypeFor[namedInt16](), -2}, // the second value fails
+		{"nuint32s", "-1", reflect.TypeFor[namedUint32](), 0},
+		{"nf32s", "1e40", reflect.TypeFor[namedFloat32](), 0},
+		{"int8", "-129", reflect.TypeFor[namedInt8](), -1},
+		{"uint8", "256", reflect.TypeFor[namedUint8](), -1},
+		{"float32", "x", reflect.TypeFor[namedFloat32](), -1},
+		{"bool", "yes", reflect.TypeFor[namedBool](), -1},
+		{"u8", "-1", reflect.TypeFor[uint8](), -1},
+		{"i16", "40000", reflect.TypeFor[int16](), -1},
+	} {
+		values := []string{tc.value}
+		index := tc.index
+		if index == -2 {
+			values, index = []string{tc.value, "oops"}, 1
+		}
+		before := nativeKindsWant
+		got := before
+		err := NewDecoder().Decode(&got, map[string][]string{tc.key: values})
+		var conv ConversionError
+		if multi, ok := err.(MultiError); !ok || !errors.As(multi[tc.key], &conv) {
+			t.Fatalf("%s=%v: want a ConversionError, got %v", tc.key, values, err)
+		}
+		if conv.Type != tc.typ || conv.Index != index || conv.Key != tc.key {
+			t.Fatalf("%s=%v: got %+v, want type %v index %d", tc.key, values, conv, tc.typ, index)
+		}
+		if !reflect.DeepEqual(got, before) {
+			t.Fatalf("%s=%v: the destination changed to %+v", tc.key, values, got)
+		}
+	}
+}
+
+// A scalar is set in place only where reflect would set it: not in an
+// unexported field, while the exported fields of an unexported embedded struct
+// are set as before, and a key that sets a defaulted field to its zero value
+// keeps it.
+func TestScalarInPlaceSettable(t *testing.T) {
+	t.Parallel()
+
+	type inner struct {
+		Shown string `schema:"shown"`
+	}
+	type target struct {
+		inner
+		hidden string
+		Page   int `schema:"page,default:3"`
+		Size   int `schema:"size,default:20"`
+	}
+	var got target
+	err := NewDecoder().DecodeValues(&got, []string{"hidden", "shown", "page"}, []string{"x", "y", "0"})
+	if err != nil || got.hidden != "" || got.Shown != "y" || got.Page != 0 || got.Size != 20 {
+		t.Fatalf("got %+v, %v", got, err)
 	}
 }
 

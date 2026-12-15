@@ -200,13 +200,16 @@ func (d *Decoder) DecodeValues(dst any, keys, values []string, files ...map[stri
 	var fileMap map[string][]*multipart.FileHeader
 	if len(files) > 0 && len(files[0]) > 0 {
 		fileMap = files[0]
-		keys, values = withFileKeys(fileMap, keys, values)
+		// Declared here, so that a call without files does not zero them.
+		var keyBuf, valueBuf [maxInlineFilePairs]string
+		keys, values = withFileKeys(fileMap, keys, values, keyBuf[:0], valueBuf[:0])
 	}
 	// The index is set up field by field where it lies. Go puts a literal for
 	// a variable whose address is taken, or a call's result, together
 	// elsewhere and copies it over, and the copy reads back in wide loads the
 	// words just stored in narrow ones, which stalls each load.
 	var p pairIndex
+	var pooled *[4 * maxPooledPairs]int32
 	p.keys, p.values, p.files = keys, values, len(fileMap)
 	if n := len(keys); n <= maxScanPairs {
 		var next, last [maxScanPairs]int32
@@ -216,18 +219,57 @@ func (d *Decoder) DecodeValues(dst any, keys, values []string, files ...map[stri
 		var next, last [maxInlinePairs]int32
 		p.table, p.next, p.last = table[:indexSize(n)], next[:n], last[:n]
 	} else {
-		p.table, p.next, p.last = make([]int32, indexSize(n)), make([]int32, n), make([]int32, n)
+		// One array holds all three, a pooled one for up to maxPooledPairs:
+		// the request chooses how many pairs there are.
+		size := indexSize(n)
+		var index []int32
+		if n <= maxPooledPairs {
+			pooled = acquireIndex()
+			index = pooled[:size+2*n]
+			clear(index)
+		} else {
+			index = make([]int32, size+2*n)
+		}
+		p.table, p.next, p.last = index[:size:size], index[size:size+n:size+n], index[size+n:]
 	}
 	p.index()
-	return d.decodeSource(dst, nil, &p, fileMap)
+	err := d.decodeSource(dst, nil, &p, fileMap)
+	if pooled != nil {
+		// decodeSource recovers from a panic itself, so it always gets here.
+		indexPool.Put(pooled)
+	}
+	return err
 }
 
+// maxPooledPairs is the most pairs DecodeValues indexes in an array of
+// indexPool; for more it allocates one.
+const maxPooledPairs = 256
+
+// indexPool holds arrays that index up to maxPooledPairs pairs, for calls of
+// more than maxInlinePairs, which would otherwise allocate one each.
+var indexPool = sync.Pool{New: func() any { return new([4 * maxPooledPairs]int32) }}
+
+// acquireIndex returns an array of indexPool.
+func acquireIndex() *[4 * maxPooledPairs]int32 {
+	a, _ := indexPool.Get().(*[4 * maxPooledPairs]int32)
+	return a
+}
+
+// maxInlineFilePairs is how many pairs, files' keys included, DecodeValues
+// lays out for files in arrays on its own stack; more go in slices
+// allocated for the call.
+const maxInlineFilePairs = 16
+
 // withFileKeys returns the pairs DecodeValues decodes with files: the files'
-// keys, sorted, then the pairs whose key no file has.
-func withFileKeys(files map[string][]*multipart.FileHeader, keys, values []string) ([]string, []string) {
-	allKeys := slices.AppendSeq(make([]string, 0, len(files)+len(keys)), maps.Keys(files))
+// keys, sorted, then the pairs whose key no file has, appended to keyBuf and
+// valueBuf.
+func withFileKeys(files map[string][]*multipart.FileHeader, keys, values, keyBuf, valueBuf []string) ([]string, []string) {
+	if n := len(files) + len(keys); n > cap(keyBuf) {
+		keyBuf, valueBuf = make([]string, 0, n), make([]string, 0, n)
+	}
+	allKeys := slices.AppendSeq(keyBuf, maps.Keys(files))
 	slices.Sort(allKeys)
-	allValues := make([]string, len(allKeys), cap(allKeys))
+	allValues := append(valueBuf, make([]string, len(allKeys))...)
 	for i, key := range keys {
 		if _, ok := files[key]; !ok {
 			allKeys, allValues = append(allKeys, key), append(allValues, values[i])
@@ -295,19 +337,38 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 	// The state decodeKey carries from key to key is kept in variables of
 	// its own rather than a struct: the compiler would let the stack values
 	// above escape along with the errors a struct holding both returns.
+	// A key known to name no field is passed over unless it is reported:
+	// most of a request's headers are, for a struct that binds a few. A key
+	// without a dot of a length that unknownLengths gives is one, which its
+	// length alone rules out for every other key.
+	var unknown uint64
+	if d.ignoreUnknownKeys {
+		unknown = rootInfo.directIndex.unknownLengths()
+	}
 	if p := src.pairs; p != nil {
 		for _, path := range p.keys[:p.files] {
 			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, valuesOfFileKey(multipartFiles[path]), errs, pending)
 		}
 		// A key whose pairs are not adjacent gathers its values here.
 		var scratch [8]string
-		for i := p.files; i < len(p.keys); i++ {
-			if p.first(i) {
-				errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, p.keys[i], p.group(i, scratch[:0]), errs, pending)
+		keys, values, last, next := p.keys, p.values, p.last, p.next
+		for i := p.files; i < len(keys); i++ {
+			key := keys[i]
+			if last[i] < 0 || unknown&lenBit(len(key)) != 0 && strings.IndexByte(key, '.') < 0 {
+				continue // a pair after its key's first, or a key that names no field
 			}
+			// Most keys have one pair, whose value needs no gathering.
+			vals := values[i : i+1 : i+1]
+			if next[i] != 0 {
+				vals = p.group(i, scratch[:0])
+			}
+			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, key, vals, errs, pending)
 		}
 	} else {
 		for path, values := range src.m {
+			if unknown&lenBit(len(path)) != 0 && strings.IndexByte(path, '.') < 0 {
+				continue
+			}
 			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, values, errs, pending)
 		}
 	}
@@ -336,6 +397,7 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
 	if elems != nil {
 		errs = elems.missing(d.cache, rootInfo, v, errs, &grow)
+		elems.release()
 	}
 	if len(errs) > 0 {
 		return errs
@@ -459,9 +521,14 @@ func setDefault(f *fieldInfo, v reflect.Value, grow *growTracker, floor uintptr)
 		if grow.charge(1, max(uintptr(def.slice.Cap())*f.typ.Elem().Size(), floor)) != nil {
 			return false
 		}
-		fresh := reflect.MakeSlice(f.typ, def.slice.Len(), def.slice.Cap())
-		reflect.Copy(fresh, def.slice)
-		v.Set(fresh)
+		// v is zero, so nil: Grow gives it an array of its own in place,
+		// where MakeSlice would allocate a slice header besides. The
+		// capacity is the tag's, as MakeSlice's would be, not the one the
+		// allocator rounded it to.
+		v.Grow(def.slice.Cap())
+		v.SetLen(def.slice.Len())
+		v.SetCap(def.slice.Cap())
+		reflect.Copy(v, def.slice)
 	case !def.val.IsValid():
 		// A value that does not convert sets nothing.
 	case f.typ.Kind() == reflect.Pointer:
@@ -1825,6 +1892,23 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 	// Get the field walking the struct fields by index. Almost every path is
 	// one hop into a field of v, which needs none of the loop's bookkeeping.
 	if idx := parts[0].soleIndex; idx >= 0 && v.Kind() == reflect.Struct {
+		// A plain scalar field that the value sets is set in place, at its
+		// offset in v, without a reflect.Value of the field and its setter;
+		// see setScalar. An empty value takes the way below, which zeroes,
+		// and so does a field whose default a key may leave zero, which is
+		// recorded there.
+		if f := parts[0].field; f.fastKind != reflect.Invalid && len(parts) == 1 &&
+			len(values) > 0 && values[len(values)-1] != "" && v.CanSet() &&
+			(grow.provided == nil || nested || f.def == nil) {
+			if !setScalar(unsafe.Add(unsafe.Pointer(v.UnsafeAddr()), f.offset), f.fastKind, values[len(values)-1]) {
+				return ConversionError{
+					Key:   path,
+					Type:  f.typ,
+					Index: -1,
+				}
+			}
+			return nil
+		}
 		v = v.Field(idx)
 	} else {
 		var err error
@@ -1889,6 +1973,12 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 		v = v.Elem()
 	}
 
+	// A slice of a builtin kind that nothing else converts decodes straight
+	// into a slice of its own, as the field's metadata says it does.
+	if parts[0].field.nativeSlice && len(parts) == 1 {
+		return d.decodeBuiltinSlice(v, t, path, values, grow)
+	}
+
 	// Slice of structs. Let's go recursive.
 	if len(parts) > 1 {
 		idx := parts[0].index
@@ -1928,13 +2018,21 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 						return errAllocLimit
 					}
 				}
-				value := reflect.MakeSlice(t, n, c)
-				if v.Len() > 0 {
-					// Resize it.
+				if v.Len() == 0 {
+					// Nothing to carry over: v grows in place from nil, into an
+					// array of its own, where MakeSlice would allocate a slice
+					// header besides. A caller's empty slice may have room, so
+					// it is dropped first.
+					v.SetZero()
+					v.Grow(c)
+					v.SetLen(n)
+					v.SetCap(c) // the room charged, as MakeSlice would leave it
+				} else {
+					value := reflect.MakeSlice(t, n, c)
 					reflect.Copy(value, v)
+					v.Set(value)
 				}
-				v.Set(value)
-				grow.grew(was, value.UnsafePointer())
+				grow.grew(was, v.UnsafePointer())
 			}
 			if f.elemDefaults == elemDefaultsByValue {
 				grow.defaulted.grew(was, v.UnsafePointer(), fresh)
@@ -1983,11 +2081,10 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 
 		// Fast path: builtin element kinds without unmarshalers, custom
 		// converters or pointer elements decode straight into a fresh slice,
-		// avoiding one reflect.Value allocation per element. A part naming an
-		// element never gets here (see nativeSlice), so the field's own facts
-		// describe t.
+		// avoiding one reflect.Value allocation per element. A field's own
+		// slice is dispatched there above, from its metadata.
 		if customConv == nil && !m.IsValid && !isPtrElem {
-			return d.decodeBuiltinSlice(v, t, path, values, grow, parts[0].field.nativeSlice)
+			return d.decodeBuiltinSlice(v, t, path, values, grow)
 		}
 
 		if m.IsValid && !isPtrElem {
@@ -2402,10 +2499,11 @@ func growSlice(sl reflect.Value, t reflect.Type, limit int, grow *growTracker) (
 }
 
 // decodeBuiltinSlice decodes values into the slice field v of type t whose
-// elements are builtin-convertible kinds, parsing directly into slice slots
-// instead of boxing every element in a reflect.Value. The slice is built
-// detached and only assigned to v when every value parsed, matching the
-// all-or-nothing behavior of the generic path.
+// elements are of a builtin-convertible kind, parsing directly into a slice of
+// the unnamed type of that kind, which has t's layout whatever t and its
+// elements are named, instead of boxing every element in a reflect.Value. The
+// slice is built detached and only assigned to v when every value parsed,
+// matching the all-or-nothing behavior of the generic path.
 //
 // A value that fails to parse as a whole is retried as a comma-separated
 // list. For non-string kinds a value containing a comma can never parse as a
@@ -2417,7 +2515,7 @@ func growSlice(sl reflect.Value, t reflect.Type, limit int, grow *growTracker) (
 // unfilled, so that the result does not pin the rest. The client chooses that
 // count, so what it reserves counts toward grow before it is allocated, and so
 // does such a copy.
-func (d *Decoder) decodeBuiltinSlice(v reflect.Value, t reflect.Type, path string, values []string, grow *growTracker, native uint8) error {
+func (d *Decoder) decodeBuiltinSlice(v reflect.Value, t reflect.Type, path string, values []string, grow *growTracker) error {
 	elemT := t.Elem()
 	k := elemT.Kind()
 	split := k != reflect.String
@@ -2435,89 +2533,55 @@ func (d *Decoder) decodeBuiltinSlice(v reflect.Value, t reflect.Type, path strin
 		return err
 	}
 
-	// Exact builtin slice types decode without per-element reflect calls;
-	// named slice or element types fall through to the generic path. native,
-	// cached with the field, says which exact type t is, as comparing two
-	// reflect.Types calls into the runtime.
-	switch native {
-	case nativeString:
-		out, err := decodeNativeSlice(d.zeroEmpty, path, values, elemT, n, split, parseNativeString)
+	// The budget and the field stay out of the loops, which measured slower
+	// for every parameter they carried.
+	z := d.zeroEmpty
+	switch k {
+	case reflect.String:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeString)
 		return storeNativeSlice(v, out, err, n, grow)
-	case nativeInt:
-		out, err := decodeNativeSlice(d.zeroEmpty, path, values, elemT, n, split, parseNativeInt)
+	case reflect.Int:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeInt)
 		return storeNativeSlice(v, out, err, n, grow)
-	case nativeInt64:
-		out, err := decodeNativeSlice(d.zeroEmpty, path, values, elemT, n, split, parseNativeInt64)
+	case reflect.Int8:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeInt8)
 		return storeNativeSlice(v, out, err, n, grow)
-	case nativeUint:
-		out, err := decodeNativeSlice(d.zeroEmpty, path, values, elemT, n, split, parseNativeUint)
+	case reflect.Int16:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeInt16)
 		return storeNativeSlice(v, out, err, n, grow)
-	case nativeUint64:
-		out, err := decodeNativeSlice(d.zeroEmpty, path, values, elemT, n, split, parseNativeUint64)
+	case reflect.Int32:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeInt32)
 		return storeNativeSlice(v, out, err, n, grow)
-	case nativeFloat64:
-		out, err := decodeNativeSlice(d.zeroEmpty, path, values, elemT, n, split, parseNativeFloat64)
+	case reflect.Int64:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeInt64)
 		return storeNativeSlice(v, out, err, n, grow)
-	case nativeBool:
-		out, err := decodeNativeSlice(d.zeroEmpty, path, values, elemT, n, split, parseNativeBool)
+	case reflect.Uint:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeUint)
+		return storeNativeSlice(v, out, err, n, grow)
+	case reflect.Uint8:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeUint8)
+		return storeNativeSlice(v, out, err, n, grow)
+	case reflect.Uint16:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeUint16)
+		return storeNativeSlice(v, out, err, n, grow)
+	case reflect.Uint32:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeUint32)
+		return storeNativeSlice(v, out, err, n, grow)
+	case reflect.Uint64:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeUint64)
+		return storeNativeSlice(v, out, err, n, grow)
+	case reflect.Float32:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeFloat32)
+		return storeNativeSlice(v, out, err, n, grow)
+	case reflect.Float64:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeFloat64)
+		return storeNativeSlice(v, out, err, n, grow)
+	case reflect.Bool:
+		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeBool)
 		return storeNativeSlice(v, out, err, n, grow)
 	}
-
-	sl := reflect.MakeSlice(t, n, n)
-	i := 0
-	for key, value := range values {
-		switch {
-		case value == "":
-			if d.zeroEmpty {
-				i++ // slot stays zero
-			}
-		case split && strings.IndexByte(value, ',') != -1:
-			for rest, more := value, true; more; {
-				var item string
-				item, rest, more = utils.CutByte(rest, ',')
-				if item == "" {
-					if d.zeroEmpty {
-						i++ // slot stays zero
-					}
-					continue
-				}
-				if _, ok := setBuiltinKind(sl.Index(i), k, item); !ok {
-					return ConversionError{
-						Key:   path,
-						Type:  elemT,
-						Index: key,
-					}
-				}
-				i++
-			}
-		default:
-			if _, ok := setBuiltinKind(sl.Index(i), k, value); !ok {
-				return ConversionError{
-					Key:   path,
-					Type:  elemT,
-					Index: key,
-				}
-			}
-			i++
-		}
-	}
-	if size := builtinKindSize[k]; i == 0 || i <= n/2 && uintptr(n-i)*size > sliceBudget {
-		// Empty items dropped without ZeroEmpty left at least half the room
-		// the counts reserved, and more than sliceBudget, unfilled: keep a
-		// copy of what was kept, counted as the reservation was, as a
-		// truncation would pin the whole array. A smaller waste is bounded as
-		// a growing slice's is, and not worth an allocation.
-		if err := grow.charge(i, size); err != nil {
-			return err
-		}
-		kept := reflect.MakeSlice(t, i, i)
-		reflect.Copy(kept, sl)
-		sl = kept
-	} else if i < n {
-		sl = sl.Slice(0, i)
-	}
-	v.Set(sl)
-	return nil
+	// No kind without a builtin converter is dispatched here.
+	return converterNotFoundError{Type: elemT}
 }
 
 // builtinKindSize is the size of an element of each kind a builtin converter
@@ -2540,55 +2604,17 @@ var builtinKindSize = [...]uintptr{
 	reflect.String:  unsafe.Sizeof(""),
 }
 
-// Exact (unnamed) builtin slice types eligible for the native decode path.
-var (
-	typSliceString  = reflect.TypeFor[[]string]()
-	typSliceInt     = reflect.TypeFor[[]int]()
-	typSliceInt64   = reflect.TypeFor[[]int64]()
-	typSliceUint    = reflect.TypeFor[[]uint]()
-	typSliceUint64  = reflect.TypeFor[[]uint64]()
-	typSliceFloat64 = reflect.TypeFor[[]float64]()
-	typSliceBool    = reflect.TypeFor[[]bool]()
-)
-
-// The exact builtin slice types, as nativeSliceOf names them for the cache.
-const (
-	nativeNone uint8 = iota
-	nativeString
-	nativeInt
-	nativeInt64
-	nativeUint
-	nativeUint64
-	nativeFloat64
-	nativeBool
-)
-
-// nativeSliceOf returns which exact builtin slice type t is, or nativeNone.
-func nativeSliceOf(t reflect.Type) uint8 {
-	switch t {
-	case typSliceString:
-		return nativeString
-	case typSliceInt:
-		return nativeInt
-	case typSliceInt64:
-		return nativeInt64
-	case typSliceUint:
-		return nativeUint
-	case typSliceUint64:
-		return nativeUint64
-	case typSliceFloat64:
-		return nativeFloat64
-	case typSliceBool:
-		return nativeBool
-	}
-	return nativeNone
+// isNativeSlice reports whether t is a slice whose elements are of a kind
+// with a builtin converter, named or not, which decodeBuiltinSlice decodes
+// into a slice of the unnamed type of that kind: the two share a layout.
+func isNativeSlice(t reflect.Type) bool {
+	return t.Kind() == reflect.Slice && getBuiltinConverter(t.Elem().Kind()) != nil
 }
 
-// decodeNativeSlice mirrors the generic decodeBuiltinSlice loop for a field
-// typed exactly []T, parsing into a native slice it returns only if every value
-// parsed (all-or-nothing), for storeNativeSlice to set. n is the precomputed
-// element upper bound. The budget and the field stay out of this loop, which
-// measured slower for every parameter it carried.
+// decodeNativeSlice decodes values for a slice field whose elements are of
+// T's kind, parsing into a native slice it returns only if every value parsed
+// (all-or-nothing), for storeNativeSlice to set. n is the precomputed element
+// upper bound, and elemT the field's element type, which an error names.
 func decodeNativeSlice[T any](zeroEmpty bool, path string, values []string, elemT reflect.Type, n int, split bool, parse func(string) (T, bool)) ([]T, error) {
 	out := make([]T, 0, n)
 	var zero T
@@ -2634,8 +2660,8 @@ func decodeNativeSlice[T any](zeroEmpty bool, path string, values []string, elem
 }
 
 // storeNativeSlice sets out, what decodeNativeSlice kept of the n elements the
-// counts reserved, on the field v of type []T, unless err says the values did
-// not parse. As in decodeBuiltinSlice, a list that leaves at least half of the
+// counts reserved, on the field v, a slice of T's kind, unless err says the
+// values did not parse. As in decodeBuiltinSlice, a list that leaves at least half of the
 // reservation, and more than sliceBudget, unfilled is set as a copy counted
 // toward grow rather than as a truncation, which would pin the whole array; so
 // is an empty one, which stays non-nil and holds no array.
@@ -2651,12 +2677,14 @@ func storeNativeSlice[T any](v reflect.Value, out []T, err error, n int, grow *g
 		copy(kept, out)
 		out = kept
 	}
-	// v's type is exactly []T here (the dispatch switch guarantees it), and v
-	// is settable (decode returns before reaching here for a field it cannot
-	// set), so assign through a typed pointer to it: no reflect.ValueOf
-	// escape and no Set assignability checks. The pointer comes from
-	// UnsafeAddr rather than Addr().Interface(), which resolved the pointer
-	// type on every call and measured a fifth of the whole assignment's cost.
+	// v's type is []T, or a slice type of the same layout: a named slice
+	// type, or one of a named type of T's kind (the dispatch switch
+	// guarantees it). v is settable (decode returns before reaching here for
+	// a field it cannot set), so assign through a typed pointer to it: no
+	// reflect.ValueOf escape and no Set assignability checks. The pointer
+	// comes from UnsafeAddr rather than Addr().Interface(), which resolved the
+	// pointer type on every call and measured a fifth of the whole
+	// assignment's cost.
 	*(*[]T)(unsafe.Pointer(v.UnsafeAddr())) = out
 	return nil
 }

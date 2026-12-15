@@ -13,7 +13,8 @@ var errValuesLength = errors.New("schema: keys and values differ in length")
 
 const (
 	// maxInlinePairs is how many pairs DecodeValues groups in arrays on its
-	// own stack; more are grouped in slices allocated for the call.
+	// own stack; more are grouped in an array of indexPool, or past
+	// maxPooledPairs in one allocated for the call.
 	maxInlinePairs = 32
 	// maxScanPairs is how many pairs are grouped by comparing each key with
 	// the keys before it rather than through a hash table, which for so few

@@ -381,6 +381,121 @@ func TestDecodeValuesDoesNotAllocate(t *testing.T) { //nolint:paralleltest // te
 	}
 }
 
+// Keys that name no field are passed over by their length before they are
+// parsed: what decodes, and which unknown keys are reported, stays as it was,
+// for keys of any length, in any case, with or without a dot, and for keys as
+// long as a field's alias give or take a multiple of 64.
+func TestDecodeValuesUnknownKeys(t *testing.T) {
+	t.Parallel()
+
+	type inner struct {
+		Leaf string `schema:"leaf"`
+	}
+	type target struct {
+		Agent string   `schema:"User-Agent"`
+		Tags  []string `schema:"x-tags"`
+		Long  string   `schema:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"` // 69 bytes
+		In    inner    `schema:"in"`
+		Items []inner  `schema:"items"`
+	}
+	keys := []string{
+		"Host", "user-agent", "Accept", "X-TAGS", "Cookie", "x-tags", "in.leaf", "in.none", "items.0.leaf",
+		"items.0.none", "a.b", strings.Repeat("b", 69), strings.Repeat("A", 69), strings.Repeat("c", 5), // 69 = 5+64
+		"Sec-Fetch-Mode", "",
+	}
+	values := []string{"h", "ua", "*/*", "t1", "c", "t2", "l", "n", "e", "n", "x", "b", "long", "c", "m", "empty"}
+	// Of the keys that differ in case, the later one decodes last.
+	want := target{Agent: "ua", Tags: []string{"t2"}, Long: "long", In: inner{Leaf: "l"}, Items: []inner{{Leaf: "e"}}}
+	unknown := []string{"Host", "Accept", "Cookie", "in.none", "items.0.none", "a.b", strings.Repeat("b", 69), "ccccc", "Sec-Fetch-Mode", ""}
+
+	d := NewDecoder()
+	d.IgnoreUnknownKeys(true)
+	m := make(map[string][]string)
+	for i, key := range keys {
+		m[key] = append(m[key], values[i])
+	}
+	var got target
+	if err := d.DecodeValues(&got, keys, values); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+
+	d = NewDecoder()
+	for name, decode := range map[string]func(*target) error{
+		"values": func(dst *target) error { return d.DecodeValues(dst, keys, values) },
+		"map":    func(dst *target) error { return d.Decode(dst, m) },
+	} {
+		var dst target
+		err := decode(&dst)
+		var multi MultiError
+		if !errors.As(err, &multi) || len(multi) != len(unknown) {
+			t.Fatalf("%s: got %v, want %d unknown keys", name, err, len(unknown))
+		}
+		for _, key := range unknown {
+			if _, ok := multi[key].(UnknownKeyError); !ok {
+				t.Fatalf("%s: %q not reported unknown: %v", name, key, err)
+			}
+		}
+	}
+}
+
+// Pairs past maxInlinePairs are indexed in a pooled array, or one of their
+// own past maxPooledPairs: each call groups its own pairs, whatever a call
+// before it left in the array, and decodes them without allocating.
+func TestDecodeValuesManyPairs(t *testing.T) {
+	t.Parallel()
+
+	type target struct {
+		A []string `schema:"a"`
+		B []string `schema:"b"`
+		C string   `schema:"c"`
+	}
+	for _, n := range []int{maxInlinePairs + 1, 100, maxPooledPairs, maxPooledPairs + 1, 3 * maxPooledPairs} {
+		for round := range 3 {
+			var keys, values []string
+			var want target
+			for i := range n {
+				v := strconv.Itoa(round*n + i)
+				switch i % 3 {
+				case 0:
+					keys, want.A = append(keys, "a"), append(want.A, v)
+				case 1:
+					keys, want.B = append(keys, "b"), append(want.B, v)
+				default:
+					keys, want.C = append(keys, "c"), v
+				}
+				values = append(values, v)
+			}
+			var got target
+			if err := NewDecoder().DecodeValues(&got, keys, values); err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("%d pairs, round %d: got %v, %v", n, round, got, err)
+			}
+		}
+	}
+}
+
+// Indexing pairs past maxInlinePairs, up to maxPooledPairs, allocates nothing.
+func TestDecodeValuesManyPairsDoNotAllocate(t *testing.T) { //nolint:paralleltest // testing.AllocsPerRun panics in a parallel test
+	type target struct {
+		N int    `schema:"n"`
+		S string `schema:"s"`
+	}
+	keys, values := []string{"n", "s"}, []string{"1", "x"}
+	for i := len(keys); i < maxPooledPairs; i++ {
+		keys, values = append(keys, "u"+strconv.Itoa(i)), append(values, "y")
+	}
+	d := NewDecoder()
+	d.IgnoreUnknownKeys(true)
+	var s target
+	if err := d.DecodeValues(&s, keys, values); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = d.DecodeValues(&s, keys, values) //nolint:errcheck // checked above
+	}); allocs != 0 {
+		t.Fatalf("DecodeValues allocated %v times per run for %d pairs", allocs, len(keys))
+	}
+}
+
 // requireMissing requires err to report exactly the required keys missing.
 func requireMissing(t *testing.T, err error, missing ...string) {
 	t.Helper()
@@ -488,6 +603,28 @@ func TestDecodeValuesFilesManyPairs(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got.Avatar != file || got.Name != "tom" || len(got.Tags) != maxScanPairs {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// Files and pairs past what DecodeValues lays out on its stack for them.
+func TestDecodeValuesFilesPastInlinePairs(t *testing.T) {
+	t.Parallel()
+
+	type target struct {
+		Avatar *multipart.FileHeader `schema:"avatar"`
+		Tags   []string              `schema:"tags"`
+	}
+	file := &multipart.FileHeader{Filename: "a.png"}
+	var keys, values []string
+	for i := range maxInlineFilePairs + 1 {
+		keys, values = append(keys, "tags"), append(values, strconv.Itoa(i))
+	}
+	var got target
+	if err := NewDecoder().DecodeValues(&got, keys, values, map[string][]*multipart.FileHeader{"avatar": {file}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Avatar != file || !reflect.DeepEqual(got.Tags, values) {
 		t.Fatalf("got %+v", got)
 	}
 }

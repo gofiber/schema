@@ -3085,6 +3085,64 @@ func TestSliceGrowthDoesNotExtendCallerCapacity(t *testing.T) {
 	}
 }
 
+// An empty slice the caller supplied is grown into an array of the call's
+// own, however much room the caller's has: another of their slices may use it.
+func TestSliceGrowthFromEmptyCallerSlice(t *testing.T) {
+	t.Parallel()
+
+	type item struct {
+		V string `schema:"v"`
+	}
+	type cart struct {
+		Items []item `schema:"items"`
+	}
+	backing := []item{{V: "alias"}, {V: "alias"}, {V: "alias"}, {V: "alias"}}
+	c := cart{Items: backing[:0]}
+	if err := NewDecoder().DecodeValues(&c, []string{"items.1.v", "items.0.v"}, []string{"b", "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(c.Items, []item{{V: "a"}, {V: "b"}}) {
+		t.Fatalf("got %+v", c.Items)
+	}
+	for i, got := range backing {
+		if got.V != "alias" {
+			t.Fatalf("caller's element %d overwritten: %q", i, got.V)
+		}
+	}
+}
+
+// A slice grows to the capacity the budget counts, whatever size the
+// allocator rounds its array to: a field of the destination to twice the
+// index plus one from its first growth, another slice to the index plus one,
+// and a slice default to the number of values in its tag.
+func TestSliceGrowthCapacity(t *testing.T) {
+	t.Parallel()
+
+	type one struct {
+		N int `schema:"n"`
+	}
+	var s struct {
+		Items []one    `schema:"items"`
+		Tags  []string `schema:"tags,default:a|b|c|d|e"`
+		Nums  []int8   `schema:"nums,default:1|2|3"`
+		Rows  []struct {
+			Items []one `schema:"items"`
+		} `schema:"rows"`
+	}
+	if err := NewDecoder().DecodeValues(&s, []string{"items.4.n", "rows.0.items.4.n"}, []string{"1", "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Items) != 5 || cap(s.Items) != 10 || len(s.Rows) != 1 || cap(s.Rows) != 2 {
+		t.Fatalf("items: len %d cap %d; rows: len %d cap %d", len(s.Items), cap(s.Items), len(s.Rows), cap(s.Rows))
+	}
+	if items := s.Rows[0].Items; len(items) != 5 || cap(items) != 5 {
+		t.Fatalf("nested items: len %d cap %d", len(items), cap(items))
+	}
+	if len(s.Tags) != 5 || cap(s.Tags) != 5 || len(s.Nums) != 3 || cap(s.Nums) != 3 {
+		t.Fatalf("defaults: tags len %d cap %d, nums len %d cap %d", len(s.Tags), cap(s.Tags), len(s.Nums), cap(s.Nums))
+	}
+}
+
 // The same struct type at two places in a tree means two different slices;
 // growing one must never be mistaken for growing the other.
 func TestSliceGrowthKeepsSiblingSlicesApart(t *testing.T) {
