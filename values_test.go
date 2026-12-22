@@ -12,10 +12,10 @@ import (
 	"time"
 )
 
-// valuesTarget exercises every way a key reaches a field: scalars and their
-// pointers, slices built from repeated keys and from commas, nested and
-// embedded structs, slices of structs addressed by index, TextUnmarshaler
-// and custom-converter types, required keys and defaults.
+// valuesTarget exercises every way a key reaches a field. It has scalars and
+// their pointers, slices built from repeated keys and from commas, nested and
+// embedded structs, slices of structs addressed by index, TextUnmarshaler and
+// custom-converter types, required keys and defaults.
 type valuesTarget struct {
 	Embedded
 	Time    time.Time      `schema:"time"`
@@ -91,9 +91,9 @@ func requireSameErrors(t *testing.T, want, got error, context string) {
 	}
 }
 
-// TestDecodeValuesMatchesDecode is the differential guard for DecodeValues:
-// across generated pairs, repeated keys adjacent and apart, empty values,
-// unknown and malformed keys, and every decoder option, it must decode what
+// TestDecodeValuesMatchesDecode compares DecodeValues with Decode. It generates
+// pairs with repeated keys, adjacent and apart, empty values, and unknown and
+// malformed keys, and tries every decoder option. DecodeValues must decode what
 // Decode decodes from the map the same pairs make, and report the same errors.
 func TestDecodeValuesMatchesDecode(t *testing.T) {
 	t.Parallel()
@@ -167,9 +167,9 @@ func pairsString(keys, values []string) string {
 	return b.String()
 }
 
-// TestDecodeValuesGroupsKeys pins how pairs of one key become its values:
-// in the order given, whether the pairs are adjacent or not, past the pairs
-// grouped on the stack, and with the key found again when required keys and
+// TestDecodeValuesGroupsKeys pins how pairs of one key become its values. They
+// keep the order given, whether the pairs are adjacent or not, and past the
+// pairs grouped on the stack. The key is found again when required keys and
 // defaults look it up.
 func TestDecodeValuesGroupsKeys(t *testing.T) {
 	t.Parallel()
@@ -228,11 +228,11 @@ func TestDecodeValuesGroupsKeys(t *testing.T) {
 	}
 }
 
-// A nested field's default applies only while no key under its struct's
-// prefix provides the field, which the check looks up with the prefix and
-// the field's name assembled in a buffer: among a few pairs by comparing
-// keys, among more through the hash table. A key given with an empty value
-// leaves its field zero but still counts as provided, as it does for Decode.
+// A nested field's default applies only while no key under its struct's prefix
+// provides the field. The check looks that up with the prefix and the field's
+// name assembled in a buffer, by comparing keys among a few pairs and through
+// the hash table among more. A key given with an empty value leaves its field
+// zero but still counts as provided, as it does for Decode.
 func TestDecodeValuesNestedDefaults(t *testing.T) {
 	t.Parallel()
 
@@ -263,8 +263,8 @@ func TestDecodeValuesNestedDefaults(t *testing.T) {
 	}
 }
 
-// caseVariants returns every spelling of word, which must be lowercase
-// letters, in upper and lower case: 1<<len(word) keys naming one field.
+// caseVariants returns every spelling of word, which must be lowercase letters,
+// in upper and lower case. That makes 1<<len(word) keys naming one field.
 func caseVariants(word string) []string {
 	keys := make([]string, 1<<len(word))
 	for i := range keys {
@@ -279,12 +279,12 @@ func caseVariants(word string) []string {
 	return keys
 }
 
-// The pairs' keys are the request's, so the table grouping them must not
-// let chosen keys pile onto one slot. Keys that differ only in case group
-// apart, and a case-folding hash sent them all to the same slot: each
-// insert then probed past every key before it, quadratic in their number.
-// Built from every case variant of one key, the table keeps every key close
-// to its home slot.
+// The pairs' keys are the request's, so the table grouping them must not let
+// chosen keys pile onto one slot. Keys that differ only in case group apart,
+// and a case-folding hash sent them all to the same slot. Each insert then
+// probed past every key before it, which is quadratic in their number. Built
+// from every case variant of one key, the table keeps every key close to its
+// home slot.
 func TestPairIndexSpreadsCaseVariants(t *testing.T) {
 	t.Parallel()
 
@@ -316,9 +316,9 @@ func TestPairIndexSpreadsCaseVariants(t *testing.T) {
 	}
 }
 
-// Every case variant of a key names the same field. Each is a key of its
-// own, and DecodeValues decodes keys in the order they first appear, so the
-// last variant sets the field.
+// Every case variant of a key names the same field, and each is a key of its
+// own. DecodeValues decodes keys in the order they first appear, so the last
+// variant sets the field.
 func TestDecodeValuesCaseVariants(t *testing.T) {
 	t.Parallel()
 
@@ -358,7 +358,7 @@ func TestDecodeValuesRejectsMismatchedInput(t *testing.T) {
 }
 
 // TestDecodeValuesDoesNotAllocate pins that grouping the pairs costs no
-// allocation: a struct of scalars decodes without any.
+// allocation. A struct of scalars decodes without any.
 func TestDecodeValuesDoesNotAllocate(t *testing.T) { //nolint:paralleltest // testing.AllocsPerRun panics in a parallel test
 	type target struct {
 		A string  `schema:"a"`
@@ -382,9 +382,9 @@ func TestDecodeValuesDoesNotAllocate(t *testing.T) { //nolint:paralleltest // te
 }
 
 // Keys that name no field are passed over by their length before they are
-// parsed: what decodes, and which unknown keys are reported, stays as it was,
-// for keys of any length, in any case, with or without a dot, and for keys as
-// long as a field's alias give or take a multiple of 64.
+// parsed. What decodes, and which unknown keys are reported, must stay as it
+// was. The keys here are of any length and case, with and without a dot, and
+// some are as long as a field's alias give or take a multiple of 64.
 func TestDecodeValuesUnknownKeys(t *testing.T) {
 	t.Parallel()
 
@@ -438,8 +438,8 @@ func TestDecodeValuesUnknownKeys(t *testing.T) {
 	}
 }
 
-// Pairs past maxInlinePairs are indexed in a pooled array, or one of their
-// own past maxPooledPairs: each call groups its own pairs, whatever a call
+// Pairs past maxInlinePairs are indexed in a pooled array, or in one of their
+// own past maxPooledPairs. Each call groups its own pairs, whatever a call
 // before it left in the array, and decodes them without allocating.
 func TestDecodeValuesManyPairs(t *testing.T) {
 	t.Parallel()
@@ -510,7 +510,7 @@ func requireMissing(t *testing.T, err error, missing ...string) {
 	}
 }
 
-// Files decode in the same pass as the pairs: a file fills a required file
+// Files decode in the same pass as the pairs. A file fills a required file
 // field, and the defaults and required checks see both.
 func TestDecodeValuesFiles(t *testing.T) {
 	t.Parallel()
@@ -550,7 +550,7 @@ func TestDecodeValuesFiles(t *testing.T) {
 }
 
 // files is a map, so its keys decode in sorted order, each as Decode decodes
-// it: of the keys that name one file field the last wins, also for a slice.
+// it. Of the keys that name one file field the last wins, for a slice as well.
 func TestDecodeValuesFileKeysOrder(t *testing.T) {
 	t.Parallel()
 
@@ -750,10 +750,10 @@ func BenchmarkDecodeValues(b *testing.B) {
 	})
 }
 
-// TestDecodeStackStateDoesNotAllocate pins that what a decode keeps from key
-// to key, the required-key bitset and the slice growth tracker, stays on the
-// stack for both Decode and DecodeValues: a struct with required keys and an
-// indexed slice that needs no growing decodes without allocating.
+// TestDecodeStackStateDoesNotAllocate pins that what a decode keeps from key to
+// key stays on the stack, for both Decode and DecodeValues. That state is the
+// required-key bitset and the slice growth tracker. A struct with required keys
+// and an indexed slice that needs no growing decodes without allocating.
 func TestDecodeStackStateDoesNotAllocate(t *testing.T) { //nolint:paralleltest // testing.AllocsPerRun panics in a parallel test
 	type item struct {
 		A string `schema:"a"`

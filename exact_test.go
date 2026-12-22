@@ -29,7 +29,7 @@ func pairsMap(keys, values []string) map[string][]string {
 }
 
 // With ExactNames a tagged field matches its tags as written, joined by dots,
-// with plain-digit indexes; a promoted field matches only its own name; an
+// with plain-digit indexes. A promoted field matches only its own name. An
 // untagged field still matches its Go name in any case.
 func TestExactNames(t *testing.T) {
 	t.Parallel()
@@ -103,7 +103,7 @@ func TestExactNames(t *testing.T) {
 	}
 }
 
-// A key in another spelling names no field: it is an unknown key, fills no
+// A key in another spelling names no field. It is an unknown key, fills no
 // required field, and leaves a default in place.
 func TestExactNamesOtherSpellingsAreUnknown(t *testing.T) {
 	t.Parallel()
@@ -165,8 +165,8 @@ func TestExactNamesRefusedKeysSettleNothing(t *testing.T) {
 	}
 }
 
-// Both modes on one type and one decoder: a path one mode resolved and cached
-// must not answer the other.
+// Both modes on one type and one decoder. A path that one mode resolved and
+// cached must not answer the other.
 func TestExactNamesSharesNoPaths(t *testing.T) {
 	t.Parallel()
 
@@ -319,8 +319,8 @@ func TestExactNamesDefaultOfAnotherField(t *testing.T) {
 	}
 }
 
-// A field ExactNames reaches by no key, a promoted one shadowed at the root,
-// still gets the defaults of the struct its pointer holds.
+// A promoted field that is shadowed at the root is reached by no key under
+// ExactNames. It still gets the defaults of the struct its pointer holds.
 func TestExactNamesDefaultsBehindAShadowedPointer(t *testing.T) {
 	t.Parallel()
 
@@ -346,7 +346,7 @@ func TestExactNamesDefaultsBehindAShadowedPointer(t *testing.T) {
 }
 
 // A key in another case below an embedded pointer is unknown and fills no
-// required field, also where no precomputed path reaches.
+// required field, even where no precomputed path reaches.
 func TestExactNamesOtherSpellingBelowAPointer(t *testing.T) {
 	t.Parallel()
 
@@ -368,8 +368,9 @@ func TestExactNamesOtherSpellingBelowAPointer(t *testing.T) {
 	requireMissing(t, d.DecodeValues(&form{}, []string{"Host.__host-token"}, []string{"x"}), "Host.__Host-token")
 }
 
-// A key fills only the required field it names, not a twin whose tag differs
-// only in case, also below a struct, and an empty one zeroes only its own.
+// A key fills only the required field it names, and not a twin whose tag
+// differs only in case. This holds below a struct too, and an empty key zeroes
+// only its own field.
 func TestExactNamesRequiredTwin(t *testing.T) {
 	t.Parallel()
 
@@ -407,9 +408,9 @@ func TestExactNamesRequiredTwin(t *testing.T) {
 	}
 }
 
-// A key that reaches another field fills no required field and keeps no
-// default away, also through the name of an embedded struct a field shadows
-// or the Go name of an untagged field a tag takes.
+// A key that reaches another field fills no required field and keeps no default
+// away. That includes a key through the name of an embedded struct that a field
+// shadows, and one through the Go name of an untagged field that a tag takes.
 func TestExactNamesRequiredOfAnotherField(t *testing.T) {
 	t.Parallel()
 
@@ -472,9 +473,9 @@ func TestExactNamesRequiredOfAnotherField(t *testing.T) {
 	}
 }
 
-// A required field no key reaches, with ExactNames or without, stays required
-// and is reported missing: one promoted from an embedded struct but shadowed,
-// and the second of two fields with one tag.
+// A required field that no key reaches, with ExactNames or without, stays
+// required and is reported missing. One case is a field promoted from an
+// embedded struct but shadowed, another the second of two fields with one tag.
 func TestExactNamesShadowedRequiredStaysRequired(t *testing.T) {
 	t.Parallel()
 
@@ -531,8 +532,8 @@ func TestExactNamesFieldNoKeyReaches(t *testing.T) {
 	}
 }
 
-// A key in another case below a required field without a name in its tag,
-// which takes any case, fills it.
+// A required field without a name in its tag takes any case, so a key in
+// another case below it fills it.
 func TestExactNamesRequiredUntaggedParent(t *testing.T) {
 	t.Parallel()
 
@@ -563,9 +564,9 @@ func TestExactNamesRequiredUntaggedParent(t *testing.T) {
 	}
 }
 
-// Such a key fills the field also when the cached path it is compared with
-// holds another build of a type's metadata than the cache serves, which first
-// calls racing to build the type leave behind.
+// A key in another case below an untagged required field fills it even when the
+// cached path it is compared with holds another build of a type's metadata than
+// the cache serves.
 func TestExactNamesRequiredWithTwoBuildsOfOneType(t *testing.T) {
 	t.Parallel()
 
@@ -603,9 +604,9 @@ func TestExactNamesRequiredWithTwoBuildsOfOneType(t *testing.T) {
 	}
 }
 
-// Such a key fills the field whichever of a decoder's first calls built the
-// metadata of the element's type: calls racing to build it get one build, the
-// one the paths they cache hold.
+// A key in another case below an untagged required field fills it whichever of
+// a decoder's first calls built the metadata of the element's type. Calls
+// racing to build it all get one build, the one that the paths they cache hold.
 func TestExactNamesRequiredAfterRacingFirstDecodes(t *testing.T) {
 	type Item struct {
 		Name string `schema:"name"`
@@ -635,8 +636,8 @@ func TestExactNamesRequiredAfterRacingFirstDecodes(t *testing.T) {
 	}
 }
 
-// The direct paths are capped, so twins are found from the fields, not from
-// the paths that made it under the cap.
+// The direct paths are capped, so twins must be found from the fields and not
+// from the paths that made it under the cap.
 func TestExactNamesTwinsPastTheDirectPathCap(t *testing.T) {
 	t.Parallel()
 
@@ -686,8 +687,8 @@ func TestExactNamesLongTagInAnotherCase(t *testing.T) {
 	}
 }
 
-// Under ExactNames a Go name still matches in any case, but a key spelled as
-// another field's name, a Go name or a tag, names that one.
+// Under ExactNames a Go name still matches in any case. But a key spelled as
+// another field's name, whether a Go name or a tag, names that field.
 func TestExactNamesUntaggedTwins(t *testing.T) {
 	t.Parallel()
 
@@ -719,7 +720,8 @@ func TestExactNamesUntaggedTwins(t *testing.T) {
 	}
 }
 
-// A Go name that tags leave only other spellings is provided by those.
+// Tags can take the exact spelling of a Go name and leave it only others. Those
+// others then provide the field.
 func TestExactNamesRequiredBesideTagsSpelledAsItIs(t *testing.T) {
 	t.Parallel()
 

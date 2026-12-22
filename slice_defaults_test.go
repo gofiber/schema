@@ -67,12 +67,14 @@ func requireDefaulted(t *testing.T, name string, l *elemLine) {
 
 // An element of a slice of structs that the decoder makes and a key names takes
 // its defaults, and has its embedded pointers allocated, as a struct held by
-// value does: one a key names directly or on the way to another, one behind a
-// pointer element, one of a slice behind a pointer, of a slice in an element,
-// and of a slice promoted from an embedded struct. An element that no key
-// names, one an index above leaves in between, stays zero, a nil pointer
-// element stays nil, no struct in an array is touched, and a value a key
-// sends, zero included and in any spelling, takes the default's place.
+// value does. A key can name the element directly or on the way to another. The
+// element can be behind a pointer element, or in a slice that is itself behind
+// a pointer, in an element, or promoted from an embedded struct.
+//
+// An element that no key names, such as one a higher index leaves in between,
+// stays zero. A nil pointer element stays nil, and no struct in an array is
+// touched. A value that a key sends, zero included and in any spelling, takes
+// the default's place.
 func TestDefaultsInSliceElements(t *testing.T) {
 	t.Parallel()
 	keys := []string{
@@ -142,12 +144,13 @@ func TestDefaultsInSliceElementsAlone(t *testing.T) {
 	}
 }
 
-// An element a key names takes the default under the keys that leave a struct
-// held by value with it, and keeps what the keys send under the others,
-// whichever spelling and entry point. Only an empty value without ZeroEmpty
-// differs: it sets nothing, so the destination keeps the zero the key leaves,
-// as a key that names it holds the default back, while an element keeps the
-// default it took when first named.
+// An element that a key names ends up with the default wherever the same keys
+// leave a struct held by value with it, and otherwise with what the keys send,
+// whichever the spelling and entry point.
+//
+// Only an empty value without ZeroEmpty differs. It sets nothing. The
+// destination then keeps the zero, as a key that names it holds the default
+// back, while an element keeps the default it took when first named.
 func TestDefaultsInSliceElementsMatchDestination(t *testing.T) {
 	t.Parallel()
 	type named struct {
@@ -214,10 +217,10 @@ func TestDefaultsInSliceElementsMatchDestination(t *testing.T) {
 	}
 }
 
-// An element takes its defaults once, when a key first names it, so a zero a
-// key sends stays in any key order: also after its slice grew into another
-// array, or the slice holding it did. The elements no key names stay zero, and
-// the caller's keep what they hold.
+// An element takes its defaults once, when a key first names it, so a zero that
+// a key sends stays in any key order. That holds also after its slice, or the
+// slice holding it, grew into another array. The elements no key names stay
+// zero, and the caller's keep what they hold.
 func TestDefaultsInSliceElementsOnceWhenNamed(t *testing.T) {
 	t.Parallel()
 	type item struct {
@@ -263,7 +266,7 @@ func TestDefaultsInSliceElementsOnceWhenNamed(t *testing.T) {
 	}
 }
 
-// Only the elements the decoder makes take defaults: those the caller's slice
+// Only the elements the decoder makes take defaults. Those the caller's slice
 // held before keep what they hold, zeros included.
 func TestDefaultsInSliceElementsLeaveCallersElements(t *testing.T) {
 	t.Parallel()
@@ -307,9 +310,9 @@ func TestDefaultsInSliceElementsDecodedWhole(t *testing.T) {
 	}
 }
 
-// A slice's record is charged before it first grows, so a growth that takes
-// the rest of the budget does not leave the record, and the key, refused in
-// one order of the keys only.
+// A slice's record is charged before the slice first grows. Otherwise a growth
+// that takes the rest of the budget would leave none for the record, and the
+// key would be refused in only one order of the keys.
 func TestDefaultsInSliceElementsRecordBeforeGrowth(t *testing.T) {
 	t.Parallel()
 	type wide struct {
@@ -333,9 +336,9 @@ func TestDefaultsInSliceElementsRecordBeforeGrowth(t *testing.T) {
 }
 
 // Setting an element's defaults counts toward the budget where it allocates,
-// the slice or pointer a default sets and the value behind an embedded pointer,
-// and a key it has no room for is refused. Scalar defaults allocate nothing, so
-// any number of named elements takes them.
+// which is for the slice or pointer a default sets and for the value behind an
+// embedded pointer. A key the budget has no room for is refused. Scalar
+// defaults allocate nothing, so any number of named elements takes them.
 func TestDefaultsInSliceElementsCountTowardBudget(t *testing.T) {
 	t.Parallel()
 	type scalars struct {
@@ -417,11 +420,11 @@ type runMoney struct {
 	Amount   float64 `schema:"amount,default:9.5"`
 }
 
-// runLine has a default of every kind an element takes: scalars, one that is
-// the zero value, one in a struct held by value, some behind an embedded
-// pointer and behind another in it, a pointer and a slice, and beside them one
-// whose value does not convert and one in a field that cannot be set, which
-// both set nothing.
+// runLine has a default of every kind an element takes. Some are scalars, one
+// of them the zero value. One is in a struct held by value, and some lie behind
+// an embedded pointer and behind another in it. One is a pointer and one a
+// slice. Two more set nothing: one whose value does not convert, and one in a
+// field that cannot be set.
 type runLine struct {
 	*RunAudit
 	Unit   *string  `schema:"unit,default:pc"`
@@ -436,10 +439,10 @@ type runLine struct {
 }
 
 // The defaults that allocate nothing are copied into an element as a key names
-// it, and the others are each element's own. Whichever way an element is made,
-// at a low index, past a thousand that stay zero, or behind a pointer, it holds
-// what a struct held by value does, and shares no pointer or slice with
-// another.
+// it, and the others are each element's own. An element can be made at a low
+// index, past a thousand that stay zero, or behind a pointer. However it is
+// made, it holds what a struct held by value does, and shares no pointer or
+// slice with another.
 func TestDefaultsInSliceElementsAreTheirOwn(t *testing.T) {
 	t.Parallel()
 	type order struct {
@@ -495,9 +498,10 @@ func TestDefaultsInSliceElementsAreTheirOwn(t *testing.T) {
 	}
 }
 
-// An element allocates every pointer the walk would in a struct held by value,
-// also one that is no embedded pointer of the plan's but lies on the way to a
-// default, as the one in an embedded struct that has a default option itself.
+// An element allocates every pointer the walk would in a struct held by value.
+// That includes one that is no embedded pointer of the plan's but lies on the
+// way to a default, such as the one in an embedded struct that has a default
+// option itself.
 func TestDefaultsInSliceElementsAllocateOnTheWay(t *testing.T) {
 	t.Parallel()
 	type outer struct {
@@ -534,8 +538,8 @@ func TestDefaultsInSliceElementsAllocateOnTheWay(t *testing.T) {
 }
 
 // An allocation that the defaults make in a new element counts as at least
-// elemAllocFloor toward the budget: an allocation of a byte costs far more than
-// a byte does.
+// elemAllocFloor toward the budget, because allocating a byte costs far more
+// than a byte.
 func TestDefaultsInSliceElementsCountAllocationsAtLeast(t *testing.T) {
 	t.Parallel()
 	type tiny struct {
@@ -571,8 +575,9 @@ func TestDefaultsInSliceElementsCountAllocationsAtLeast(t *testing.T) {
 }
 
 // rowsKey is the i-th key of a form that names every element of rows.N.items
-// once, below the field name, the highest index of a row first: so each row's
-// array is made once, and what the keys allocate is what their elements do.
+// once, below the field name. The highest index of a row comes first, so each
+// row's array is made once, and what the keys allocate is what their elements
+// do.
 func rowsKey(i int, name string) string {
 	row, idx := i/(maxParserIndex+1), maxParserIndex-i%(maxParserIndex+1)
 	return "rows." + strconv.Itoa(row) + ".items." + strconv.Itoa(idx) + "." + name
@@ -608,7 +613,7 @@ func BenchmarkSliceGapDefaultsDecode(b *testing.B) {
 }
 
 // A new element behind a pointer is allocated for its defaults, which counts
-// toward the budget: with no room left for it the key is refused and the
+// toward the budget. With no room left for it the key is refused and the
 // element stays nil, in a slice that the key grows as in one that the caller
 // made.
 func TestDefaultsInSliceElementsBehindPointersCountTowardBudget(t *testing.T) {
@@ -641,9 +646,9 @@ func TestDefaultsInSliceElementsBehindPointersCountTowardBudget(t *testing.T) {
 	}
 }
 
-// A default of a named float type is set wherever its field lies: in the
-// destination, in a new element, behind an embedded pointer and behind a
-// pointer of its own.
+// A default of a named float type is set wherever its field lies, in the
+// destination, in a new element, behind an embedded pointer or behind a pointer
+// of its own.
 func TestDefaultsOfNamedFloats(t *testing.T) {
 	t.Parallel()
 	type Ratio float32

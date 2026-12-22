@@ -476,7 +476,7 @@ type (
 	DeepL10 struct{ DeepL9 }
 )
 
-// Spellings double per embedding level, and each of them keeps a provided zero.
+// Spellings double per embedding level. Each of them keeps a provided zero.
 func TestDefaultsThroughDeepEmbeddingChain(t *testing.T) {
 	t.Parallel()
 
@@ -550,8 +550,8 @@ func TestDefaultsBehindPromotedPointerWithReembedding(t *testing.T) {
 }
 
 // A struct behind a named pointer is reached whichever of the embedded structs
-// above the pointer the key names, and a zero sent under any of those
-// spellings is kept, as the decoder is the one to say which field a key names.
+// above the pointer the key names. A zero sent under any of those spellings is
+// kept, because the decoder is the one to say which field a key names.
 func TestDefaultsBehindPointerRespectEverySpellingAbove(t *testing.T) {
 	t.Parallel()
 
@@ -628,7 +628,7 @@ func TestDefaultsBehindPointerRespectEverySpellingAbove(t *testing.T) {
 }
 
 // The decoder matches a key to a field in any case, so a zero sent in another
-// case is kept as one sent in the declared case is, and so is an empty value
+// case is kept just as one sent in the declared case is. So is an empty value
 // that ZeroEmpty turns into a zero.
 func TestDefaultsKeepProvidedZeroInAnotherCase(t *testing.T) {
 	t.Parallel()
@@ -671,8 +671,8 @@ type providedNode struct {
 	Next *providedNode `schema:"next"`
 }
 
-// More zeros than the record of them holds inline are kept as well, and the
-// fields beside them that no key names still take their defaults.
+// More zeros than their record holds inline are kept as well. The fields beside
+// them that no key names still take their defaults.
 func TestDefaultsKeepManyProvidedZeros(t *testing.T) {
 	t.Parallel()
 
@@ -716,9 +716,8 @@ func TestDefaultsKeepManyProvidedZeros(t *testing.T) {
 	check(t, &fromPairs)
 }
 
-// Naming the fields that have a default costs a call no allocation, whether
-// the keys send zeros or not, and neither does the walk that then looks at
-// them.
+// Naming the fields that have a default costs a call no allocation, whether the
+// keys send zeros or not. Neither does the walk that then looks at them.
 func TestDefaultsOfProvidedFieldsDoNotAllocate(t *testing.T) { //nolint:paralleltest // testing.AllocsPerRun panics in a parallel test
 	type S struct {
 		A int    `schema:"a,default:1"`
@@ -777,10 +776,10 @@ type wholeStamp struct {
 }
 
 // A struct that a converter or encoding.TextUnmarshaler decodes as a whole
-// takes the defaults of its fields as any other struct does. No key names
-// such a field, so one left zero is defaulted whether the struct's own key
-// was sent or not, and the nil embedded pointers in the struct are allocated,
-// so that the fields promoted through them can be read.
+// takes the defaults of its fields as any other struct does. No key names such
+// a field, so one left zero is defaulted whether the struct's own key was sent
+// or not. The nil embedded pointers in the struct are allocated, so that the
+// fields promoted through them can be read.
 func TestDefaultsInsideStructsDecodedWhole(t *testing.T) {
 	t.Parallel()
 
@@ -836,7 +835,8 @@ func TestDefaultsInsideStructsDecodedWhole(t *testing.T) {
 		t.Errorf("sent: got at %+v, primary %+v", sent.At, addr)
 	}
 
-	// A key below such a struct is unknown, and keeps no default from the field it spells.
+	// A key below such a struct is unknown, and keeps no default from the field
+	// it spells.
 	var below S
 	d := newDecoder()
 	d.IgnoreUnknownKeys(true)

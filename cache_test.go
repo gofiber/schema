@@ -125,8 +125,8 @@ func BenchmarkParsePathCacheMiss(b *testing.B) {
 	}
 }
 
-// foldASCIILower backs the allocation-free case-insensitive probes, so it has
-// to agree with the utils folder it stands in for at every length, and leave
+// foldASCIILower backs the allocation-free case-insensitive probes. It has to
+// agree with the utils folder it stands in for at every length, and leave
 // non-ASCII bytes untouched.
 func TestFoldASCIILower(t *testing.T) {
 	t.Parallel()
@@ -157,8 +157,9 @@ func TestFoldASCIILower(t *testing.T) {
 	}
 }
 
-// A mixed-case path the direct map cannot answer walks the generic parser,
-// which folds every segment before its field lookup; that must not allocate.
+// A mixed-case path the direct map cannot answer goes through the generic
+// parser, which folds every segment before its field lookup. That must not
+// allocate.
 func BenchmarkParsePathCacheMissMixedCase(b *testing.B) {
 	type Nested struct {
 		Value string `schema:"value"`
@@ -179,8 +180,8 @@ func BenchmarkParsePathCacheMissMixedCase(b *testing.B) {
 }
 
 // parsePathInfo rejects a dotless key that misses the direct map without
-// parsing it, which is only sound if every field a bare alias can reach is in
-// that map: a single-segment path must parse exactly when the map holds its
+// parsing it. That is only sound if the map holds every field a bare alias can
+// reach, so a single-segment path must parse exactly when the map holds its
 // folded form.
 func TestDirectMapCoversEveryBareAlias(t *testing.T) {
 	t.Parallel()
@@ -241,8 +242,8 @@ func TestDirectMapCoversEveryBareAlias(t *testing.T) {
 	}
 }
 
-// The path cache seals and spills under concurrent writers; every path must
-// still resolve to its own index whichever side of the seal it landed on.
+// The path cache seals and spills under concurrent writers. Every path must
+// still resolve to its own index, whichever side of the seal it landed on.
 func TestPathCacheConcurrentSpill(t *testing.T) {
 	type Item struct {
 		Value string `schema:"value"`
@@ -285,11 +286,11 @@ func TestPathCacheConcurrentSpill(t *testing.T) {
 	}
 }
 
-// Decode callers (e.g. Fiber binders) pass map keys aliasing reused request
-// buffers; pathCache must clone the key so later buffer reuse cannot poison it.
+// Decode callers (e.g. Fiber binders) pass map keys that alias reused request
+// buffers. pathCache must clone the key so later buffer reuse cannot poison it.
 func TestParsePathDetachesCacheKey(t *testing.T) {
-	// Use a slice-index path: statically-resolvable keys are served from the
-	// direct map and never stored in the sync.Map path cache.
+	// Use a slice-index path, as statically resolvable keys are served from the
+	// direct map and never stored in the path cache.
 	type Item struct {
 		Value string `schema:"value"`
 	}
@@ -314,7 +315,7 @@ func TestParsePathDetachesCacheKey(t *testing.T) {
 }
 
 // Map keys are chosen by the client, so a path through a map field must not be
-// cached: otherwise every distinct key ever sent would stay in the cache.
+// cached. Otherwise every distinct key ever sent would stay in the cache.
 func TestMapKeysAreNotCached(t *testing.T) {
 	t.Parallel()
 
@@ -432,10 +433,9 @@ func TestPathCacheSpill(t *testing.T) {
 	}
 }
 
-// The parser sizes its hop and part slices from a key's separator count, and
-// that count arrives unvalidated: a key that is mostly separators is rejected
-// at its first segment, so it must not reserve in proportion to its length
-// first.
+// The parser sizes its hop and part slices from a key's separator count, which
+// nothing has validated yet. A key that is mostly separators is rejected at its
+// first segment, so it must not first reserve in proportion to its length.
 func TestParserReservationDoesNotScaleWithSeparators(t *testing.T) {
 	c := newCache()
 	typ := reflect.TypeOf(struct{ A string }{})
@@ -477,11 +477,11 @@ func slotTypes(n int) []reflect.Type {
 	return types
 }
 
-// The slots in front of the type cache hand every type its own metadata
-// however many share a slot. A type takes the first of its two slots that no
-// other type's live entry holds, so it is in neither only when other types
-// hold both, and a slot stays with the entry that took it rather than
-// changing hands on every call.
+// The slots in front of the type cache hand every type its own metadata,
+// however many types share a slot. A type takes the first of its two slots that
+// no other type's live entry holds, so it is in neither only when other types
+// hold both. A slot stays with the entry that took it and does not change hands
+// on every call.
 func TestTypeCacheSlotsShared(t *testing.T) {
 	t.Parallel()
 
@@ -560,8 +560,8 @@ func slotPair(t *testing.T) (a, b reflect.Type) {
 }
 
 // A type whose first slot another type holds takes its second, in the type
-// cache and in the encoder's plans alike, so that neither type looks itself
-// up in the map on every call.
+// cache and in the encoder's plans alike. Neither type then looks itself up in
+// the map on every call.
 func TestTypeCacheSecondSlot(t *testing.T) {
 	t.Parallel()
 
@@ -587,8 +587,8 @@ func TestTypeCacheSecondSlot(t *testing.T) {
 	}
 }
 
-// A claim that loses the race for its type's first slot leaves what the
-// winner stored and the second slot free: a type racing itself takes one slot.
+// A claim that loses the race for its type's first slot leaves what the winner
+// stored, and leaves the second slot free. A type racing itself takes one slot.
 func TestTypeCacheClaimLosingRace(t *testing.T) {
 	t.Parallel()
 
@@ -609,11 +609,11 @@ func TestTypeCacheClaimLosingRace(t *testing.T) {
 	}
 }
 
-// A build that loses the race to store its type's metadata gets what the
-// winner stored, so that the calls of one generation share a structInfo and
-// the fieldInfos that cached paths hold stay the ones later parses find. An
-// entry left from an older configuration gives way to the current one, not
-// the other way around.
+// A build that loses the race to store its type's metadata gets what the winner
+// stored. The calls of one generation then share a structInfo, and the
+// fieldInfos that cached paths hold stay the ones later parses find. An entry
+// left from an older configuration gives way to the current one, and never the
+// other way around.
 func TestTypeCachePublishLosingRace(t *testing.T) {
 	t.Parallel()
 
@@ -662,12 +662,12 @@ func TestTypeCacheRacingBuilds(t *testing.T) {
 	}
 }
 
-// Types at a regular stride, as the linker lays them out and as reflect
-// allocates the types it makes at run time, spread over the slots by their
-// second index, which matters most where the address's bits give them few
-// first ones, a single one at strides of 512 bytes and more: 64 of them reach
-// at least 20 of the 32 slots, where types at random addresses reach 27 on
-// average.
+// Types at a regular stride spread over the slots by their second index. The
+// linker lays types out that way, and reflect allocates the ones it makes at
+// run time that way too. The second index matters most where the address's bits
+// give the types few first ones, a single one at strides of 512 bytes and more.
+// There, 64 types reach at least 20 of the 32 slots, where types at random
+// addresses reach 27 on average.
 func TestTypeSlotsSpreadStrides(t *testing.T) {
 	t.Parallel()
 
@@ -686,8 +686,8 @@ func TestTypeSlotsSpreadStrides(t *testing.T) {
 	}
 }
 
-// A reconfiguration turns the slots' entries away, and an entry left from an
-// older configuration gives its slot up to the current one.
+// A reconfiguration empties the slots, and an entry left from an older
+// configuration gives its slot up to the current one.
 func TestTypeCacheSlotsReset(t *testing.T) {
 	t.Parallel()
 
@@ -758,8 +758,8 @@ func caseMask(s string, mask int) string {
 	return string(b)
 }
 
-// "ITEMS.0001.value" is "items.1.value": the client can spell one path many ways,
-// but only the spelling the struct declares (and its lower case) is kept.
+// "ITEMS.0001.value" is "items.1.value". The client can spell one path many
+// ways, but only the spelling the struct declares and its lower case are kept.
 func TestPathCacheIsBoundedBySpellings(t *testing.T) {
 	t.Parallel()
 
@@ -796,7 +796,8 @@ func TestPathCacheIsBoundedBySpellings(t *testing.T) {
 	}
 }
 
-// The cache keeps the canonical spellings of a path; others decode but are parsed each time.
+// The cache keeps the canonical spellings of a path. Others decode, but are
+// parsed each time.
 func TestPathCacheKeepsCanonicalSpellings(t *testing.T) {
 	t.Parallel()
 
@@ -860,8 +861,9 @@ func deepPath(depth, index int) string {
 	return strings.Repeat("a.0.", depth-1) + "a." + strconv.Itoa(index) + ".vvvv"
 }
 
-// A type that contains itself has paths of any depth, so the entry caps alone
-// would let a client pin much parsed state; the cache stops at what it weighs.
+// A type that contains itself has paths of any depth. The entry caps alone
+// would let a client pin a lot of parsed state, so the cache also stops at a
+// total size.
 func TestPathCacheIsBoundedByBytes(t *testing.T) {
 	t.Parallel()
 
@@ -985,9 +987,9 @@ func TestPathCacheSpillStopsAtCap(t *testing.T) {
 }
 
 // The request chooses how many new paths one call brings, so keeping them must
-// not copy the published map once per path: filling it would copy half of
-// maxFastPaths paths for each, megabytes for a form of a few kilobytes on a
-// decoder that has not seen its type.
+// not copy the published map once per path. Filling the map would then copy
+// half of maxFastPaths paths for each new one. On a decoder that has not seen
+// the type, that is megabytes for a form of a few kilobytes.
 func TestPathCacheFillDoesNotCopyPerPath(t *testing.T) {
 	t.Parallel()
 
@@ -1025,8 +1027,9 @@ func TestPathCacheFillDoesNotCopyPerPath(t *testing.T) {
 	}
 }
 
-// Through Decode: twice the new paths must cost about twice the bytes.
-// Not parallel: TotalAlloc counts the allocations of every running test.
+// The same through Decode, where twice the new paths must cost about twice the
+// bytes. Not parallel, as TotalAlloc counts the allocations of every running
+// test.
 func TestDecodeNewPathsAllocateLinearly(t *testing.T) {
 	type Line struct {
 		SKU string `schema:"sku"`
@@ -1061,8 +1064,8 @@ func TestDecodeNewPathsAllocateLinearly(t *testing.T) {
 }
 
 // Paths that wait for the copy that publishes them are cached once, whoever
-// asks, and are published without a new path to bring the copy about, but
-// not before they have answered the lookups that pay for it.
+// asks. They are published even if no new path brings the copy about, but only
+// after they have answered the lookups that pay for it.
 func TestPathCachePublishesWaitingPaths(t *testing.T) {
 	t.Parallel()
 
@@ -1115,8 +1118,8 @@ func TestPathCachePublishesWaitingPaths(t *testing.T) {
 	}
 }
 
-// Decodes that bring new paths race with decodes that ask for waiting ones and
-// with the copies both bring about; every key must still reach its own element.
+// Decodes that bring new paths race with decodes that ask for waiting ones, and
+// with the copies both bring about. Every key must still reach its own element.
 func TestPathCacheConcurrentFill(t *testing.T) {
 	t.Parallel()
 

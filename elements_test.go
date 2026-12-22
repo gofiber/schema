@@ -10,8 +10,8 @@ import (
 )
 
 // A required field of a struct in a slice is required of each element that a
-// key names, and only the keys below that element provide it. An element no
-// key names, one an index above leaves in between, is not checked.
+// key names. Only the keys below that element provide it. An element that no
+// key names, such as one a higher index leaves in between, is not checked.
 func TestRequiredInSliceElements(t *testing.T) {
 	t.Parallel()
 
@@ -98,10 +98,10 @@ func TestRequiredInSliceElements(t *testing.T) {
 	requireMissing(t, d.Decode(&item{}, map[string][]string{"sku": {}}), "sku")
 }
 
-// An element's required keys are those its struct has as a destination: of
-// promoted fields, of the structs it holds and those structs themselves, and
-// of its slices, maps and files, each provided by the keys that provide it
-// there.
+// An element's required keys are those its struct has as a destination. They
+// cover promoted fields, the structs it holds and the fields in them, and its
+// slices, maps and files. The keys that provide each of them there provide it
+// here.
 func TestRequiredInSliceElementsMatchesDestination(t *testing.T) {
 	t.Parallel()
 
@@ -191,7 +191,7 @@ func TestRequiredInSliceElementsMatchesDestination(t *testing.T) {
 	}
 
 	// Under ExactNames an untagged field and one tagged with its Go name are
-	// two fields, each required of an element as of the destination.
+	// two fields. Each is required of an element as it is of the destination.
 	type twins struct {
 		Token string `schema:",required"`
 		Other string `schema:"Token,required"`
@@ -213,10 +213,11 @@ func TestRequiredInSliceElementsMatchesDestination(t *testing.T) {
 	}
 }
 
-// A required slice of an element's own struct would require an element of it
-// in turn, without end, so it is not required of an element, nor is one that
-// leads back to it through another struct's. The destination still requires
-// it, and so does an element whose slice leads back to another struct only.
+// A required slice of an element's own struct would require an element of it in
+// turn, without end. It is therefore not required of an element, and neither is
+// one that leads back to it through another struct's. The destination still
+// requires it. So does an element whose slice leads back only to another
+// struct.
 func TestRequiredInSliceElementsLeadingBack(t *testing.T) {
 	t.Parallel()
 
@@ -274,8 +275,8 @@ func TestRequiredInSliceElementsLeadingBack(t *testing.T) {
 	}
 }
 
-// What a call records of the elements that keys name counts toward its budget,
-// and so do the required keys it reports missing for them.
+// What a call records of the elements that keys name counts toward its budget.
+// So do the required keys it reports missing for them.
 func TestRequiredInSliceElementsCountTowardBudget(t *testing.T) {
 	t.Parallel()
 
@@ -343,10 +344,10 @@ func TestRequiredInSliceElementsCountTowardBudget(t *testing.T) {
 	}
 }
 
-// The state of the elements is reused from call to call: each call sees only
-// the elements its own keys name, whether the call before it named fewer, more
-// than the state holds inline, or as many with other checks provided, and
-// calls running at once do not share it.
+// The state of the elements is reused from call to call, and each call sees
+// only the elements its own keys name. The call before it may have named fewer,
+// more than the state holds inline, or as many with other checks provided.
+// Calls running at once do not share the state.
 func TestRequiredInSliceElementsReused(t *testing.T) {
 	t.Parallel()
 
@@ -399,9 +400,8 @@ func TestRequiredInSliceElementsReused(t *testing.T) {
 	}
 }
 
-// A type with no required field in its slices' elements records nothing, and
-// one that has some records the elements of a form without allocating per
-// element.
+// A type with no required field in its slices' elements records nothing. One
+// that has some records the elements of a form without allocating per element.
 func TestRequiredInSliceElementsAllocations(t *testing.T) { //nolint:paralleltest // testing.AllocsPerRun panics in a parallel test
 	type line struct {
 		SKU string `schema:"sku,required"`
@@ -437,7 +437,7 @@ func TestRequiredInSliceElementsAllocations(t *testing.T) { //nolint:paralleltes
 }
 
 // An element is told apart, and named in errors, by the indexes of the fields
-// and the elements on its way, which can each take more than a byte.
+// and elements on its way, each of which can take more than a byte.
 func TestRequiredInSliceElementsOfWideStructs(t *testing.T) {
 	t.Parallel()
 
@@ -458,8 +458,8 @@ func TestRequiredInSliceElementsOfWideStructs(t *testing.T) {
 }
 
 // A slice promoted from an embedded struct, or through an embedded pointer, is
-// one slice whichever spelling names it, and errors name its elements through
-// the embedded struct, as the destination's required keys name promoted fields.
+// one slice whichever spelling names it. Errors name its elements through the
+// embedded struct, as the destination's required keys name promoted fields.
 func TestRequiredInPromotedSliceElements(t *testing.T) {
 	t.Parallel()
 
@@ -498,8 +498,8 @@ func TestRequiredInPromotedSliceElements(t *testing.T) {
 	}
 }
 
-// A key whose index decode refuses, past MaxSize, names no element, so it
-// reports its index alone and no required field of an element it never made.
+// A key whose index decode refuses, being past MaxSize, names no element. It
+// reports only its index, and no required field of an element it never made.
 func TestRequiredInSliceElementsPastMaxSize(t *testing.T) {
 	t.Parallel()
 	type line struct {
@@ -519,8 +519,8 @@ func TestRequiredInSliceElementsPastMaxSize(t *testing.T) {
 	}
 }
 
-// What the defaults walk allocates counts toward the budget that the required
-// keys reported missing for slice elements may take. After a walk the budget
+// What the defaults walk allocates counts toward the budget that errors for the
+// missing required keys of slice elements also draw on. After a walk the budget
 // refused there is no room left for them, so the call returns the walk's error
 // alone.
 func TestRequiredInSliceElementsCountAfterDefaultsWalk(t *testing.T) {
@@ -593,11 +593,11 @@ type madeForm struct {
 }
 
 // An element's required keys are reported only if the element was made. A key
-// the budget refuses before it gets to its element says so itself, and names
-// no element that anything could be missing from: wherever the slice lies,
-// also in an element that was not made itself, and whether it holds structs or
-// pointers to them. The same key with room left makes the element, whose
-// missing key is then reported.
+// the budget refuses before it gets to its element says so itself, and names no
+// element that anything could be missing from. That holds wherever the slice
+// lies, even in an element that was not made itself, and whether it holds
+// structs or pointers to them. The same key with room left makes the element,
+// and the element's missing key is then reported.
 func TestRequiredInSliceElementsNeverMade(t *testing.T) {
 	t.Parallel()
 
@@ -642,7 +642,7 @@ func TestRequiredInSliceElementsNeverMade(t *testing.T) {
 	}
 
 	// A nil pointer element that the budget left no room to allocate was not
-	// made either, though its slice has the length.
+	// made either, although its slice is long enough to hold it.
 	type big struct {
 		ID  string `schema:"id,required"`
 		Pad [maxAllocBytes]byte
@@ -657,9 +657,10 @@ func TestRequiredInSliceElementsNeverMade(t *testing.T) {
 	}
 }
 
-// Only what shows an element missing passes it over: an identity that leads
-// nowhere it should leaves the element to be reported, and one for a field the
-// metadata does not hold is named as Go names the field.
+// An element is passed over only for something that shows it was never made. An
+// identity that leads somewhere it should not leaves the element to be
+// reported. One for a field the metadata does not hold is named as Go names the
+// field.
 func TestRequiredInSliceElementsIdentity(t *testing.T) {
 	t.Parallel()
 
@@ -701,9 +702,9 @@ func TestRequiredInSliceElementsIdentity(t *testing.T) {
 }
 
 // A key that ends at an element, with an empty value, sets nothing, with or
-// without ZeroEmpty. It names the element, so the element's required keys are
-// checked, and it leaves what other keys put there, so a required key that was
-// provided stays provided, whichever of the two comes first.
+// without ZeroEmpty. It does name the element, so the element's required keys
+// are checked. It also leaves what other keys put there, so a required key that
+// was provided stays provided, whichever of the two comes first.
 func TestRequiredInSliceElementsBareKey(t *testing.T) {
 	t.Parallel()
 
@@ -745,7 +746,8 @@ func TestRequiredInSliceElementsBareKey(t *testing.T) {
 			}
 		}
 
-		// Alone it makes the element, with its defaults, and nothing provides the required key.
+		// Alone, it makes the element with its defaults, and nothing provides
+		// the required key.
 		var f form
 		requireMissing(t, d.DecodeValues(&f, []string{"lines.0"}, []string{""}), "lines.0.sku")
 		if len(f.Lines) != 1 || f.Lines[0].Qty != 1 || f.Lines[0].Dims == nil {

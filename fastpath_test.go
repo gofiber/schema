@@ -9,8 +9,9 @@ import (
 	"unsafe"
 )
 
-// Keys served by the direct-path map must behave exactly like the generic
-// parser: case-insensitive, covering flat aliases and nested dotted chains.
+// Keys served by the direct-path map must behave exactly as through the generic
+// parser. They match case-insensitively, and cover flat aliases and nested
+// dotted chains.
 func TestDirectPathLookup(t *testing.T) {
 	type Inner struct {
 		Value string `schema:"value"`
@@ -41,8 +42,8 @@ func TestDirectPathLookup(t *testing.T) {
 	}
 }
 
-// Direct-path entries exist for statically-resolvable keys only; everything
-// else must keep flowing through the generic parser unchanged.
+// Direct-path entries exist only for statically resolvable keys. Everything
+// else must keep going through the generic parser unchanged.
 func TestDirectPathLookupFallbacks(t *testing.T) {
 	// Keys longer than the case-fold buffer take the generic path.
 	longAlias := strings.Repeat("a", maxDirectKeyLen+8)
@@ -60,8 +61,8 @@ func TestDirectPathLookupFallbacks(t *testing.T) {
 		t.Fatalf("long key decoded %+v", l)
 	}
 
-	// A bare slice-of-structs alias still needs a slice index; the direct map
-	// must not make it valid.
+	// A bare slice-of-structs alias still needs a slice index, and the direct
+	// map must not make it valid.
 	type Item struct {
 		Value string `schema:"value"`
 	}
@@ -162,8 +163,8 @@ func TestNativeSliceDecode(t *testing.T) {
 	}
 }
 
-// Named slice types decode through a native slice of their kind as unnamed
-// ones do; the semantics must match exactly.
+// Named slice types decode through a native slice of their kind, as unnamed
+// ones do. The semantics must match exactly.
 func TestGenericSliceNamedTypes(t *testing.T) {
 	type IDs []int
 	type Tags []string
@@ -184,7 +185,7 @@ func TestGenericSliceNamedTypes(t *testing.T) {
 		t.Fatalf("got %+v", s)
 	}
 
-	// zeroEmpty fills zero slots; empties are dropped without it.
+	// zeroEmpty fills zero slots, and without it empties are dropped.
 	var z S
 	d := NewDecoder()
 	d.ZeroEmpty(true)
@@ -230,8 +231,8 @@ type (
 	namedInts    []namedInt8
 )
 
-// nativeKinds has a slice and a scalar field of every builtin kind, unnamed
-// and named: each decodes through a native slice or in place, by its kind.
+// nativeKinds has a slice and a scalar field of every builtin kind, unnamed and
+// named. Each decodes through a native slice or in place, by its kind.
 type nativeKinds struct {
 	Bools    []bool         `schema:"bools"`
 	Ints     []int          `schema:"ints"`
@@ -372,8 +373,8 @@ func TestNativeKindsConversionErrors(t *testing.T) {
 }
 
 // The native decoders take the builtin kinds only, which is all their callers
-// hand them: a scalar of another kind is not stored, and a slice of one is
-// refused as nothing converts it.
+// hand them. A scalar of another kind is not stored, and a slice of one is
+// refused, as nothing converts it.
 func TestNativeDecodersRefuseOtherKinds(t *testing.T) {
 	t.Parallel()
 
@@ -392,10 +393,10 @@ func TestNativeDecodersRefuseOtherKinds(t *testing.T) {
 	}
 }
 
-// A scalar is set in place only where reflect would set it: not in an
-// unexported field, while the exported fields of an unexported embedded struct
-// are set as before, and a key that sets a defaulted field to its zero value
-// keeps it.
+// A scalar is set in place only where reflect would set it, so never in an
+// unexported field. The exported fields of an unexported embedded struct are
+// set as before, and a key that sets a defaulted field to its zero value keeps
+// it.
 func TestScalarInPlaceSettable(t *testing.T) {
 	t.Parallel()
 
@@ -433,10 +434,9 @@ func TestGenericScalarFallbacks(t *testing.T) {
 	}
 }
 
-// Encoding into a fresh dst must handle every appendValue branch: duplicate
-// aliases appending to a scratch-backed entry, caller-derived strings and
-// long formatter output bypassing the shared scratch, and short numeric
-// values using it.
+// Encoding into a fresh dst must handle every appendValue branch. Duplicate
+// aliases append to a scratch-backed entry, strings of the caller's and long
+// formatter output bypass the shared scratch, and short numeric values use it.
 func TestEncodeDuplicateAliasFreshDst(t *testing.T) {
 	type S struct {
 		A int     `schema:"k"`
@@ -529,10 +529,11 @@ type fan11 struct {
 	B fan10 `schema:"b"`
 }
 
-// Deep fan-out nesting has exponentially many dotted paths; the direct map
-// must stay capped so the first Decode neither stalls nor retains huge maps.
-// Depth stays at 11 (2048 paths, 4x the cap): deeper trees blow up the Go 1.27
-// compiler, which flattens every leaf into a single generated equality func.
+// Deep fan-out nesting has exponentially many dotted paths. The direct map must
+// stay capped so that the first Decode neither stalls nor retains huge maps.
+// Depth stays at 11 (2048 paths, 4x the cap), because deeper trees blow up the
+// Go 1.27 compiler, which flattens every leaf into a single generated equality
+// func.
 func TestDirectPathsCappedForDeepFanout(t *testing.T) {
 	d := NewDecoder()
 	var s fan11

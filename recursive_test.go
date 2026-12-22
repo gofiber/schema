@@ -13,10 +13,10 @@ type cycleNode struct {
 	V    int        `schema:"v,default:1"`
 }
 
-// A destination holding a cycle is walked for defaults once around it.
-// Walking it again recursed until the stack ran out, a fatal error that kills
-// the process, and would read each struct again under a longer prefix, under
-// which the key that set it is missing.
+// A destination holding a cycle is walked for defaults once around it. The walk
+// used to go around again until the stack ran out, a fatal error that kills the
+// process. It would also read each struct again under a longer prefix, where
+// the key that set it is missing.
 func TestDefaultsWalkStopsAtCycles(t *testing.T) {
 	t.Parallel()
 
@@ -80,16 +80,16 @@ func TestDefaultsWalkStopsAtCycles(t *testing.T) {
 	}
 }
 
-// SelfEmbedded embeds a pointer to its own type. Building its metadata
-// expanded that pointer without end, until memory ran out.
+// SelfEmbedded embeds a pointer to its own type. Building its metadata used to
+// expand that pointer without end, until memory ran out.
 type SelfEmbedded struct {
 	*SelfEmbedded `schema:"parent"`
 	V             int `schema:"v,default:3"`
 	W             int `schema:"w,default:4"`
 }
 
-// An embedded pointer leading back to its struct is a named struct pointer:
-// nothing is promoted through it or allocated for it, keys name its fields
+// An embedded pointer leading back to its struct is a named struct pointer.
+// Nothing is promoted through it or allocated for it, keys name its fields
 // under its alias, and the defaults walk enters it once it is set.
 func TestSelfEmbeddedPointerIsNamedField(t *testing.T) {
 	t.Parallel()
@@ -143,9 +143,9 @@ type unexportedPtrTarget struct {
 	V int `schema:"v"`
 }
 
-// A key below a nil unexported struct pointer, named or embedded, names what
-// cannot be allocated. Allocating it panicked, which ended the decode with
-// that panic as its error.
+// A key below a nil unexported struct pointer, named or embedded, names
+// something the decoder cannot allocate. Allocating it used to panic, which
+// ended the decode with that panic as its error.
 func TestKeyBelowUnexportedNilPointer(t *testing.T) {
 	t.Parallel()
 
@@ -167,8 +167,9 @@ func TestKeyBelowUnexportedNilPointer(t *testing.T) {
 		t.Errorf("embedded: got %v, x=%d, embedded=%v, want nil, 2 and nil", err, e.X, e.unexportedPtrTarget)
 	}
 
-	// Below an unexported named pointer the caller set, nothing is settable:
-	// not the field a key names, nor the embedded pointer on the way to it.
+	// Below an unexported named pointer the caller set, nothing is settable.
+	// That covers the field a key names and the embedded pointer on the way to
+	// it.
 	type Part struct {
 		W int `schema:"w"`
 	}
@@ -207,10 +208,11 @@ type unsettableHolder struct {
 	V int `schema:"v"`
 }
 
-// The defaults walk reaches structs below unexported named fields too: one
-// the caller set under an unexported pointer, and an unexported struct value.
-// Nothing can be set there, neither a default nor a nil embedded pointer, and
-// trying to panicked, which ended the decode with that panic as its error.
+// The defaults walk also reaches structs below unexported named fields, such as
+// one the caller set under an unexported pointer, or an unexported struct
+// value. Nothing can be set there, neither a default nor a nil embedded
+// pointer. An attempt to set one used to panic, which ended the decode with
+// that panic as its error.
 func TestDefaultsWalkBelowUnexportedFields(t *testing.T) {
 	t.Parallel()
 
@@ -250,9 +252,8 @@ func TestDefaultsWalkBelowUnexportedFields(t *testing.T) {
 		t.Errorf("unexported field: got %v, v=%d, x=%d, want nil, 0 and 2", err, d.v, d.X)
 	}
 
-	// An unexported embedded struct is another matter: the fields it promotes
-	// can be set, so they take their defaults as ever, also through a pointer
-	// the caller set.
+	// The fields an unexported embedded struct promotes can be set, so they
+	// take their defaults as ever, even through a pointer the caller set.
 	type promoted struct {
 		V int `schema:"v,default:1"`
 	}
@@ -281,7 +282,7 @@ type SelfEmbeddedPlain struct {
 }
 
 // A struct that embeds a pointer to its own type and holds no default decodes
-// as well: keys name the fields below the pointer under its alias, level by
+// as well. Keys name the fields below the pointer under its alias, level by
 // level, and nothing is allocated below the levels they name.
 func TestSelfEmbeddedPointerWithoutDefaults(t *testing.T) {
 	t.Parallel()
@@ -299,9 +300,9 @@ type walkNoDefaults struct {
 	X int `schema:"x"`
 }
 
-// A set struct pointer whose struct holds no default and no embedded pointer
-// to allocate is not walked, so it is not recorded either: recording each
-// made a destination with a handful of them allocate a map on every Decode.
+// A set struct pointer is not walked if its struct holds no default and no
+// embedded pointer to allocate, so it is not recorded either. Recording each
+// one made a destination with a handful of them allocate a map on every Decode.
 func TestDefaultsWalkSkipsStructsWithNothingToDo(t *testing.T) {
 	t.Parallel()
 
@@ -345,9 +346,9 @@ type MutualB struct {
 	Y int `schema:"y,default:2"`
 }
 
-// Each of two structs embedding the other is built without end too. The
-// metadata, and so what a key decodes to, must not depend on which of them
-// is built first.
+// Building either of two structs that embed each other ends too. The metadata,
+// and so what a key decodes to, must not depend on which of them is built
+// first.
 func TestMutuallyEmbeddedPointers(t *testing.T) {
 	t.Parallel()
 
@@ -390,7 +391,7 @@ func TestMutuallyEmbeddedPointers(t *testing.T) {
 	}
 }
 
-// BackOuter embeds a pointer to BackInner, which holds a BackOuter value: a
+// BackOuter embeds a pointer to BackInner, which holds a BackOuter value. A
 // build comes back to BackOuter through a named field.
 type BackOuter struct {
 	*BackInner
@@ -432,8 +433,8 @@ func TestEmbeddedPointerLeadingBackThroughOtherFields(t *testing.T) {
 		t.Errorf("got %+v", in)
 	}
 
-	// The struct value is expanded, so its fields are promoted, the pointer
-	// back among them as a named field.
+	// The struct value is expanded, so its fields are promoted. The pointer
+	// back is among them, as a named field.
 	var v ViaValue
 	if err := NewDecoder().Decode(&v, map[string][]string{"z": {"1"}, "up.z": {"2"}}); err != nil {
 		t.Fatal(err)
@@ -473,8 +474,8 @@ func (b *WholeRingB) UnmarshalText(text []byte) error {
 }
 
 // Nothing is promoted through a struct decoded as a whole, but the defaults
-// plan descends into one, so an embedded pointer leading back through one was
-// expanded without end as well, until the stack ran out.
+// plan descends into one. An embedded pointer leading back through one was
+// therefore also expanded without end, until the stack ran out.
 func TestEmbeddedPointerLeadingBackThroughStructsDecodedWhole(t *testing.T) {
 	t.Parallel()
 
@@ -534,8 +535,8 @@ func (w *unplannedWhole) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// wholeSelfPlain unmarshals itself and embeds a pointer to its own type, one
-// that is not allocated as the type is not exported. It holds no default.
+// wholeSelfPlain unmarshals itself and embeds a pointer to its own type, which
+// is not allocated, as the type is not exported. It holds no default.
 type wholeSelfPlain struct {
 	*wholeSelfPlain
 	N int `schema:"n"`
@@ -546,9 +547,10 @@ func (w *wholeSelfPlain) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// Only the defaults plan descends into a struct decoded as a whole. Where
-// there is none, a build never comes back through one, so the embedded
-// pointer before it is expanded, and promotes its fields, as in the releases.
+// Only the defaults plan descends into a struct decoded as a whole. Where there
+// is no plan, a build never comes back through such a struct. The embedded
+// pointer before it is then expanded, and promotes its fields, as in the
+// releases.
 func TestEmbeddedPointerBeforeWholeStructWithoutDefaultsPlan(t *testing.T) {
 	t.Parallel()
 
@@ -589,8 +591,8 @@ func (w *defaultedWhole) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// The defaults plan leaves a named struct that carries a default option alone
-// as well, so one decoded as a whole is no way back even where there is a
+// The defaults plan also leaves alone a named struct that carries a default
+// option. One decoded as a whole is then no way back even where there is a
 // plan, and the embedded pointer before it is expanded as in the releases.
 func TestEmbeddedPointerBeforeDefaultedWholeStruct(t *testing.T) {
 	t.Parallel()
@@ -639,7 +641,7 @@ func TestLeadsBack(t *testing.T) {
 	}
 }
 
-// CycleOutside embeds a pointer into a cycle it is not part of: CycleLeft and
+// CycleOutside embeds a pointer into a cycle it is not part of. CycleLeft and
 // CycleRight embed pointers to each other.
 type CycleOutside struct {
 	*CycleLeft
@@ -669,9 +671,9 @@ type SkipInner struct {
 }
 
 // An embedded pointer that does not lead back to its struct is expanded as
-// ever, and promotes its fields: also where the search for a way back comes
-// into a cycle of other structs, which it goes round once, and where the only
-// way back is a field the decoder skips, which no build descends into.
+// ever, and promotes its fields. In one case here the search for a way back
+// comes into a cycle of other structs, which it goes round once. In another the
+// only way back is a field the decoder skips, which no build descends into.
 func TestEmbeddedPointerNotLeadingBack(t *testing.T) {
 	t.Parallel()
 
@@ -758,12 +760,12 @@ type onceWrapped struct {
 	V int       `schema:"v,default:1"`
 }
 
-// The defaults walk comes to a struct once, also where it is held in two
-// places: under a pointer and by value, under a pointer and behind an embedded
-// one, or behind two embedded ones. The walk that comes first sees the keys
-// that name the struct's fields under its own prefix. A second one would look
-// under another prefix, find none, and replace a zero that a key set by the
-// default.
+// The defaults walk comes to a struct once, even where it is held in two
+// places. The two can be under a pointer and by value, under a pointer and
+// behind an embedded one, or behind two embedded ones. The walk that comes
+// first sees the keys that name the struct's fields under its own prefix. A
+// second one would look under another prefix, find none, and replace a zero
+// that a key set by the default.
 func TestDefaultsWalkReachesEachStructOnce(t *testing.T) {
 	t.Parallel()
 
@@ -810,8 +812,9 @@ func TestDefaultsWalkReachesEachStructOnce(t *testing.T) {
 		t.Errorf("two pointers: got %v, v=%d, want nil and the 0 sent", err, leaf.V)
 	}
 
-	// A pointer followed before the walk of the struct that holds its target:
-	// the struct is the pointer's then, and its holder leaves it alone.
+	// A pointer followed before the walk of the struct that holds its target.
+	// The target is then walked through the pointer, and its holder leaves it
+	// alone.
 	type later struct {
 		First  *onceFinder `schema:"first"`
 		Second *onceHolder `schema:"second"`
@@ -824,9 +827,9 @@ func TestDefaultsWalkReachesEachStructOnce(t *testing.T) {
 		t.Errorf("pointer first: got v=%d n=%d, want the 0 sent and the default 2", holder.Leaf.V, holder.N)
 	}
 
-	// A pointer followed from the walk of the struct that holds its target:
-	// the struct is its holder's from the start, though its fields come
-	// after the pointer.
+	// A pointer followed from the walk of the struct that holds its target. The
+	// target belongs to its holder's walk from the start, though its fields
+	// come after the pointer.
 	type owner struct {
 		Far  *onceFinder `schema:"far"`
 		Leaf onceLeaf    `schema:"leaf"`
@@ -837,8 +840,9 @@ func TestDefaultsWalkReachesEachStructOnce(t *testing.T) {
 		t.Errorf("holder first: got %v, v=%d, want nil and the 0 sent", err, own.Leaf.V)
 	}
 
-	// A struct another walk came to is left alone with all it holds, also a
-	// struct no pointer can lead to, which is not recorded for itself.
+	// A struct that another walk came to is left alone with all it holds. That
+	// includes a struct no pointer can lead to, which is not recorded for
+	// itself.
 	type two struct {
 		B *onceHolder `schema:"b"`
 		A *onceOuter  `schema:"a"`
@@ -871,10 +875,10 @@ type onceFirstHolder struct {
 	Next  *onceFirstHolder `schema:"next"`
 }
 
-// A struct and its first field lie at one address and are two structs: the
-// walk that has come to the one has not come to the other. The chain is longer
-// than the structs the walk keeps inline, where they are compared one way, so
-// that the last ones are compared the other way.
+// A struct and its first field lie at one address and are two structs. A walk
+// that has come to one has not come to the other. The walk compares the structs
+// it keeps inline one way and any beyond those another way, so the chain is
+// long enough to cover both.
 func TestDefaultsWalkTellsStructFromItsFirstField(t *testing.T) {
 	t.Parallel()
 
@@ -892,9 +896,9 @@ func TestDefaultsWalkTellsStructFromItsFirstField(t *testing.T) {
 	}
 }
 
-// Nothing is recorded until the walk follows a pointer, and then only the
-// structs a pointer can lead to: until then no struct can be reached twice,
-// and the others never can.
+// Nothing is recorded until the walk follows a pointer, as no struct can be
+// reached twice before that. From then on only the structs a pointer can lead
+// to are recorded, as no other struct can be reached twice.
 func TestDefaultsWalkRecordsOnlyWhatCanBeReachedTwice(t *testing.T) {
 	t.Parallel()
 
@@ -946,9 +950,9 @@ type pointedDest struct {
 }
 
 // The types a pointer can lead a walk to are those behind the pointers of the
-// destination's whole tree, in the fields the decoder reads: no walk follows a
-// pointer in a field it skips. They are worked out once for a destination
-// type.
+// destination's whole tree. Only the fields the decoder reads count, as no walk
+// follows a pointer in a field it skips. The types are worked out once for a
+// destination type.
 func TestPointedTypes(t *testing.T) {
 	t.Parallel()
 
@@ -978,7 +982,7 @@ type claimMid struct {
 }
 
 // A struct of the plan can lie behind a nil pointer that cannot be set. There
-// is no struct there for a walk to claim, as there is no field to default.
+// is then no struct for a walk to claim, and no field to default.
 func TestDefaultsWalkClaimsNothingBehindNilPointer(t *testing.T) {
 	t.Parallel()
 
@@ -1046,10 +1050,9 @@ type encodeHolder struct {
 	Down  *encodeHolder `schema:"down"`
 }
 
-// A value in which a pointer leads back into a struct that holds it made
-// Encode follow the pointer without end, until the stack ran out: a fatal
-// error that kills the process. Encode ends with an error instead, once it
-// has gone round.
+// A value in which a pointer leads back into a struct that holds it made Encode
+// follow the pointer without end, until the stack ran out, a fatal error that
+// kills the process. Encode now ends with an error once it has gone round.
 func TestEncodeEndsOnPointerCycles(t *testing.T) {
 	t.Parallel()
 
@@ -1110,11 +1113,11 @@ type encodeSecret struct {
 	Pass string `schema:"-"`
 }
 
-// A field that no encoder takes had its value formatted into the error that
-// says so, and fmt walks a map, a slice, an array or an interface without
-// looking for a value it is already inside of: one that holds itself ran the
-// stack out, the fatal error a pointer cycle caused. The error names the
-// field's type instead, and the other fields are encoded as before.
+// The error for a field that no encoder takes used to hold the field's value,
+// formatted. fmt walks a map, a slice, an array or an interface without looking
+// for a value it is already inside of. One that holds itself ran the stack out,
+// the same fatal error a pointer cycle caused. The error now names the field's
+// type, and the other fields are encoded as before.
 func TestEncodeEndsOnValuesThatHoldThemselves(t *testing.T) {
 	t.Parallel()
 
@@ -1156,8 +1159,9 @@ func TestEncodeEndsOnValuesThatHoldThemselves(t *testing.T) {
 	}
 }
 
-// The error for a field that no encoder takes does not grow with what the
-// field holds, nor carry it: a value in it can be one its struct excludes.
+// The error for a field that no encoder takes does not grow with what the field
+// holds. It does not carry that either, as a value in it can be one its struct
+// excludes.
 func TestEncodeErrorNamesTheTypeOfAValueThatHoldsOthers(t *testing.T) {
 	t.Parallel()
 
@@ -1187,7 +1191,7 @@ func TestEncodeErrorNamesTheTypeOfAValueThatHoldsOthers(t *testing.T) {
 }
 
 // A struct that is held twice but does not hold itself is encoded twice, as it
-// always was, and a chain of pointers is encoded to its end, however long.
+// always was. A chain of pointers is encoded to its end, however long.
 func TestEncodeFollowsPointersThatDoNotLeadBack(t *testing.T) {
 	t.Parallel()
 
