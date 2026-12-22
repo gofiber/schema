@@ -796,17 +796,20 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 	// ExactNames reaches no field through an embedded struct's name, so a field
 	// of that name, also a promoted one, comes first and the struct last.
 	info.addByName(info.fields, exact)
+	info.addNamesakes()
 	own := len(info.fields)
 	for i, a := range anonymousInfos {
 		others := []*structInfo{info}
 		others = append(others, anonymousInfos[:i]...)
 		others = append(others, anonymousInfos[i+1:]...)
 		for _, f := range a.fields {
-			if !containsAlias(others, f) {
+			shadowed := f.spelledOnly || containsAlias(others, f)
+			if !shadowed || a.get(f.alias) == f && !containsSpelling(others, f) {
 				// Copy the promoted field so its index chain can be prefixed
 				// with the embedded field's index; the original stays valid
 				// for the embedded type's own structInfo.
 				pf := *f
+				pf.spelledOnly = shadowed
 				pf.index = append(append(make([]int, 0, len(anonymousIdx[i])+len(f.index)), anonymousIdx[i]...), f.index...)
 				info.fields = append(info.fields, &pf)
 			}
@@ -817,11 +820,12 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 		info.addByName(info.fields, false)
 		info.foldedByName = make(map[string]*fieldInfo, len(info.fields))
 		for _, f := range info.fields {
-			if _, exists := info.foldedByName[f.aliasLower]; !exists {
+			if _, exists := info.foldedByName[f.aliasLower]; !exists && !f.spelledOnly {
 				info.foldedByName[f.aliasLower] = f
 			}
 		}
 	}
+	info.addNamesakes()
 	for _, f := range info.fields {
 		if f.mapValue != nil {
 			// Per field, not per type: a promoted copy's path is its own.
@@ -1385,7 +1389,11 @@ type structInfo struct {
 	fieldsByName map[string]*fieldInfo
 	// foldedByName holds, under ExactNames, the fields by lowercase alias, so a
 	// tag in another case is still found, for otherSpelling to refuse.
-	foldedByName       map[string]*fieldInfo
+	foldedByName map[string]*fieldInfo
+	// namesakes holds, by alias as written, the fields that only a key spelled
+	// so names, as in any other case it names another field or none; nil if
+	// there are none, see addNamesakes.
+	namesakes          map[string]*fieldInfo
 	anonymousPtrFields []int
 	// requiredGroups lists the required keys in a stable order, so each has
 	// an index the satisfied-group bitset can address; requiredPrefixes maps
@@ -1438,12 +1446,35 @@ type structInfo struct {
 // skipEmbedded is set; the first field of a name wins.
 func (i *structInfo) addByName(fields []*fieldInfo, skipEmbedded bool) {
 	for _, field := range fields {
-		if skipEmbedded && field.promotes() {
+		if field.spelledOnly || skipEmbedded && field.promotes() {
 			continue
 		}
 		if _, exists := i.fieldsByName[i.key(field)]; !exists {
 			i.fieldsByName[i.key(field)] = field
 		}
+	}
+}
+
+// addNamesakes indexes the fields whose names differ only in case from one
+// fieldsByName holds, so that a key spelled as one of them names it. Any other
+// spelling keeps naming what it does without them. An embedded struct neither
+// is nor has such a namesake: its name leads to its fields in any case.
+func (i *structInfo) addNamesakes() {
+	for _, f := range i.fields {
+		first := i.fieldsByName[i.key(f)]
+		if f.promotes() || !f.spelledOnly && (first.alias == f.alias || first.promotes()) {
+			continue
+		}
+		if g := i.fieldsByName[f.alias]; g != nil && g.alias == f.alias {
+			continue // a tag, which under ExactNames comes before a Go name
+		}
+		if _, exists := i.namesakes[f.alias]; exists {
+			continue
+		}
+		if i.namesakes == nil {
+			i.namesakes = make(map[string]*fieldInfo)
+		}
+		i.namesakes[f.alias] = f
 	}
 }
 
@@ -1476,8 +1507,8 @@ func (i *structInfo) names(f *fieldInfo) []string {
 	return nil
 }
 
-// exactName returns the name ExactNames reaches f by in i: its alias, or for an
-// untagged field whose alias a tagged twin takes, its lower case.
+// exactName returns a name ExactNames reaches f by in i: its alias, or for an
+// untagged field whose alias a tagged twin takes, a spelling that no twin does.
 func (i *structInfo) exactName(f *fieldInfo) (string, bool) {
 	if f.promotes() {
 		return "", false
@@ -1485,13 +1516,31 @@ func (i *structInfo) exactName(f *fieldInfo) (string, bool) {
 	if i.get(f.alias) == f {
 		return f.alias, true
 	}
-	if !f.tagged && i.get(f.aliasLower) == f {
-		return f.aliasLower, true
+	if f.tagged || i.fieldsByName[f.aliasLower] != f {
+		return "", false
+	}
+	// Twins take only so many spellings: the lower case, then the first ones
+	// with letters of it in upper case.
+	for upper := range 1 << min(len(f.aliasLower), 8) {
+		name := []byte(f.aliasLower)
+		for n := range min(len(name), 8) {
+			if upper>>n&1 != 0 && 'a' <= name[n] && name[n] <= 'z' {
+				name[n] -= 'a' - 'A'
+			}
+		}
+		if i.get(string(name)) == f {
+			return string(name), true
+		}
 	}
 	return "", false
 }
 
 func (i *structInfo) get(alias string) *fieldInfo {
+	if i.namesakes != nil {
+		if field, ok := i.namesakes[alias]; ok {
+			return field
+		}
+	}
 	// fieldsByName is keyed by lowercase alias (or a tag as written, see key),
 	// so the raw probe settles an already-lowercase one without folding. A
 	// mixed-case alias is folded into a stack buffer and probed from there: the
@@ -1615,8 +1664,8 @@ func addRequiredOwner(index map[string][]requiredPrefix, key, path string, gi in
 }
 
 // keyReaches reports whether key reaches what path, equal to the start of key but
-// for case, leads to: under ExactNames it can name a twin, a tag differing
-// only in case.
+// for case, leads to: it can name a twin, a field whose name differs only in
+// case.
 func (c *cache) keyReaches(info *structInfo, key, path string) bool {
 	if strings.HasPrefix(key, path) {
 		return true
@@ -1637,21 +1686,24 @@ func samePart(a, b pathPart) bool {
 }
 
 // hasCaseTwins reports whether two fields of info, or of a struct its direct
-// paths reach, take names equal but for case, as ExactNames tags can.
+// paths or its required keys reach into, take names equal but for case.
 func (c *cache) hasCaseTwins(info *structInfo) bool {
-	if !info.exact {
-		return false
+	if info.namesakes != nil {
+		return true
 	}
-	folded := make(map[string]bool, len(info.fieldsByName))
-	for key := range info.fieldsByName {
-		lower := utilstrings.ToLower(key)
-		if folded[lower] {
-			return true
+	if info.exact { // else fieldsByName is keyed in lower case
+		folded := make(map[string]bool, len(info.fieldsByName))
+		for key := range info.fieldsByName {
+			lower := utilstrings.ToLower(key)
+			if folded[lower] {
+				return true
+			}
+			folded[lower] = true
 		}
-		folded[lower] = true
 	}
 	for _, f := range info.fields {
-		if f.typ.Kind() == reflect.Struct && !f.whole && directEligible(info, f) && c.get(f.typ).caseTwins {
+		ft := indirectType(f.typ)
+		if ft.Kind() == reflect.Struct && (ft == f.typ || f.isAnonymous) && !f.whole && c.get(ft).caseTwins {
 			return true
 		}
 	}
@@ -1663,6 +1715,24 @@ func (c *cache) hasCaseTwins(info *structInfo) bool {
 func containsAlias(infos []*structInfo, f *fieldInfo) bool {
 	for _, info := range infos {
 		if g, ok := info.fieldsByName[info.key(f)]; ok && (!info.exact || !g.promotes()) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsSpelling reports whether f cannot be a namesake (see addNamesakes) of
+// the fields of infos: one of them has its name in the same case, or f or the
+// field that takes its name in any case is an embedded struct.
+func containsSpelling(infos []*structInfo, f *fieldInfo) bool {
+	if f.promotes() {
+		return true
+	}
+	for _, info := range infos {
+		if g, ok := info.fieldsByName[info.key(f)]; ok && (g.alias == f.alias || g.promotes()) {
+			return true
+		}
+		if _, ok := info.namesakes[f.alias]; ok {
 			return true
 		}
 	}
@@ -1689,6 +1759,9 @@ type fieldInfo struct {
 	alias string
 	// aliasLower is the pre-computed lowercase alias for fast lookups.
 	aliasLower string
+	// spelledOnly is set on a promoted field another one shadows, but for the
+	// case of its name: only a key spelled as it is reaches it.
+	spelledOnly bool
 	// canonicalAlias is almost the same as the alias, but is prefixed with
 	// an embedded struct field alias in dotted notation if this field is
 	// promoted from the struct.

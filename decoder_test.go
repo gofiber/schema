@@ -10177,3 +10177,265 @@ func TestRequiredUnexportedFieldIsMissing(t *testing.T) {
 		requireMissing(t, d.Decode(&l, below), "items.0.name", "items.0.cfg.key")
 	}
 }
+
+type TwinPromoted struct {
+	ID   string `schema:"ID,required"`
+	Note string `schema:"note"`
+}
+
+type TwinOther struct {
+	Note string `schema:"NOTE"`
+}
+
+type TwinUser struct {
+	User string `schema:"user"`
+	Name string `schema:"name"`
+}
+
+// Of two fields whose names differ only in case, a key spelled as one of them
+// names that one, and a key in any other spelling the first, as encoding/json
+// has it. Every spelling went to the first, so the second could not be decoded
+// (issue #108).
+func TestDecodeNamesThatDifferOnlyInCase(t *testing.T) {
+	t.Parallel()
+
+	type point struct {
+		Low string `schema:"x"`
+		Up  string `schema:"X"`
+	}
+	type S struct {
+		Url    string            //nolint:revive // two names that differ in case, as the issue has them
+		URL    string            //
+		First  string            `schema:"TOKEN"`
+		Second string            `schema:"token"`
+		In     point             `schema:"in"`
+		IN     *point            `schema:"IN"`
+		Items  []point           `schema:"items"`
+		Meta   map[string]string `schema:"meta"`
+		META   map[string]string `schema:"META"`
+		TwinPromoted
+		Own string `schema:"id"`
+		*TwinOther
+	}
+	for _, tc := range []struct {
+		pairs string
+		want  S
+	}{
+		{"Url=a&URL=b", S{Url: "a", URL: "b"}},
+		{"url=a", S{Url: "a"}},
+		{"uRL=a&URL=b", S{Url: "a", URL: "b"}},
+		{"TOKEN=a&token=b", S{First: "a", Second: "b"}},
+		{"Token=a", S{First: "a"}},
+		{"in.x=a&in.X=b&IN.x=c&IN.X=d", S{In: point{"a", "b"}, IN: &point{"c", "d"}}},
+		{"In.X=b", S{In: point{Up: "b"}}},
+		{"items.0.x=a&items.0.X=b&ITEMS.1.X=c", S{Items: []point{{"a", "b"}, {Up: "c"}}}},
+		{"meta.k=a&META.k=b&Meta.l=c", S{Meta: map[string]string{"k": "a", "l": "c"}, META: map[string]string{"k": "b"}}},
+		{"id=a&Id=b", S{Own: "b"}},
+		{"ID=a", S{TwinPromoted: TwinPromoted{ID: "a"}}},
+		{"note=a&NOTE=b", S{TwinPromoted: TwinPromoted{Note: "a"}, TwinOther: &TwinOther{Note: "b"}}},
+	} {
+		if tc.want.TwinOther == nil {
+			tc.want.TwinOther = &TwinOther{} // allocated in every call
+		}
+		keys, values := splitPairs(tc.pairs)
+		d := NewDecoder()
+		for range 2 { // the second time from the path cache
+			var got S
+			err := d.DecodeValues(&got, keys, values)
+			if tc.want.ID == "" {
+				requireMissing(t, err, "TwinPromoted.ID")
+			} else if err != nil {
+				t.Errorf("%s: %v", tc.pairs, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s:\ngot  %+v\nwant %+v", tc.pairs, got, tc.want)
+			}
+		}
+	}
+
+	// What the encoder writes under two such names is read back.
+	src := point{Low: "1", Up: "2"}
+	form := map[string][]string{}
+	if err := NewEncoder().Encode(src, form); err != nil {
+		t.Fatal(err)
+	}
+	var back point
+	if err := NewDecoder().Decode(&back, form); err != nil || back != src {
+		t.Errorf("round trip through %v: got %+v and %v, want %+v", form, back, err, src)
+	}
+}
+
+// Required, defaults and ZeroEmpty follow the field a key reaches, not the
+// other one whose name differs only in case, also below a struct of such a
+// name and inside one.
+func TestRequiredNamesThatDifferOnlyInCase(t *testing.T) {
+	t.Parallel()
+
+	type inner struct {
+		V string `schema:"v,required"`
+	}
+	type S struct {
+		Low    string `schema:"x,required"`
+		Up     string `schema:"X,required"`
+		InLow  inner  `schema:"in"`
+		InUp   inner  `schema:"In"`
+		DefLow int    `schema:"n,default:5"`
+		DefUp  int    `schema:"N,default:6"`
+	}
+	type nested struct {
+		S S `schema:"s"`
+	}
+	type list struct {
+		L []S `schema:"l"`
+	}
+	for _, tc := range []struct {
+		pairs   string
+		missing []string
+		zero    []string // missing with ZeroEmpty
+		low, up int
+	}{
+		{"x=v", []string{"X", "in.v", "In.v"}, nil, 5, 6},
+		{"X=v", []string{"x", "in.v", "In.v"}, nil, 5, 6},
+		{"x=v&X=v&in.v=a", []string{"In.v"}, nil, 5, 6},
+		{"x=v&X=v&In.v=a", []string{"in.v"}, nil, 5, 6},
+		{"x=v&X=v&IN.V=a", []string{"In.v"}, nil, 5, 6},
+		{"x=v&X=v&in.v=a&In.v=b&n=0", nil, nil, 0, 6},
+		{"x=v&X=v&in.V=a&In.V=b&N=0", nil, nil, 5, 0},
+		{"x=v&X=v&in.v=a&In.v=b&X=", []string{"X"}, []string{"X"}, 5, 6},
+		{"x=v&X=v&in.v=a&In.v=b&IN.V=", nil, []string{"in.v"}, 5, 6},
+	} {
+		for _, zeroEmpty := range []bool{false, true} {
+			d := NewDecoder()
+			d.ZeroEmpty(zeroEmpty)
+			missing := tc.missing
+			if zeroEmpty && tc.zero != nil {
+				missing = tc.zero
+			}
+			for _, prefix := range []string{"", "s.", "S.", "l.0."} {
+				keys, values := splitPairs(tc.pairs)
+				for i := range keys {
+					keys[i] = prefix + keys[i]
+				}
+				var want []string
+				for _, key := range missing {
+					want = append(want, strings.ToLower(prefix)+key)
+				}
+				var dst any
+				var s S
+				var n nested
+				var l list
+				var got func() S
+				switch prefix {
+				case "":
+					dst, got = &s, func() S { return s }
+				case "l.0.":
+					dst, got = &l, func() S { return l.L[0] }
+				default:
+					dst, got = &n, func() S { return n.S }
+				}
+				err := d.DecodeValues(dst, keys, values)
+				if len(want) == 0 && err != nil {
+					t.Errorf("%q: %v", keys, err)
+				} else if len(want) > 0 {
+					requireMissing(t, err, want...)
+				}
+				if g := got(); g.DefLow != tc.low || g.DefUp != tc.up {
+					t.Errorf("%q: got defaults %d and %d, want %d and %d", keys, g.DefLow, g.DefUp, tc.low, tc.up)
+				}
+			}
+		}
+	}
+}
+
+// The name of an embedded struct takes keys in any case even beside a field
+// named alike but for case: a key through it that decodes would no longer do.
+func TestEmbeddedNameInAnotherCaseThanAField(t *testing.T) {
+	t.Parallel()
+
+	var s struct {
+		TwinUser `schema:"User"`
+	}
+	if err := NewDecoder().Decode(&s, map[string][]string{"user.name": {"a"}, "User.user": {"b"}}); err != nil || s.Name != "a" || s.User != "b" {
+		t.Errorf("got %v and %+v, want a and b through the embedded struct", err, s)
+	}
+}
+
+type TwinLeft struct {
+	Low string `schema:"x,required"`
+	Up  string `schema:"X,required"`
+}
+
+type TwinRight struct {
+	Low string `schema:"x"`
+	Up  string `schema:"X"`
+}
+
+// Two embedded structs with the same names promote none of them, so the names
+// of the structs lead to the fields, also behind a pointer.
+func TestRequiredNamesThatDifferInCaseBehindEmbeddedPointers(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		*TwinLeft
+		*TwinRight
+	}
+	for _, tc := range []struct {
+		pairs, missing string
+	}{
+		{"TwinLeft.x=v", "TwinLeft.X"},
+		{"twinleft.x=v", "TwinLeft.X"},
+		{"twinleft.X=v", "TwinLeft.x"},
+		{"twinleft.x=v&TWINLEFT.X=v", ""},
+	} {
+		for _, zeroEmpty := range []bool{false, true} {
+			d := NewDecoder()
+			d.ZeroEmpty(zeroEmpty)
+			keys, values := splitPairs(tc.pairs)
+			var s S
+			err := d.DecodeValues(&s, keys, values)
+			if tc.missing != "" {
+				requireMissing(t, err, tc.missing)
+			} else if err != nil {
+				t.Errorf("%s: %v", tc.pairs, err)
+			}
+		}
+	}
+}
+
+type TwinDeep struct {
+	TwinDeepLow
+	TwinDeepUp
+}
+
+type TwinDeepLow struct {
+	Low string `schema:"ab"`
+}
+
+type TwinDeepUp struct {
+	Up string `schema:"Ab"`
+}
+
+type TwinFlat struct {
+	Flat string `schema:"Ab"`
+}
+
+// A promoted field that another shadows but for case is there for a key spelled
+// as it is, and takes nothing from the field every other spelling names.
+func TestShadowedNamesTakeNoOtherSpelling(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		TwinDeep
+		TwinFlat
+	}
+	for key, want := range map[string]S{
+		"Ab": {TwinFlat: TwinFlat{"v"}},
+		"aB": {TwinFlat: TwinFlat{"v"}},
+		"ab": {TwinDeep: TwinDeep{TwinDeepLow: TwinDeepLow{"v"}}},
+	} {
+		var got S
+		if err := NewDecoder().DecodeValues(&got, []string{key}, []string{"v"}); err != nil || got != want {
+			t.Errorf("%s: got %+v and %v, want %+v", key, got, err, want)
+		}
+	}
+}

@@ -112,8 +112,9 @@ func (d *Decoder) IgnoreUnknownKeys(i bool) {
 // key and fills no required field. A field shadows an embedded struct of its
 // name, so a key through that name reaches the field's fields only.
 //
-// The default value is false: keys match case-insensitively, and promoted
-// fields also through the embedded struct's name.
+// The default value is false: keys match case-insensitively, though one spelled
+// exactly as a field's name goes to that field before one whose name differs
+// from it in case, and promoted fields also through the embedded struct's name.
 func (d *Decoder) ExactNames(e bool) {
 	d.cache.l.Lock()
 	d.cache.exact = e
@@ -182,7 +183,7 @@ func (d *Decoder) Decode(dst any, src map[string][]string, files ...map[string][
 // map, and saves the decode iterating it.
 //
 // Where several keys name the same field, as keys that differ only in case
-// do, the keys decode in the order of their first pairs, so the key given
+// can, the keys decode in the order of their first pairs, so the key given
 // first the latest wins; Decode lets whichever its map yields last win.
 //
 // Files decode in the same pass, as Decode decodes them. A map has no order,
@@ -1325,7 +1326,7 @@ func markAssigned(c *cache, info *structInfo, key string, val []string, satisfie
 		lower = utilstrings.ToLower(key)
 	}
 	for _, p := range info.foldedRequiredPaths[lower] {
-		if !isFileValue(val) && isMultipartField(p.typ) || info.exact && !c.keyReaches(info, key, p.path) {
+		if !isFileValue(val) && isMultipartField(p.typ) || (info.exact || info.caseTwins) && !c.keyReaches(info, key, p.path) {
 			continue // a text key assigns nothing to a file field, nor a key to a twin's
 		}
 		word, bit := p.group>>6, uint64(1)<<uint(p.group&63)
@@ -1443,10 +1444,11 @@ func markProvidedByFoldedKey(c *cache, info *structInfo, key string, val []strin
 	return pending
 }
 
-// markProvidedReached is markProvided for owners found by folding key; under
-// ExactNames it skips the ones key does not reach (see keyReaches).
+// markProvidedReached is markProvided for owners found by folding key, less the
+// ones key does not reach (see keyReaches), as it can where names differ only
+// in case and under ExactNames.
 func markProvidedReached(c *cache, info *structInfo, key string, owners []requiredPrefix, val []string, satisfied []uint64, pending int) int {
-	if !info.exact {
+	if !info.exact && !info.caseTwins {
 		return markProvided(owners, val, satisfied, pending)
 	}
 	for i := range owners {

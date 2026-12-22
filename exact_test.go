@@ -685,3 +685,76 @@ func TestExactNamesLongTagInAnotherCase(t *testing.T) {
 		t.Fatalf("folded without ExactNames: %v", err)
 	}
 }
+
+// Under ExactNames a Go name still matches in any case, but a key spelled as
+// another field's name, a Go name or a tag, names that one.
+func TestExactNamesUntaggedTwins(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		Url  string //nolint:revive // two names that differ only in case
+		URL  string
+		Tag  string `schema:"url"`
+		Id   string `schema:"id"` //nolint:revive // as Url
+		ID   string
+		Name string
+		NAME string
+		Last string `schema:"NAME"`
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	keys, values := splitPairs("Url=a&URL=b&url=c&id=d&ID=e&Name=f&NAME=g")
+	want := S{Url: "a", URL: "b", Tag: "c", Id: "d", ID: "e", Name: "f", Last: "g"}
+	var got S
+	if err := d.DecodeValues(&got, keys, values); err != nil || got != want {
+		t.Errorf("got %+v and %v, want %+v", got, err, want)
+	}
+	// Another spelling names the first of them, and none if that is a tag.
+	keys, values = splitPairs("uRL=a&nAME=f&iD=e")
+	want = S{Url: "a", Name: "f"}
+	got = S{}
+	var multi MultiError
+	if err := d.DecodeValues(&got, keys, values); !errors.As(err, &multi) || len(multi) != 1 || !errors.As(multi["iD"], new(UnknownKeyError)) || got != want {
+		t.Errorf("got %+v and %v, want %+v and iD unknown", got, err, want)
+	}
+}
+
+// A Go name that tags leave only other spellings is provided by those.
+func TestExactNamesRequiredBesideTagsSpelledAsItIs(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		Ab  string `schema:",required"`
+		Tag string `schema:"Ab"`
+		Low string `schema:"ab"`
+		Up  string `schema:"AB"`
+	}
+	type two struct {
+		Ab  string `schema:",required"`
+		Tag string `schema:"Ab"`
+		Low string `schema:"ab"`
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	var s S
+	if err := d.DecodeValues(&s, []string{"aB"}, []string{"v"}); err != nil || s.Ab != "v" {
+		t.Errorf("aB: got %+v and %v, want Ab set", s, err)
+	}
+	s = S{}
+	requireMissing(t, d.DecodeValues(&s, []string{"Ab", "ab", "AB"}, []string{"1", "2", "3"}), "Ab")
+	if want := (S{Tag: "1", Low: "2", Up: "3"}); s != want {
+		t.Errorf("got %+v, want %+v", s, want)
+	}
+	for _, key := range []string{"AB", "aB"} {
+		var s two
+		if err := d.DecodeValues(&s, []string{key}, []string{"v"}); err != nil || s.Ab != "v" {
+			t.Errorf("%s: got %+v and %v, want Ab set", key, s, err)
+		}
+	}
+	var none struct { // the tags take both spellings there are
+		A   string `schema:",required"`
+		Tag string `schema:"A"`
+		Low string `schema:"a"`
+	}
+	requireMissing(t, d.DecodeValues(&none, []string{"a", "A"}, []string{"1", "2"}), "A")
+}
