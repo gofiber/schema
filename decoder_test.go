@@ -10268,7 +10268,7 @@ func TestDecodeNamesThatDifferOnlyInCase(t *testing.T) {
 		{"items.0.x=a&items.0.X=b&ITEMS.1.X=c", S{Items: []point{{"a", "b"}, {Up: "c"}}}},
 		{"meta.k=a&META.k=b&Meta.l=c", S{Meta: map[string]string{"k": "a", "l": "c"}, META: map[string]string{"k": "b"}}},
 		{"id=a&Id=b", S{Own: "b"}},
-		{"ID=a", S{TwinPromoted: TwinPromoted{ID: "a"}}},
+		{"ID=a", S{Own: "a"}}, // a field of the struct shadows a promoted one in any case
 		{"note=a&NOTE=b", S{TwinPromoted: TwinPromoted{Note: "a"}, TwinOther: &TwinOther{Note: "b"}}},
 	} {
 		if tc.want.TwinOther == nil {
@@ -10279,11 +10279,7 @@ func TestDecodeNamesThatDifferOnlyInCase(t *testing.T) {
 		for range 2 { // the second time from the path cache
 			var got S
 			err := d.DecodeValues(&got, keys, values)
-			if tc.want.ID == "" {
-				requireMissing(t, err, "TwinPromoted.ID")
-			} else if err != nil {
-				t.Errorf("%s: %v", tc.pairs, err)
-			}
+			requireMissing(t, err, "TwinPromoted.ID")
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("%s:\ngot  %+v\nwant %+v", tc.pairs, got, tc.want)
 			}
@@ -10457,24 +10453,156 @@ type TwinFlat struct {
 	Flat string `schema:"Ab"`
 }
 
-// A promoted field that another field shadows, although their names differ in
-// case, is reached by a key spelled exactly as it is. It takes nothing from the
-// field that every other spelling names.
-func TestShadowedNamesTakeNoOtherSpelling(t *testing.T) {
+type TwinPair struct {
+	First  string `schema:"AB"`
+	Second string `schema:"Ab"`
+}
+
+type TwinCaps struct {
+	Caps string `schema:"AB"`
+}
+
+type TwinMixed struct {
+	TwinDeep
+	Low string `schema:"n"`
+}
+
+type TwinUpper struct {
+	Up string `schema:"N"`
+}
+
+// Fields at different embedding depths are not told apart by the case of their
+// names. Here the two deeper ones already clash with each other, so the third
+// takes every spelling.
+func TestShadowedNamesTakeNoSpelling(t *testing.T) {
 	t.Parallel()
 
 	type S struct {
 		TwinDeep
 		TwinFlat
 	}
-	for key, want := range map[string]S{
-		"Ab": {TwinFlat: TwinFlat{"v"}},
-		"aB": {TwinFlat: TwinFlat{"v"}},
-		"ab": {TwinDeep: TwinDeep{TwinDeepLow: TwinDeepLow{"v"}}},
-	} {
+	for _, key := range []string{"Ab", "aB", "ab"} {
 		var got S
+		want := S{TwinFlat: TwinFlat{"v"}}
 		if err := NewDecoder().DecodeValues(&got, []string{key}, []string{"v"}); err != nil || got != want {
 			t.Errorf("%s: got %+v and %v, want %+v", key, got, err, want)
 		}
+	}
+}
+
+type TwinHalfDeep struct {
+	TwinDeepLow
+}
+
+// Where two embedded structs hold such names at different depths, neither field
+// is promoted, whichever way the key is spelled. That is so as well when one of
+// the structs holds two spellings of the name itself, or when two of three
+// structs hold it at one depth.
+func TestNamesAtTwoDepthsArePromotedInNoSpelling(t *testing.T) {
+	t.Parallel()
+
+	type one struct {
+		TwinHalfDeep
+		TwinFlat
+	}
+	type two struct {
+		TwinHalfDeep
+		TwinPair
+	}
+	type three struct {
+		TwinDeep
+		TwinFlat
+		TwinCaps
+	}
+	for _, key := range []string{"ab", "Ab", "aB", "AB"} {
+		for _, dst := range []any{&one{}, &two{}, &three{}} {
+			err := NewDecoder().DecodeValues(dst, []string{key}, []string{"v"})
+			var errs MultiError
+			if !errors.As(err, &errs) || !errors.As(errs[key], new(UnknownKeyError)) {
+				t.Errorf("%T, %s: got %+v and %v, want an unknown key", dst, key, dst, err)
+			}
+		}
+	}
+}
+
+// Two embedded structs hold n and N at one depth, so a key spelled exactly like
+// one of them reaches it. That one of the structs has other such names deeper
+// down does not matter.
+func TestPromotedNamesBesideDeeperTwins(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		TwinMixed
+		TwinUpper
+	}
+	keys, values := splitPairs("n=a&N=b&ab=c&Ab=d")
+	want := S{
+		TwinMixed: TwinMixed{TwinDeep: TwinDeep{TwinDeepLow{"c"}, TwinDeepUp{"d"}}, Low: "a"},
+		TwinUpper: TwinUpper{"b"},
+	}
+	var got S
+	if err := NewDecoder().DecodeValues(&got, keys, values); err != nil || got != want {
+		t.Errorf("got %+v and %v, want %+v", got, err, want)
+	}
+}
+
+type TwinShadowed struct {
+	X string `schema:"name"`
+}
+
+type TwinShadowedDeep struct {
+	TwinShadowed
+}
+
+// A field of a struct shadows the promoted fields whose names differ from its
+// own only in case. A key spelled exactly like the promoted one still goes to
+// the outer field, and the embedded struct's name leads to the promoted one.
+func TestOuterFieldShadowsInAnyCase(t *testing.T) {
+	t.Parallel()
+
+	type untagged struct {
+		TwinShadowed
+		Name string
+	}
+	type tagged struct {
+		TwinShadowed
+		Name string `schema:"Name,required"`
+	}
+	type deep struct {
+		TwinShadowedDeep
+		Name string `schema:"NAME"`
+	}
+	type pointer struct {
+		*TwinShadowed
+		Name string `schema:"naMe,default:d"`
+	}
+	for _, key := range []string{"name", "Name", "NAME"} {
+		var u untagged
+		var g tagged
+		var p deep
+		var r pointer
+		for _, tc := range []struct {
+			dst  any
+			name *string
+		}{{&u, &u.Name}, {&g, &g.Name}, {&p, &p.Name}, {&r, &r.Name}} {
+			if err := NewDecoder().DecodeValues(tc.dst, []string{key}, []string{"v"}); err != nil || *tc.name != "v" {
+				t.Errorf("%T, %s: got %+v and %v, want Name set", tc.dst, key, tc.dst, err)
+			}
+		}
+		if u.X != "" || g.X != "" || p.X != "" || r.X != "" {
+			t.Errorf("%s: the shadowed field got %q, %q, %q and %q", key, u.X, g.X, p.X, r.X)
+		}
+
+		// ExactNames takes an untagged field's name in any case as well.
+		d := NewDecoder()
+		d.ExactNames(true)
+		var e untagged
+		if err := d.DecodeValues(&e, []string{key}, []string{"v"}); err != nil || e.Name != "v" || e.X != "" {
+			t.Errorf("ExactNames, %s: got %+v and %v, want Name set", key, e, err)
+		}
+	}
+	var u untagged
+	if err := NewDecoder().DecodeValues(&u, []string{"TwinShadowed.name", "name"}, []string{"x", "v"}); err != nil || u.X != "x" || u.Name != "v" {
+		t.Errorf("got %+v and %v, want both set", u, err)
 	}
 }

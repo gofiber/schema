@@ -809,6 +809,9 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 		others = append(others, anonymousInfos[:i]...)
 		others = append(others, anonymousInfos[i+1:]...)
 		for _, f := range a.fields {
+			if containsAlias(others[:1], f) {
+				continue // t's own field takes the name in any case
+			}
 			shadowed := f.spelledOnly || containsAlias(others, f)
 			if !shadowed || a.get(f.alias) == f && !containsSpelling(others, f) {
 				// Copy the promoted field so its index chain can be prefixed
@@ -1742,17 +1745,20 @@ func containsAlias(infos []*structInfo, f *fieldInfo) bool {
 
 // containsSpelling reports whether f cannot be a namesake (see addNamesakes) of
 // the fields of infos. It cannot if one of them has its name in the same case,
-// or if f or the field that takes its name in any case is an embedded struct.
+// or in any case at another embedding depth, or if f or the field that takes its
+// name in any case is an embedded struct.
 func containsSpelling(infos []*structInfo, f *fieldInfo) bool {
 	if f.promotes() {
 		return true
 	}
 	for _, info := range infos {
-		if g, ok := info.fieldsByName[info.key(f)]; ok && (g.alias == f.alias || g.promotes()) {
+		if g, ok := info.fieldsByName[info.key(f)]; ok && (g.alias == f.alias || g.promotes() || len(g.index) != len(f.index)) {
 			return true
 		}
-		if _, ok := info.namesakes[f.alias]; ok {
-			return true
+		for alias, g := range info.namesakes {
+			if alias == f.alias || len(g.index) != len(f.index) && utils.EqualFold(alias, f.alias) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1778,9 +1784,9 @@ type fieldInfo struct {
 	alias string
 	// aliasLower is the pre-computed lowercase alias for fast lookups.
 	aliasLower string
-	// spelledOnly is set on a promoted field that another field shadows
-	// although their names differ in case. Only a key spelled exactly like it
-	// reaches it.
+	// spelledOnly is set on a promoted field if another embedded struct promotes
+	// one from the same depth whose name differs from its own only in case. Only
+	// a key spelled exactly like it reaches it.
 	spelledOnly bool
 	// canonicalAlias is almost the same as the alias, but is prefixed with
 	// an embedded struct field alias in dotted notation if this field is

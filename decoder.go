@@ -117,8 +117,10 @@ func (d *Decoder) IgnoreUnknownKeys(i bool) {
 // A key in another spelling is an unknown key and fills no required field.
 //
 // The default value is false. Keys then match case-insensitively, and reach
-// promoted fields also through the embedded struct's name. If two names differ
-// only in case, a key spelled exactly like one of them goes to that field.
+// promoted fields also through the embedded struct's name. If the names of two
+// fields at the same embedding depth differ only in case, a key spelled exactly
+// like one of them goes to that field. A struct's own field shadows promoted
+// ones in any case.
 func (d *Decoder) ExactNames(e bool) {
 	d.cache.l.Lock()
 	d.cache.exact = e

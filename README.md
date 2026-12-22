@@ -162,7 +162,9 @@ Because a map has no order, the files' keys are decoded first, in sorted order. 
 
 By default, a key names a field in any case, and it can also reach a promoted field through the name of the struct it is embedded in (`Embedded.name`).
 
-Two field names can differ only in case, such as `id` and `ID`. A key spelled exactly like one of them names that field. Any other spelling, such as `Id`, names the first of them, or neither if two embedded structs promote them.
+Two fields of a struct can have names that differ only in case, such as `id` and `ID`. A key spelled exactly like one of them names that field, and any other spelling, such as `Id`, names the first. If two embedded structs promote such fields from the same depth, any other spelling names neither.
+
+A field of the struct itself shadows promoted fields in any case. With a field `Name` beside an embedded struct that has a field tagged `name`, the key `name` names the outer field.
 
 `ExactNames(true)` makes matching strict:
 
