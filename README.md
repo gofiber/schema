@@ -151,7 +151,7 @@ Keys usually come from a client, so the decoder bounds what they can make it all
 
 ## Setting Defaults
 
-It is possible to set default values when encoding/decoding by using the `default` tag option. The value of `default` is applied when a field has a zero value, a pointer has a nil value, or a slice is empty.
+It is possible to set default values when decoding by using the `default` tag option. The value of `default` is applied when a field has a zero value, a pointer has a nil value, or a slice is empty.
 
 ```go
 type Person struct {
@@ -159,7 +159,7 @@ type Person struct {
     Age int     `schema:"age,default:21"`
 	Admin bool    `schema:"admin,default:false"`
 	Balance float64 `schema:"balance,default:10.0"`
-    Friends []string `schema:friends,default:john|bob`
+    Friends []string `schema:"friends,default:john|bob"`
 }
 ```
 

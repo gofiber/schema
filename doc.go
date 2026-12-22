@@ -35,7 +35,7 @@ will be of type url.Values, http.Request.Form, or http.Request.MultipartForm:
 
 		decoder := schema.NewDecoder()
 		// r.PostForm is a map of our POST form values
-		err := decoder.Decode(person, r.PostForm)
+		err = decoder.Decode(person, r.PostForm)
 
 		if err != nil {
 			// Handle error
@@ -101,7 +101,7 @@ This means that an HTML form to fill a Person struct must look like this:
 		<input type="text" name="Phone.Number">
 	</form>
 
-Single values are filled using the first value for a key from the source map.
+Single values are filled using the last value for a key from the source map.
 Slices are filled using all values for a key from the source map. So to fill
 a Person with multiple Phone values, like:
 

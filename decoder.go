@@ -122,9 +122,12 @@ func (d *Decoder) ExactNames(e bool) {
 	d.cache.l.Unlock()
 }
 
-// MaxSize limits the size of slices for URL nested arrays or object arrays.
-// Choose MaxSize carefully; large values may create many zero-value slice elements.
-// Example: "items.100000=apple" would create a slice with 100,000 empty strings.
+// MaxSize limits the index a key may name in a slice of structs: an index above
+// it is refused. One above 1000 is refused whatever the size set here, so a
+// larger size, as the default is, has no effect of its own.
+//
+// Choose MaxSize carefully, as a slice grows to hold the index named: the key
+// "items.1000.name" alone creates 1,001 elements, all but one of them zero.
 func (d *Decoder) MaxSize(size int) {
 	d.maxSize = size
 }
