@@ -76,8 +76,9 @@ type encField struct {
 	idx       int
 	omitEmpty bool
 	// recurseStructPtr marks pointer-to-struct fields where neither the pointer
-	// nor the struct has a custom encoder. Non-nil values are encoded by
-	// recursing into the element.
+	// nor the struct has a custom encoder. An unexported field is marked even if
+	// the struct has one. Non-nil values are encoded by recursing into the
+	// element.
 	recurseStructPtr bool
 	// scratchSafe marks fields whose encoder output is allocated by this
 	// package's numeric, bool and float formatters. Such output can never alias
@@ -200,8 +201,10 @@ func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 			idx:       i,
 			name:      name,
 			omitEmpty: opts.Contains("omitempty"),
-			// enc is set where the struct type has an encoder of its own.
-			recurseStructPtr: enc == nil && ft.Kind() == reflect.Pointer &&
+			// enc is set where the struct type has an encoder of its own. An
+			// unexported field is recursed into anyway, because the encoder would
+			// get a value whose Interface method panics, which ends Encode.
+			recurseStructPtr: (enc == nil || !sf.IsExported()) && ft.Kind() == reflect.Pointer &&
 				ft.Elem().Kind() == reflect.Struct &&
 				!e.hasCustomEncoder(ft),
 			enc:         enc,

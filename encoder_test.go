@@ -1601,3 +1601,35 @@ func TestRegisteredStructEncoderEncodesPointers(t *testing.T) {
 		t.Errorf("got %v and %v, want each type's own encoder", err, dst)
 	}
 }
+
+// An encoder registered for a struct type is not called for an unexported
+// pointer to the struct. One that calls Interface on its value would panic, and
+// Encode would drop the fields after it.
+func TestRegisteredStructEncoderSkipsUnexportedPointers(t *testing.T) {
+	t.Parallel()
+
+	type money struct {
+		Units int `schema:"units"`
+	}
+	type S struct {
+		ID     int    `schema:"id"`
+		cached *money `schema:"cached"`
+		Last   string `schema:"last"`
+	}
+	e := NewEncoder()
+	e.RegisterEncoder(money{}, func(v reflect.Value) string {
+		return strconv.Itoa(v.Interface().(money).Units)
+	})
+	for _, tc := range []struct {
+		src  S
+		want map[string][]string
+	}{
+		{S{ID: 1, cached: &money{Units: 5}, Last: "z"}, map[string][]string{"id": {"1"}, "units": {"5"}, "last": {"z"}}},
+		{S{ID: 1, Last: "z"}, map[string][]string{"id": {"1"}, "cached": {"null"}, "last": {"z"}}},
+	} {
+		dst := map[string][]string{}
+		if err := e.Encode(tc.src, dst); err != nil || !reflect.DeepEqual(dst, tc.want) {
+			t.Errorf("got %v and %v, want %v", dst, err, tc.want)
+		}
+	}
+}
