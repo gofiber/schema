@@ -775,8 +775,11 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 		// Only exported anonymous pointers can be allocated; unexported ones
 		// are not settable and Set would panic. One leading back to t is not
 		// allocated either, as a named pointer is not: a fresh one would
-		// hold another such pointer for the walk to allocate, and so on.
-		if structField.Anonymous && structField.Type.Kind() == reflect.Pointer && structField.IsExported() && (f == nil || f.isAnonymous) {
+		// hold another such pointer for the walk to allocate, and so on. Nor
+		// is one the tag skips, which is never set, or one to a file or a
+		// struct decoded as a whole, whose fields no key reaches: its own key
+		// allocates it.
+		if f != nil && f.promotes() && allocatesEmbedded(structField) {
 			info.anonymousPtrFields = append(info.anonymousPtrFields, i)
 		}
 		if f != nil {
@@ -1013,6 +1016,14 @@ func (f *fieldInfo) takesIndex() bool {
 		(!f.unmarshalerInfo.IsValid || f.unmarshalerInfo.IsSliceElement)
 }
 
+// allocatesEmbedded reports whether field is an embedded pointer of the kind
+// the decoder allocates, so that the fields promoted through it stay
+// reachable: exported, as no other can be set, and to a struct, as nothing
+// else has fields.
+func allocatesEmbedded(field reflect.StructField) bool {
+	return field.Anonymous && field.IsExported() && field.Type.Kind() == reflect.Pointer && field.Type.Elem().Kind() == reflect.Struct
+}
+
 // needsDefaultsWalk reports whether the setDefaults walk can have any effect
 // on the struct tree rooted at t: it declares a default tag option, or has an
 // (exported) anonymous pointer field the walk allocates, anywhere in the
@@ -1028,16 +1039,16 @@ func (c *cache) needsDefaultsWalk(t reflect.Type, tag string, visited map[reflec
 	visited[t] = true
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
-		// Only exported anonymous pointers are ever allocated, so only they
-		// justify the walk. One that leads back to t counts as well, though
-		// it is not allocated: leadsBack is settled by this answer, so the
-		// answer cannot wait for it, and the walk then finds nothing to do.
-		if field.Anonymous && field.Type.Kind() == reflect.Pointer && field.IsExported() {
-			return true
-		}
 		alias, options := fieldAlias(field, tag)
 		if alias == "-" {
 			continue
+		}
+		// One that leads back to t, or that is decoded as a whole, counts as
+		// well, though it is not allocated: leadsBack is settled by this
+		// answer, so the answer cannot wait for it, and the walk then finds
+		// nothing to do.
+		if allocatesEmbedded(field) {
+			return true
 		}
 		if options.getDefaultOptionValue() != "" {
 			return true

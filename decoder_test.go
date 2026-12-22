@@ -9977,3 +9977,95 @@ func TestDecodeMapOfItselfIgnored(t *testing.T) {
 		t.Errorf("got %v, want two unknown keys", err)
 	}
 }
+
+type EmbeddedSkipped struct {
+	Token string `schema:"token"`
+}
+
+type EmbeddedCount int
+
+type EmbeddedLabels map[string]string
+
+// Only an embedded pointer whose fields keys can reach is allocated. One that
+// the tag "-" skips is never set, and one to a type without fields has none to
+// keep reachable: allocated, it no longer told a count that was not sent from
+// one sent as zero.
+func TestEmbeddedPointersLeftNil(t *testing.T) {
+	t.Parallel()
+
+	type element struct {
+		*EmbeddedSkipped `schema:"-"`
+		*EmbeddedCount   `schema:"count"`
+		Name             string `schema:"name"`
+		Size             int    `schema:"size,default:3"`
+	}
+	type S struct {
+		*EmbeddedSkipped `schema:"-"`
+		*EmbeddedCount   `schema:"count"`
+		*EmbeddedLabels
+		Name     string    `schema:"name"`
+		Nested   element   `schema:"nested"`
+		Elements []element `schema:"elements"`
+	}
+	for _, src := range []map[string][]string{
+		{},
+		{"name": {"x"}, "nested.name": {"y"}, "elements.1.name": {"z"}},
+	} {
+		var s S
+		if err := NewDecoder().Decode(&s, src); err != nil {
+			t.Fatal(err)
+		}
+		if s.EmbeddedSkipped != nil || s.EmbeddedCount != nil || s.EmbeddedLabels != nil {
+			t.Errorf("%v: got %+v, want its embedded pointers nil", src, s)
+		}
+		for _, e := range append(s.Elements, s.Nested) {
+			if e.EmbeddedSkipped != nil || e.EmbeddedCount != nil {
+				t.Errorf("%v: got %+v below, want its embedded pointers nil", src, e)
+			}
+		}
+	}
+
+	var s S
+	err := NewDecoder().Decode(&s, map[string][]string{"count": {"0"}, "nested.count": {"2"}, "elements.0.count": {"4"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.EmbeddedCount == nil || *s.EmbeddedCount != 0 || s.Nested.EmbeddedCount == nil || *s.Nested.EmbeddedCount != 2 ||
+		len(s.Elements) != 1 || s.Elements[0].EmbeddedCount == nil || *s.Elements[0].EmbeddedCount != 4 {
+		t.Errorf("got %+v, want the counts sent", s)
+	}
+
+	// Left nil, one with a default takes it.
+	var d struct {
+		*EmbeddedCount `schema:"count,default:5"`
+	}
+	if err := NewDecoder().Decode(&d, nil); err != nil || d.EmbeddedCount == nil || *d.EmbeddedCount != 5 {
+		t.Errorf("got %v and %+v, want the default 5", err, d)
+	}
+
+	// Nor do keys reach the fields of a file, or of a struct decoded as a
+	// whole, so a file that was not sent is told by its nil pointer.
+	var w struct {
+		*multipart.FileHeader `schema:"file"`
+		*time.Time            `schema:"at"`
+		Name                  string `schema:"name"`
+	}
+	if err := NewDecoder().Decode(&w, map[string][]string{"name": {"x"}}); err != nil || w.FileHeader != nil || w.Time != nil {
+		t.Errorf("got %v and %+v, want no file and no time", err, w)
+	}
+	file := &multipart.FileHeader{Filename: "f"}
+	err = NewDecoder().Decode(&w, map[string][]string{"at": {"2026-01-02T03:04:05Z"}}, map[string][]*multipart.FileHeader{"file": {file}})
+	if err != nil || w.FileHeader != file || w.Time == nil || w.Year() != 2026 {
+		t.Errorf("got %v and %+v, want the file and the time sent", err, w)
+	}
+
+	// Nothing to allocate or default leaves the walk out.
+	type plain struct {
+		*EmbeddedSkipped `schema:"-"`
+		*EmbeddedCount
+		Name string `schema:"name"`
+	}
+	if NewDecoder().cache.get(reflect.TypeFor[plain]()).needsDefaultsWalk {
+		t.Error("embedded pointers that stay nil must not force the defaults walk")
+	}
+}
