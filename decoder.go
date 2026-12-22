@@ -2178,9 +2178,16 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 			} else {
 				// If the value implements the encoding.TextUnmarshaler interface
 				// apply UnmarshalText as the converter, binding it to the
-				// live value.
+				// live value. As above, a failed call leaves a zero v zero.
+				wasZero := v.IsZero()
+				if err := allocPromoting(v, grow); err != nil {
+					return err
+				}
 				um, _ := reflect.TypeAssert[encoding.TextUnmarshaler](v)
 				if err := um.UnmarshalText([]byte(val)); err != nil {
+					if wasZero {
+						v.SetZero()
+					}
 					return ConversionError{
 						Key:   path,
 						Type:  t,
@@ -2205,6 +2212,39 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 			}
 		} else {
 			return converterNotFoundError{Type: t}
+		}
+	}
+	return nil
+}
+
+var textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+
+// allocPromoting allocates the nil embedded pointers that a struct v can have
+// its UnmarshalText from, which would be called on nil otherwise. outer are the
+// types v is embedded in: one met again promotes nothing more.
+func allocPromoting(v reflect.Value, grow *growTracker, outer ...reflect.Type) error {
+	t := v.Type()
+	if t.Kind() != reflect.Struct || slices.Contains(outer, t) {
+		return nil
+	}
+	for i := range t.NumField() {
+		field, embedded := t.Field(i), v.Field(i)
+		if !field.Anonymous || !field.Type.Implements(textUnmarshalerType) {
+			continue
+		}
+		if embedded.Kind() == reflect.Pointer {
+			if embedded.IsNil() {
+				if !embedded.CanSet() {
+					continue
+				}
+				if err := grow.alloc(embedded, field.Type.Elem()); err != nil {
+					return err
+				}
+			}
+			embedded = embedded.Elem()
+		}
+		if err := allocPromoting(embedded, grow, append(outer, t)...); err != nil {
+			return err
 		}
 	}
 	return nil

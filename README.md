@@ -238,7 +238,7 @@ The `default` tag option is supported for the following types:
 
 ### Defaults in slice elements
 
-An element of a slice of structs that the decoder makes takes its defaults when a key first names it, before the keys below it are decoded. Its embedded pointers are allocated at the same time. This applies to the element that `lines.2.sku` names, and to a nil pointer element that a key names.
+An element of a slice of structs that the decoder makes takes its defaults when a key first names it, before the keys below it are decoded. The embedded pointers it promotes fields through are allocated at the same time. This applies to the element that `lines.2.sku` names, and to a nil pointer element that a key names.
 
 Other elements get no defaults:
 

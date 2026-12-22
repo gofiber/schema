@@ -10658,3 +10658,116 @@ func TestOuterFieldShadowsInAnyCase(t *testing.T) {
 		t.Errorf("got %+v and %v, want both set", u, err)
 	}
 }
+
+type stampTime struct{ *time.Time }
+
+type stampOuter struct{ *StampInner }
+
+type StampInner struct{ *time.Time }
+
+// ownText unmarshals itself and embeds a pointer to its own type.
+type ownText struct {
+	*OwnText
+	text *string
+}
+
+type OwnText = ownText
+
+func (o ownText) UnmarshalText(text []byte) error {
+	if o.text != nil {
+		*o.text = string(text)
+	}
+	return nil
+}
+
+// A struct can have its UnmarshalText from a pointer it embeds, which is nil until a key names the struct.
+func TestDecodeTextUnmarshalerOfEmbeddedPointer(t *testing.T) {
+	const at = "2026-12-22T10:00:00Z"
+	want, err := time.Parse(time.RFC3339, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type line struct {
+		At    stampTime
+		Outer stampOuter
+		Name  string
+	}
+	type form struct {
+		Line  line
+		Ptr   *stampTime
+		Map   map[string]stampTime
+		Lines []line
+	}
+	var f form
+	// The second call finds what the first one left.
+	for _, src := range []map[string][]string{
+		{"line.name": {"a"}, "lines.0.name": {"b"}},
+		{
+			"line.at": {at}, "line.outer": {at}, "ptr": {at}, "map.x": {at},
+			"lines.0.at": {at}, "lines.0.outer": {at}, "lines.1.at": {at},
+		},
+	} {
+		if err := NewDecoder().Decode(&f, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, got := range map[string]*time.Time{
+		"line.at": f.Line.At.Time, "line.outer": f.Line.Outer.Time, "ptr": f.Ptr.Time, "map.x": f.Map["x"].Time,
+		"lines.0.at": f.Lines[0].At.Time, "lines.0.outer": f.Lines[0].Outer.Time, "lines.1.at": f.Lines[1].At.Time,
+	} {
+		if got == nil || !got.Equal(want) {
+			t.Errorf("%s: got %v, want %v", name, got, want)
+		}
+	}
+	if f.Lines[1].Outer.StampInner != nil {
+		t.Error("lines.1.outer: allocated without a key")
+	}
+
+	var failed form
+	if err := NewDecoder().Decode(&failed, map[string][]string{"line.at": {"no time"}}); err == nil || failed.Line.At.Time != nil {
+		t.Errorf("a failed call: got %v and error %v, want nil and an error", failed.Line.At.Time, err)
+	}
+	var own struct{ Own ownText }
+	if err := NewDecoder().Decode(&own, map[string][]string{"own": {"x"}}); err != nil {
+		t.Error(err)
+	}
+}
+
+type upperTwin struct{ ID string }
+
+type mixedTwin struct{ Id string }
+
+type twinPair struct {
+	upperTwin
+	mixedTwin
+}
+
+type hiddenPart struct{ X string }
+
+// Keys that name no field, in cases another check could let through.
+func TestDecodeKeyNamesNoField(t *testing.T) {
+	type outer struct{ twinPair }
+	type inner struct {
+		hiddenPart `schema:"part,required"`
+	}
+	exact, converts := NewDecoder(), NewDecoder()
+	exact.ExactNames(true)
+	converts.RegisterConverter(hiddenPart{}, func(s string) reflect.Value { return reflect.ValueOf(hiddenPart{s}) })
+	for _, tc := range []struct {
+		name string
+		d    *Decoder
+		dst  any
+		src  map[string][]string
+	}{
+		{"twins promoted two levels up", NewDecoder(), &outer{}, map[string][]string{"id": {"1"}}},
+		{"twins under ExactNames", exact, &twinPair{}, map[string][]string{"id": {"1"}}},
+		{"below an unexported field", NewDecoder(), &struct{ sec inner }{}, map[string][]string{"sec.part.X": {"1"}}},
+		{"an unexported embedded struct decoded as a whole", converts, &struct{ L []inner }{}, map[string][]string{"L.0.part": {"1"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.d.Decode(tc.dst, tc.src); err == nil {
+				t.Errorf("no error, got %+v", tc.dst)
+			}
+		})
+	}
+}
