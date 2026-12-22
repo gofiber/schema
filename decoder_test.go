@@ -10394,6 +10394,58 @@ func TestEmbeddedNameInAnotherCaseThanAField(t *testing.T) {
 	}
 }
 
+type TwinHolder struct {
+	TwinUser `schema:"in"`
+}
+
+type TwinIn struct {
+	In string `schema:"IN"`
+}
+
+// An embedded struct and a field, promoted from the same depth, can have names
+// that differ only in case. No spelling then names either of them, and the
+// struct's fields are reached as before.
+func TestPromotedEmbeddedNameInAnotherCaseThanAField(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		TwinHolder
+		TwinIn
+	}
+	for _, key := range []string{"in", "IN", "In", "in.name", "IN.name"} {
+		var got S
+		err := NewDecoder().DecodeValues(&got, []string{key}, []string{"v"})
+		var errs MultiError
+		if !errors.As(err, &errs) || !errors.As(errs[key], new(UnknownKeyError)) || got != (S{}) {
+			t.Errorf("%s: got %+v and %v, want an unknown key", key, got, err)
+		}
+	}
+	for _, key := range []string{"name", "TwinHolder.in.name"} {
+		var got S
+		if err := NewDecoder().DecodeValues(&got, []string{key}, []string{"v"}); err != nil || got.Name != "v" {
+			t.Errorf("%s: got %+v and %v, want Name set", key, got, err)
+		}
+	}
+}
+
+// Of two fields with the same tag, a key names the first. That holds as well
+// when a third field's tag differs from theirs only in case.
+func TestSameTagBesideATwin(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		Low    string `schema:"x"`
+		Up     string `schema:"X"`
+		Hidden string `schema:"X"`
+	}
+	keys, values := splitPairs("x=a&X=b")
+	want := S{Low: "a", Up: "b"}
+	var got S
+	if err := NewDecoder().DecodeValues(&got, keys, values); err != nil || got != want {
+		t.Errorf("got %+v and %v, want %+v", got, err, want)
+	}
+}
+
 type TwinLeft struct {
 	Low string `schema:"x,required"`
 	Up  string `schema:"X,required"`
