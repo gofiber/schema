@@ -1559,3 +1559,42 @@ func TestEncoderPlanScratchValues(t *testing.T) {
 		}
 	}
 }
+
+// An encoder registered for a struct type also encodes a set pointer to the
+// struct, as it does each element of a slice of such pointers. The struct's
+// own fields were written instead: a *time.Time gave the keys wall, ext and loc.
+func TestRegisteredStructEncoderEncodesPointers(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		Value   time.Time    `schema:"value"`
+		Pointer *time.Time   `schema:"pointer"`
+		Nil     *time.Time   `schema:"nil"`
+		Omitted *time.Time   `schema:"omitted,omitempty"`
+		Kept    *time.Time   `schema:"kept,omitempty"`
+		Slice   []*time.Time `schema:"slice"`
+	}
+	e := NewEncoder()
+	e.RegisterEncoder(time.Time{}, func(v reflect.Value) string {
+		return v.Interface().(time.Time).Format(time.DateOnly)
+	})
+	day := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	dst := map[string][]string{}
+	if err := e.Encode(S{Value: day, Pointer: &day, Kept: &day, Slice: []*time.Time{&day, nil}}, dst); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		"value": {"2026-01-02"}, "pointer": {"2026-01-02"}, "nil": {"null"},
+		"kept": {"2026-01-02"}, "slice": {"2026-01-02", "null"},
+	}
+	if !reflect.DeepEqual(dst, want) {
+		t.Errorf("got %v, want %v", dst, want)
+	}
+
+	// One registered for the pointer type itself comes first.
+	e.RegisterEncoder(&time.Time{}, func(reflect.Value) string { return "pointer" })
+	dst = map[string][]string{}
+	if err := e.Encode(S{Pointer: &day}, dst); err != nil || dst["pointer"][0] != "pointer" || dst["value"][0] != "0001-01-01" {
+		t.Errorf("got %v and %v, want each type's own encoder", err, dst)
+	}
+}

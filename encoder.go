@@ -74,8 +74,9 @@ type encField struct {
 	elemEnc   encoderFunc // slice element encoder, when the field is a slice
 	idx       int
 	omitEmpty bool
-	// recurseStructPtr marks pointer-to-struct fields without a custom
-	// encoder: non-nil values are encoded by recursing into the element.
+	// recurseStructPtr marks pointer-to-struct fields where neither the
+	// pointer nor the struct has a custom encoder: non-nil values are encoded
+	// by recursing into the element.
 	recurseStructPtr bool
 	// scratchSafe marks fields whose encoder output is allocated by this
 	// package (numeric/bool/float formatters), so it can never alias a large
@@ -191,14 +192,16 @@ func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 			continue
 		}
 		ft := sf.Type
+		enc := typeEncoder(ft, e.regenc)
 		f := encField{
 			idx:       i,
 			name:      name,
 			omitEmpty: opts.Contains("omitempty"),
-			recurseStructPtr: ft.Kind() == reflect.Pointer &&
+			// enc is set where the struct type has an encoder of its own.
+			recurseStructPtr: enc == nil && ft.Kind() == reflect.Pointer &&
 				ft.Elem().Kind() == reflect.Struct &&
 				!e.hasCustomEncoder(ft),
-			enc:         typeEncoder(ft, e.regenc),
+			enc:         enc,
 			scratchSafe: scratchSafeEncoder(ft, e.regenc),
 			hasIsZero:   ft.Kind() == reflect.Struct && ft.Implements(zeroerType),
 		}
