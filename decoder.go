@@ -391,7 +391,7 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		// below may take.
 		grow.used = w.grow.used
 	}
-	if rootInfo.requiredBehindUnexported && pending < len(rootInfo.requiredGroups) {
+	if rootInfo.requiredUnexported && pending < len(rootInfo.requiredGroups) {
 		pending = dropUnreachable(rootInfo.requiredGroups, satisfied, pending, v)
 	}
 	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
@@ -1479,7 +1479,7 @@ func markProvided(owners []requiredPrefix, val []string, satisfied []uint64, pen
 func dropUnreachable(groups []requiredGroup, satisfied []uint64, pending int, v reflect.Value) int {
 	for gi := range groups {
 		bit := uint64(1) << uint(gi&63)
-		if satisfied[gi>>6]&bit == 0 || fieldReachable(v, groups[gi].index) {
+		if satisfied[gi>>6]&bit == 0 || fieldReachable(v, groups[gi].index, groups[gi].fields[0].whole) {
 			continue
 		}
 		satisfied[gi>>6] &^= bit
@@ -1488,12 +1488,17 @@ func dropUnreachable(groups []requiredGroup, satisfied []uint64, pending int, v 
 	return pending
 }
 
-// fieldReachable reports whether the decoder can set the field whose index
-// chain from the struct v is chain: every nil pointer on the way must be
-// settable, as walkHops allocates those, and the field itself must be
-// settable. A value or index that is no struct field is left to the normal
-// decode path and reported reachable.
-func fieldReachable(v reflect.Value, chain []int) bool {
+// fieldReachable reports whether the decoder can apply a key to the field whose
+// index chain from the struct v is chain. Every nil pointer on the way must be
+// settable, as walkHops allocates those, and no field on it an unexported one
+// other than an embedded struct, as nothing below such a field can be set. The
+// field itself must be settable, unless it is an embedded struct that keys fill
+// through its fields, which whole tells it is not: those can be set in one of
+// an unexported type too, held by value or behind a pointer the caller set. A
+// value or index that is no struct field is left to the normal decode path and
+// reported reachable.
+func fieldReachable(v reflect.Value, chain []int, whole bool) bool {
+	throughFields := false
 	for _, i := range chain {
 		for v.Kind() == reflect.Pointer {
 			if v.IsNil() {
@@ -1508,23 +1513,27 @@ func fieldReachable(v reflect.Value, chain []int) bool {
 		if v.Kind() != reflect.Struct || i < 0 || i >= v.NumField() {
 			return true
 		}
+		f := v.Type().Field(i)
+		if !f.IsExported() && !f.Anonymous {
+			return false
+		}
+		throughFields = !whole && f.Anonymous && indirectType(f.Type).Kind() == reflect.Struct
 		v = v.Field(i)
 	}
-	return v.CanSet()
+	return v.CanSet() || throughFields && (v.Kind() != reflect.Pointer || !v.IsNil())
 }
 
-// behindUnexportedPointer reports whether the field index chain from the
-// struct t passes through an unexported pointer, which the decoder cannot
-// allocate.
-func behindUnexportedPointer(t reflect.Type, chain []int) bool {
-	for _, fi := range chain[:len(chain)-1] {
+// mayBeUnreachable reports whether fieldReachable can find the field index
+// chain from the struct t unreachable in some destination: whether a field on
+// it is unexported, other than an embedded struct held by value, through whose
+// fields it goes on or, unless whole is set, is filled.
+func mayBeUnreachable(t reflect.Type, chain []int, whole bool) bool {
+	for n, fi := range chain {
 		f := t.Field(fi)
-		if t = f.Type; t.Kind() == reflect.Pointer {
-			if !f.IsExported() {
-				return true
-			}
-			t = t.Elem()
+		if !f.IsExported() && (!f.Anonymous || f.Type.Kind() != reflect.Struct || whole && n == len(chain)-1) {
+			return true
 		}
+		t = indirectType(f.Type)
 	}
 	return false
 }

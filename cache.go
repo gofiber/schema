@@ -831,8 +831,8 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 		}
 	}
 	info.requiredGroups = c.buildRequiredFields(info)
-	info.requiredBehindUnexported = slices.ContainsFunc(info.requiredGroups, func(g requiredGroup) bool {
-		return behindUnexportedPointer(t, g.index)
+	info.requiredUnexported = slices.ContainsFunc(info.requiredGroups, func(g requiredGroup) bool {
+		return mayBeUnreachable(t, g.index, g.fields[0].whole)
 	})
 	buildRequiredIndex(info)
 	info.direct = c.buildDirectPaths(info)
@@ -1393,9 +1393,9 @@ type structInfo struct {
 	requiredGroups       []requiredGroup
 	requiredPrefixes     map[string][]requiredPrefix
 	maxRequiredPrefixLen int
-	// requiredBehindUnexported is set if a required group's chain passes
-	// through an unexported pointer, the only kind dropUnreachable can drop.
-	requiredBehindUnexported bool
+	// requiredUnexported is set if dropUnreachable can drop a required group,
+	// see mayBeUnreachable.
+	requiredUnexported bool
 	// The required paths and prefixes lowercased, for keys in another case.
 	foldedRequiredPaths    map[string][]requiredPrefix
 	foldedRequiredPrefixes map[string][]requiredPrefix

@@ -73,6 +73,8 @@ type Person struct {
 }
 ```
 
+A `required` field that the decoder cannot set, such as an unexported one, is reported missing even if its key is sent, as the value would be lost.
+
 A `required` field of a struct in a slice is required of each element that a key names, as `phones.1.label` names `phones.1`: with a required `number` in `Phones []Phone`, `phones.1.label=home` alone is refused, as `phones.1.number` is missing. An element that no key names, such as `phones.0` there, is not checked. A required slice that leads back to its element's own struct, such as `Kids []Tree` in `Tree`, would require an element of its own in each element, without end, so it is required only of the destination.
 
 The supported field types in the struct are:

@@ -6602,13 +6602,13 @@ func TestFieldReachable(t *testing.T) {
 	}
 	v := reflect.ValueOf(&outer{}).Elem()
 	// A nil exported pointer is allocated by the walk, so what lies below it decides.
-	if fieldReachable(v, []int{0, 0, 0}) {
+	if fieldReachable(v, []int{0, 0, 0}, false) {
 		t.Fatal("field below a nil unexported pointer reported reachable")
 	}
-	if !fieldReachable(v, []int{1, 0}) {
+	if !fieldReachable(v, []int{1, 0}, false) {
 		t.Fatal("field below a nil exported pointer reported unreachable")
 	}
-	if !fieldReachable(reflect.ValueOf(1), []int{0}) {
+	if !fieldReachable(reflect.ValueOf(1), []int{0}, false) {
 		t.Fatal("a value that is no struct is left to the decode path")
 	}
 }
@@ -10067,5 +10067,113 @@ func TestEmbeddedPointersLeftNil(t *testing.T) {
 	}
 	if NewDecoder().cache.get(reflect.TypeFor[plain]()).needsDefaultsWalk {
 		t.Error("embedded pointers that stay nil must not force the defaults walk")
+	}
+}
+
+type reachDetails struct {
+	Number string `schema:"number"`
+}
+
+type reachStrict struct {
+	Number string `schema:"number,required"`
+}
+
+type reachStamp struct{ V string }
+
+// A required embedded struct of an unexported type is provided by a key below
+// it wherever the decoder can apply one: held by value, or behind a pointer the
+// caller set. That it cannot be set itself says nothing about its fields, yet it
+// was reported missing beside the value the key had set.
+func TestRequiredEmbeddedStructReachedThroughItsFields(t *testing.T) {
+	t.Parallel()
+
+	type byPointer struct {
+		*reachDetails `schema:"details,required"`
+	}
+	type strict struct {
+		*reachStrict `schema:"details,required"`
+	}
+	type byValue struct {
+		reachStrict `schema:"details,required"`
+	}
+	type form struct {
+		Items []byValue  `schema:"items"`
+		Ptrs  []*strict  `schema:"ptrs"`
+		Named *byPointer `schema:"named"`
+	}
+	d := NewDecoder()
+	src := map[string][]string{"details.number": {"1"}}
+
+	p := byPointer{reachDetails: &reachDetails{}}
+	if err := d.Decode(&p, src); err != nil || p.Number != "1" {
+		t.Errorf("pointer set by the caller: got %v and %+v", err, p.reachDetails)
+	}
+	s := strict{reachStrict: &reachStrict{}}
+	if err := d.Decode(&s, src); err != nil || s.Number != "1" {
+		t.Errorf("with a required field: got %v and %+v", err, s.reachStrict)
+	}
+	var v byValue
+	if err := d.Decode(&v, src); err != nil || v.Number != "1" {
+		t.Errorf("by value: got %v and %+v", err, v)
+	}
+	f := form{Ptrs: []*strict{{reachStrict: &reachStrict{}}}}
+	if err := d.Decode(&f, map[string][]string{"items.0.details.number": {"2"}, "ptrs.0.details.number": {"3"}}); err != nil ||
+		f.Items[0].Number != "2" || f.Ptrs[0].Number != "3" {
+		t.Errorf("in elements: got %v and %+v", err, f)
+	}
+
+	// Behind a nil pointer that cannot be set the key is dropped, whether or
+	// not a field below is required too.
+	requireMissing(t, d.Decode(&byPointer{}, src), "details")
+	requireMissing(t, d.Decode(&strict{}, src), "details", "details.number")
+
+	// One decoded as a whole has no key below it, and its own cannot set it.
+	type whole struct {
+		*reachStamp `schema:"stamp,required"`
+	}
+	type wholeValue struct {
+		reachStamp `schema:"stamp,required"`
+	}
+	d.RegisterConverter(reachStamp{}, func(s string) reflect.Value { return reflect.ValueOf(reachStamp{V: s}) })
+	requireMissing(t, d.Decode(&whole{reachStamp: &reachStamp{}}, map[string][]string{"stamp": {"x"}}), "stamp")
+	requireMissing(t, d.Decode(&wholeValue{}, map[string][]string{"stamp": {"x"}}), "stamp")
+}
+
+// A field the decoder cannot set is missing whatever its key sends, as the
+// value is lost: an unexported one, or one of a struct held by an unexported
+// field. That was so only beside an unexported embedded pointer with a
+// required field of its own.
+func TestRequiredUnexportedFieldIsMissing(t *testing.T) {
+	t.Parallel()
+
+	type inner struct {
+		Key string `schema:"key,required"`
+	}
+	type S struct {
+		name  string `schema:"name,required"`
+		cfg   inner  `schema:"cfg"`
+		Name  string `schema:"public,required"`
+		inner `schema:"in"`
+	}
+	type list struct {
+		Items []S `schema:"items"`
+	}
+	src := map[string][]string{"name": {"x"}, "cfg.key": {"x"}, "public": {"x"}, "in.key": {"x"}}
+	keys, values := []string{"name", "cfg.key", "public", "in.key"}, []string{"x", "x", "x", "x"}
+	below := map[string][]string{}
+	for key, val := range src {
+		below["items.0."+key] = val
+	}
+	for _, zeroEmpty := range []bool{false, true} {
+		d := NewDecoder()
+		d.ZeroEmpty(zeroEmpty)
+		var s S
+		requireMissing(t, d.Decode(&s, src), "name", "cfg.key")
+		requireMissing(t, d.DecodeValues(&s, keys, values), "name", "cfg.key")
+		if s.name != "" || s.cfg.Key != "" || s.Name != "x" || s.Key != "x" {
+			t.Errorf("got %+v, want the exported fields alone set", s)
+		}
+		var l list
+		requireMissing(t, d.Decode(&l, below), "items.0.name", "items.0.cfg.key")
 	}
 }

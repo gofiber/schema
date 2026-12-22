@@ -28,6 +28,7 @@ type elementPlan struct {
 type elementCheck struct {
 	chain []int  // the field's index chain from the element's struct
 	key   string // the group's key, which errors name below the element's
+	whole bool   // the field is decoded as a whole, see fieldReachable
 	// How a key that ends at the field, or one below it, is told empty: by
 	// its last value, by its having no file, or only by its having no value
 	// at all, see isEmpty. A key below a map field gives one entry, told as
@@ -86,7 +87,7 @@ func (c *cache) elementPlan(info *structInfo) *elementPlan {
 		if f.elemStruct != nil && c.requiresBack(f.elemStruct, info.typ, map[reflect.Type]bool{}) {
 			continue
 		}
-		check := elementCheck{chain: g.index, key: g.key, ends: emptinessOf(f.typ), below: emptyWithoutValues, assigns: f.mapValue == nil}
+		check := elementCheck{chain: g.index, key: g.key, whole: f.whole, ends: emptinessOf(f.typ), below: emptyWithoutValues, assigns: f.mapValue == nil}
 		if !check.assigns {
 			check.below = emptinessOf(f.typ.Elem())
 		}
@@ -483,10 +484,10 @@ func (e *elementChecks) missing(c *cache, root *structInfo, dst reflect.Value, e
 		}
 		for bit := range plan.checks {
 			if word, mask := e.word(st, bit); *word&mask != 0 {
-				// A key the decoder dropped below an unsettable nil pointer
+				// A key the decoder dropped, as its field cannot be set,
 				// provides nothing: the check is missing as for any key the
 				// decoder could not apply (issue #127).
-				if !plan.info.requiredBehindUnexported || !made() || fieldReachable(elem, plan.checks[bit].chain) {
+				if !plan.info.requiredUnexported || !made() || fieldReachable(elem, plan.checks[bit].chain, plan.checks[bit].whole) {
 					continue
 				}
 			} else if !made() {
