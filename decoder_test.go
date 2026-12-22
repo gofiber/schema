@@ -9895,3 +9895,85 @@ func TestRequiredAndDefaultThroughTakenName(t *testing.T) {
 		t.Fatalf("decoded %+v, want the default", s)
 	}
 }
+
+type (
+	wholeRows  []map[string]string // a slice whose elements nothing decodes
+	wholeFlags map[string]bool
+	wholePair  [2]complex128 // an array whose elements nothing decodes
+	wholeSet   map[string]bool
+)
+
+func (s *wholeSet) UnmarshalText(text []byte) error {
+	*s = wholeSet{string(text): true}
+	return nil
+}
+
+// A type with a converter or encoding.TextUnmarshaler is decoded as a whole
+// whatever its kind and whatever it holds: as a field, behind a pointer, in a
+// slice, and as the value of a map. A slice or array type was judged by its
+// elements even with a converter of its own, and a map of map types was refused
+// before asking whether they decode themselves, though a map of pointers to
+// them was not.
+func TestDecodeWholeTypesOfAnyKind(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		Rows      wholeRows            `schema:"rows"`
+		RowsPtr   *wholeRows           `schema:"rowsptr"`
+		RowsList  []wholeRows          `schema:"rowslist"`
+		RowsMap   map[string]wholeRows `schema:"rowsmap"`
+		Pair      wholePair            `schema:"pair"`
+		PairPtr   *wholePair           `schema:"pairptr"`
+		PairList  []wholePair          `schema:"pairlist"`
+		PairPtrs  []*wholePair         `schema:"pairptrs"`
+		PairMap   map[string]wholePair `schema:"pairmap"`
+		Flags     wholeFlags
+		FlagsMap  map[string]wholeFlags   `schema:"flagsmap"`
+		FlagsPtrs map[string]*wholeFlags  `schema:"flagsptrs"`
+		FlagsList map[string][]wholeFlags `schema:"flagslist"`
+		SetMap    map[string]wholeSet     `schema:"setmap"`
+		Required  map[string]wholeSet     `schema:"required,required"`
+	}
+	d := NewDecoder()
+	d.RegisterConverter(wholeRows{}, func(s string) reflect.Value { return reflect.ValueOf(wholeRows{{"v": s}}) })
+	d.RegisterConverter(wholePair{}, func(s string) reflect.Value { return reflect.ValueOf(wholePair{complex(float64(len(s)), 0)}) })
+	d.RegisterConverter(wholeFlags{}, func(s string) reflect.Value { return reflect.ValueOf(wholeFlags{s: true}) })
+
+	var s S
+	err := d.Decode(&s, map[string][]string{
+		"rows": {"a"}, "rowsptr": {"b"}, "rowslist": {"c", "d"}, "rowsmap.k": {"e"},
+		"pair": {"1"}, "pairptr": {"22"}, "pairlist": {"333", "1"}, "pairptrs": {"1"}, "pairmap.k": {"22"},
+		"flags": {"f"}, "flagsmap.k": {"g"}, "flagsptrs.k": {"h"}, "flagslist.k": {"i", "j"},
+		"setmap.k": {"x"}, "setmap.l": {"y"}, "required.k": {"z"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := S{
+		Rows: wholeRows{{"v": "a"}}, RowsPtr: &wholeRows{{"v": "b"}}, RowsList: []wholeRows{{{"v": "c"}}, {{"v": "d"}}},
+		RowsMap: map[string]wholeRows{"k": {{"v": "e"}}},
+		Pair:    wholePair{1}, PairPtr: &wholePair{2}, PairList: []wholePair{{3}, {1}}, PairPtrs: []*wholePair{{1}},
+		PairMap: map[string]wholePair{"k": {2}},
+		Flags:   wholeFlags{"f": true}, FlagsMap: map[string]wholeFlags{"k": {"g": true}},
+		FlagsPtrs: map[string]*wholeFlags{"k": {"h": true}}, FlagsList: map[string][]wholeFlags{"k": {{"i": true}, {"j": true}}},
+		SetMap: map[string]wholeSet{"k": {"x": true}, "l": {"y": true}}, Required: map[string]wholeSet{"k": {"z": true}},
+	}
+	if !reflect.DeepEqual(s, want) {
+		t.Errorf("got  %+v\nwant %+v", s, want)
+	}
+}
+
+type mapOfItself map[string]mapOfItself
+
+// A map type that holds itself has no value to decode, and describing one ends.
+func TestDecodeMapOfItselfIgnored(t *testing.T) {
+	t.Parallel()
+
+	var s struct {
+		M mapOfItself `schema:"m"`
+	}
+	err := NewDecoder().Decode(&s, map[string][]string{"m.a": {"x"}, "m.a.b": {"x"}})
+	if errs, ok := err.(MultiError); !ok || len(errs) != 2 || !errors.As(errs["m.a"], new(UnknownKeyError)) || !errors.As(errs["m.a.b"], new(UnknownKeyError)) {
+		t.Errorf("got %v, want two unknown keys", err)
+	}
+}

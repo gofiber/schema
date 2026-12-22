@@ -1182,8 +1182,7 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 	}
 	name, _ := parseTag(field.Tag.Get(tag))
 	tagged := name != ""
-	if field.Type.Kind() == reflect.Map && c.converter(field.Type) == nil &&
-		!isTextUnmarshaler(reflect.Zero(field.Type)).IsValid {
+	if c.isKeyedMap(field.Type) {
 		return c.createMapField(field, alias, canonicalAlias, options, tag, tagged)
 	}
 	// Check if the type is supported and don't cache it if not.
@@ -1200,6 +1199,8 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 			ft = ft.Elem()
 		}
 	}
+	// What the field, or an element of its slice, is as a whole.
+	one := ft
 	if ft.Kind() == reflect.Array {
 		ft = ft.Elem()
 		if ft.Kind() == reflect.Pointer {
@@ -1207,10 +1208,12 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 		}
 	}
 	if isStruct = ft.Kind() == reflect.Struct; !isStruct {
-		// A type that unmarshals itself is decoded as a whole, and a slice of
-		// them element by element, whatever their kind: a map, a slice such
-		// as net.IP, or a slice of either.
-		if c.converter(ft) == nil && getBuiltinConverter(ft.Kind()) == nil && !m.IsValid {
+		// A type that unmarshals itself or has a converter is decoded as a
+		// whole, and a slice of them element by element, whatever their kind
+		// and whatever they hold: a map, a slice such as net.IP, an array, or
+		// a slice of any of them.
+		if c.converter(ft) == nil && getBuiltinConverter(ft.Kind()) == nil && !m.IsValid &&
+			c.converter(one) == nil && c.converter(indirectType(field.Type)) == nil {
 			// Type is not supported.
 			return nil
 		}
@@ -1280,6 +1283,13 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 	return f
 }
 
+// isKeyedMap reports whether t is a map type that neither a converter nor
+// encoding.TextUnmarshaler decodes as a whole, so that only keys below a field
+// of it could fill it.
+func (c *cache) isKeyedMap(t reflect.Type) bool {
+	return t.Kind() == reflect.Map && c.converter(t) == nil && !isTextUnmarshaler(reflect.Zero(t)).IsValid
+}
+
 // createMapField creates the fieldInfo for a map field, which is decoded from
 // keys of the form "<alias>.<key>", one map entry per key. Only maps with
 // string keys are supported, and only values the decoder fills from text:
@@ -1288,7 +1298,7 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 // otherwise decodable, so any other map field is ignored, as before.
 func (c *cache) createMapField(field reflect.StructField, alias, canonicalAlias string, options tagOptions, tag string, tagged bool) *fieldInfo {
 	t := field.Type
-	if t.Key().Kind() != reflect.String || t.Elem().Kind() == reflect.Map {
+	if t.Key().Kind() != reflect.String || c.isKeyedMap(t.Elem()) {
 		return nil
 	}
 	// The value is described as a field of the value type, so decode handles
