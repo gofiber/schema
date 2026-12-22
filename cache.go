@@ -831,6 +831,9 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 			}
 		}
 	}
+	// Work the namesakes out again with the promoted fields indexed: the tag
+	// of one can take the name of a field that was a namesake before.
+	info.namesakes = nil
 	info.addNamesakes()
 	for _, f := range info.fields {
 		if f.mapValue != nil {
@@ -1478,7 +1481,7 @@ func (i *structInfo) addNamesakes() {
 		if f.promotes() || !f.spelledOnly && (first.alias == f.alias || first.promotes()) {
 			continue
 		}
-		if g := i.fieldsByName[f.alias]; g != nil && g.alias == f.alias {
+		if g := i.fieldsByName[f.alias]; g != nil && g.alias == f.alias && !g.promotes() {
 			continue // a tag, which under ExactNames comes before a Go name
 		}
 		if _, exists := i.namesakes[f.alias]; exists {

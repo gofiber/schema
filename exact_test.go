@@ -760,3 +760,52 @@ func TestExactNamesRequiredBesideTagsSpelledAsItIs(t *testing.T) {
 	}
 	requireMissing(t, d.DecodeValues(&none, []string{"a", "A"}, []string{"1", "2"}), "A")
 }
+
+type TwinTagged struct {
+	Tag string `schema:"Id,required"`
+}
+
+// A promoted field's tag comes before a Go name spelled like it, even when
+// another Go name differs from that one only in case. The Go name used to take
+// the key, and no key provided the promoted field.
+func TestExactNamesPromotedTagBesideUntaggedTwins(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		TwinTagged
+		ID string
+		Id string //nolint:revive // two names that differ only in case
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	keys, values := splitPairs("Id=a&ID=b")
+	want := S{TwinTagged: TwinTagged{Tag: "a"}, ID: "b"}
+	var got S
+	if err := d.DecodeValues(&got, keys, values); err != nil || got != want {
+		t.Errorf("got %+v and %v, want %+v", got, err, want)
+	}
+}
+
+type TwinEmbedded struct {
+	Other string `schema:"other"`
+}
+
+// An embedded struct tagged with a field's Go name does not take the name from
+// the field, even when another Go name differs from it only in case.
+func TestExactNamesUntaggedTwinsBesideAnEmbeddedTag(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		TwinEmbedded `schema:"Id"`
+		ID           string
+		Id           string //nolint:revive // two names that differ only in case
+	}
+	d := NewDecoder()
+	d.ExactNames(true)
+	keys, values := splitPairs("Id=a&ID=b&other=c")
+	want := S{TwinEmbedded: TwinEmbedded{Other: "c"}, ID: "b", Id: "a"}
+	var got S
+	if err := d.DecodeValues(&got, keys, values); err != nil || got != want {
+		t.Errorf("got %+v and %v, want %+v", got, err, want)
+	}
+}
