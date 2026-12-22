@@ -12,29 +12,29 @@ import (
 	utils "github.com/gofiber/utils/v2"
 )
 
-// Converter converts a source value to a custom type. An invalid (zero)
-// reflect.Value reports that the value does not convert; the resulting
-// ConversionError carries no Err, as Converter has no way to say why. Use
+// Converter converts a source value to a custom type. It returns an invalid
+// (zero) reflect.Value for a value that does not convert. The resulting
+// ConversionError then has no Err, as a Converter has no way to say why. Use
 // ConverterE to report the reason.
 type Converter func(string) reflect.Value
 
 // ConverterE is a Converter that reports why a value does not convert. A
-// non-nil error fails the conversion, whatever value is returned with it,
-// and is kept as the Err of the resulting ConversionError, whose message
-// then ends in its text, as for an encoding.TextUnmarshaler that fails. An
-// invalid reflect.Value with a nil error fails as a Converter's does.
+// non-nil error fails the conversion, whatever value is returned with it. The
+// ConversionError keeps the error as its Err and ends its message in the
+// error's text, as for an encoding.TextUnmarshaler that fails. An invalid
+// reflect.Value with a nil error fails as a Converter's does.
 type ConverterE func(string) (reflect.Value, error)
 
-// valueConverter is a converter of either kind; exactly one field is set.
-// Plain converters are called directly rather than wrapped in a ConverterE,
-// which would add an indirect call to every conversion.
+// valueConverter is a converter of either kind, with exactly one field set.
+// Plain converters are called directly, as wrapping them in a ConverterE would
+// add an indirect call to every conversion.
 type valueConverter struct {
 	plain   Converter
 	withErr ConverterE
 }
 
-// convert runs the converter. The conversion failed when the error is
-// non-nil or the value is invalid; callers check both.
+// convert runs the converter. The conversion failed if the error is non-nil or
+// the value is invalid, so callers check both.
 func (vc valueConverter) convert(s string) (reflect.Value, error) {
 	if vc.withErr != nil {
 		return vc.withErr(s)
@@ -60,7 +60,7 @@ var (
 	uint64Type   = reflect.Uint64
 )
 
-// builtinConverters is the single source of truth for type converters.
+// builtinConverters holds the converter of each builtin kind.
 var builtinConverters = map[reflect.Kind]Converter{
 	boolType:    convertBool,
 	float32Type: convertFloat32,
@@ -271,10 +271,10 @@ func parseNativeBool(s string) (bool, bool) {
 	return b, err == nil
 }
 
-// setScalar parses val and stores it at p, a field of the builtin kind k,
-// named or not, which can be set, as setBuiltinKind sets one through a
-// reflect.Value: a named type has the layout of its kind's own. It reports
-// whether val parsed, and stores nothing if not.
+// setScalar parses val and stores it at p, a settable field of the builtin kind
+// k. The field's type may be a named one, which has the layout of its kind's
+// own. It does what setBuiltinKind does through a reflect.Value. It reports
+// whether val parsed, and stores nothing if it did not.
 func setScalar(p unsafe.Pointer, k reflect.Kind, val string) bool {
 	switch k {
 	case reflect.String:
@@ -333,8 +333,8 @@ func put[T any](p unsafe.Pointer, v T, ok bool) bool {
 
 // setBuiltinKind parses val and assigns it directly into v for builtin
 // convertible kinds, avoiding the reflect.Value boxing of the Converter API.
-// handled reports whether the kind is builtin-convertible; ok reports whether
-// val parsed successfully. v is only modified on success.
+// handled reports whether the kind is builtin-convertible, and ok whether val
+// parsed. v is only modified on success.
 func setBuiltinKind(v reflect.Value, k reflect.Kind, val string) (handled, ok bool) {
 	switch k {
 	case boolType:

@@ -24,31 +24,33 @@ import (
 
 const (
 	defaultMaxSize = 16000
-	// maxAllocBytes bounds the slices and pointer targets one call allocates: keys reach new ones per parent
-	// element or pointer path, a key's values size the slice they decode to, and the index limit bounds how
-	// many elements a slice grows to but not their size, so no per-field limit bounds them.
+	// maxAllocBytes bounds the slices and pointer targets one call allocates.
+	// No per-field limit bounds them: keys reach new ones per parent element or
+	// pointer path, and a key's values size the slice they decode to. The index
+	// limit bounds how many elements a slice grows to, but not their size.
 	maxAllocBytes = 8 << 20
 )
 
-// errNotPointerToStruct is returned by Decode for invalid destinations;
-// hoisted so the check does not allocate on every call.
+// errNotPointerToStruct is returned by Decode for invalid destinations. It is a
+// package variable so that the check does not allocate on every call.
 var errNotPointerToStruct = errors.New("schema: interface must be a pointer to struct")
 
 var errAllocLimit = errors.New("schema: keys allocate past the per-call limit")
 
 // errValuesChanged reports values that yield more items than the commas they
-// held when their decode began allow for, as values a converter rewrites
-// while it runs can.
+// held when their decode began allow for. That can happen when a converter
+// rewrites the values while it runs.
 var errValuesChanged = errors.New("schema: values changed while being decoded")
 
-// fileKeyValues stands in for the value of a multipart file's key in the
-// decode view. Nothing writes through a source map's values and the map it
-// goes into is this package's own copy, so one slice serves every file key.
+// fileKeyValues stands in for the value of a multipart file's key in the decode
+// view. Nothing writes through a source map's values, and the map it goes into
+// is this package's own copy, so one slice serves every file key.
 var fileKeyValues = []string{""}
 
 // valuesOfFileKey returns the values a key of the files map decodes with:
-// fileKeyValues, or none for an empty list. Such a list holds no file, as a
-// key with no values holds no value, so a required field it names is missing.
+// fileKeyValues, or none for an empty list. An empty list holds no file, just
+// as a key with no values holds no value, so a required field it names is
+// missing.
 func valuesOfFileKey(files []*multipart.FileHeader) []string {
 	if len(files) == 0 {
 		return nil
@@ -78,15 +80,14 @@ func (d *Decoder) SetAliasTag(tag string) {
 	d.cache.l.Unlock()
 }
 
-// ZeroEmpty controls the behaviour when the decoder encounters empty values
-// in a map.
-// If z is true and a key in the map has the empty string as a value
-// then the corresponding struct field is set to the zero value, unless no
-// value could set it, as for a struct without a converter or TextUnmarshaler.
-// If z is false then empty strings are ignored.
+// ZeroEmpty controls the behaviour when the decoder encounters empty values in
+// a map. If z is true and a key in the map has the empty string as a value then
+// the corresponding struct field is set to the zero value. A field that no
+// value could set is left alone, such as a struct without a converter or
+// TextUnmarshaler. If z is false then empty strings are ignored.
 //
-// The default value is false, that is empty values do not change
-// the value of the struct field.
+// The default value is false, that is empty values do not change the value of
+// the struct field.
 func (d *Decoder) ZeroEmpty(z bool) {
 	d.zeroEmpty = z
 }
@@ -103,17 +104,23 @@ func (d *Decoder) IgnoreUnknownKeys(i bool) {
 	d.ignoreUnknownKeys = i
 }
 
-// ExactNames controls how strictly a key has to name a field.
-// If e is true, a field with a name in its tag matches only that name as
-// written, a promoted field only its own name and not through the name of the
-// struct it is embedded in, and a slice index only in plain digits ("items.0",
-// not "items.00"). A field without a name in its tag still matches its Go name
-// in any case. A key in another spelling names no field: it is an unknown
-// key and fills no required field. A field shadows an embedded struct of its
-// name, so a key through that name reaches the field's fields only.
+// ExactNames controls how strictly a key has to name a field. If e is true:
 //
-// The default value is false: keys match case-insensitively, and promoted
-// fields also through the embedded struct's name.
+//   - A field with a name in its tag matches only that name as written.
+//   - A field without a name in its tag still matches its Go name in any case.
+//   - A promoted field matches only its own name, and is not reached through the
+//     name of the struct it is embedded in.
+//   - A slice index matches only in plain digits ("items.0", not "items.00").
+//   - A field shadows an embedded struct of its name, so a key through that name
+//     reaches only the field's own fields.
+//
+// A key in another spelling is an unknown key and fills no required field.
+//
+// The default value is false. Keys then match case-insensitively, and reach
+// promoted fields also through the embedded struct's name. If the names of two
+// fields at the same embedding depth differ only in case, a key spelled exactly
+// like one of them goes to that field. A struct's own field shadows promoted
+// ones in any case.
 func (d *Decoder) ExactNames(e bool) {
 	d.cache.l.Lock()
 	d.cache.exact = e
@@ -121,25 +128,28 @@ func (d *Decoder) ExactNames(e bool) {
 	d.cache.l.Unlock()
 }
 
-// MaxSize limits the size of slices for URL nested arrays or object arrays.
-// Choose MaxSize carefully; large values may create many zero-value slice elements.
-// Example: "items.100000=apple" would create a slice with 100,000 empty strings.
+// MaxSize limits the index a key may name in a slice of structs. A higher index
+// is refused. Indexes above 1000 are refused whatever the size set here, so a
+// larger size, such as the default, has no effect of its own.
+//
+// Choose MaxSize carefully, as a slice grows to hold the index named. The key
+// "items.1000.name" alone creates 1,001 elements, all but one of them zero.
 func (d *Decoder) MaxSize(size int) {
 	d.maxSize = size
 }
 
-// RegisterConverter registers a converter function for a custom type,
-// replacing any converter registered for the type before, including one
+// RegisterConverter registers a converter function for a custom type. It
+// replaces any converter registered for the type before, including one
 // registered with RegisterConverterE.
 func (d *Decoder) RegisterConverter(value any, converterFunc Converter) {
 	d.cache.registerConverter(value, converterFunc)
 }
 
 // RegisterConverterE registers a converter function for a custom type that
-// reports why a value does not convert: a non-nil error fails the conversion
-// and is kept as the Err of the returned ConversionError. It replaces any
-// converter registered for the type before, including one registered with
-// RegisterConverter.
+// reports why a value does not convert. A non-nil error fails the conversion
+// and is kept as the Err of the returned ConversionError. RegisterConverterE
+// replaces any converter registered for the type before, including one
+// registered with RegisterConverter.
 func (d *Decoder) RegisterConverterE(value any, converterFunc ConverterE) {
 	d.cache.registerConverterE(value, converterFunc)
 }
@@ -175,21 +185,22 @@ func (d *Decoder) Decode(dst any, src map[string][]string, files ...map[string][
 	return d.decodeSource(dst, src, nil, multipartFiles)
 }
 
-// DecodeValues decodes key/value pairs to a struct as Decode decodes the map
-// they make: values[i] is a value of the key keys[i], and a key given more
-// than once has all of its values, in the order given. It saves a caller that
-// has the pairs one at a time, as a parsed query string does, building that
-// map, and saves the decode iterating it.
+// DecodeValues decodes key/value pairs to a struct, as Decode decodes the map
+// they make. values[i] is a value of the key keys[i], and a key given more than
+// once has all of its values, in the order given. A caller that has the pairs
+// one at a time, as from a parsed query string, does not have to build that
+// map, and the decode does not have to iterate it.
 //
-// Where several keys name the same field, as keys that differ only in case
-// do, the keys decode in the order of their first pairs, so the key given
-// first the latest wins; Decode lets whichever its map yields last win.
+// Several keys can name the same field, such as keys that differ only in case.
+// DecodeValues decodes the keys in the order of their first pairs, so the key
+// whose first pair comes last wins. With Decode, the key that the map yields
+// last wins.
 //
-// Files decode in the same pass, as Decode decodes them. A map has no order,
-// so the files' keys decode first and in sorted order: of the keys that name
-// one file field the last in that order wins, also over an earlier key's files
-// in a slice field, and a file's key replaces the values a pair gives it, as
-// in Decode.
+// Files are decoded in the same pass, as Decode decodes them. A map has no
+// order, so the files' keys are decoded first, in sorted order. If several of
+// them name one file field, the last in that order wins, and in a slice field
+// it replaces the files of an earlier key. A file's key replaces the values a
+// pair gives it, as in Decode.
 //
 // The first parameter must be a pointer to a struct, and keys and values must
 // be the same length. The slices are only read, and only during the call.
@@ -242,11 +253,11 @@ func (d *Decoder) DecodeValues(dst any, keys, values []string, files ...map[stri
 }
 
 // maxPooledPairs is the most pairs DecodeValues indexes in an array of
-// indexPool; for more it allocates one.
+// indexPool. For more it allocates one.
 const maxPooledPairs = 256
 
-// indexPool holds arrays that index up to maxPooledPairs pairs, for calls of
-// more than maxInlinePairs, which would otherwise allocate one each.
+// indexPool holds arrays that index up to maxPooledPairs pairs. Calls with more
+// than maxInlinePairs pairs use them, and would otherwise allocate one each.
 var indexPool = sync.Pool{New: func() any { return new([4 * maxPooledPairs]int32) }}
 
 // acquireIndex returns an array of indexPool.
@@ -255,14 +266,14 @@ func acquireIndex() *[4 * maxPooledPairs]int32 {
 	return a
 }
 
-// maxInlineFilePairs is how many pairs, files' keys included, DecodeValues
-// lays out for files in arrays on its own stack; more go in slices
-// allocated for the call.
+// maxInlineFilePairs is how many pairs, files' keys included, DecodeValues lays
+// out for files in arrays on its own stack. More go in slices allocated for the
+// call.
 const maxInlineFilePairs = 16
 
-// withFileKeys returns the pairs DecodeValues decodes with files: the files'
-// keys, sorted, then the pairs whose key no file has, appended to keyBuf and
-// valueBuf.
+// withFileKeys returns the pairs that DecodeValues decodes when it is given
+// files, appended to keyBuf and valueBuf. The files' keys come first, sorted,
+// and then the pairs whose key no file has.
 func withFileKeys(files map[string][]*multipart.FileHeader, keys, values, keyBuf, valueBuf []string) ([]string, []string) {
 	if n := len(files) + len(keys); n > cap(keyBuf) {
 		keyBuf, valueBuf = make([]string, 0, n), make([]string, 0, n)
@@ -278,9 +289,10 @@ func withFileKeys(files map[string][]*multipart.FileHeader, keys, values, keyBuf
 	return allKeys, allValues
 }
 
-// decodeSource decodes the map Decode was given, or the pairs DecodeValues was,
-// into dst, with the files. They come apart so that copying the map's entries
-// cannot take the pairs' index, held on DecodeValues' stack, to the heap.
+// decodeSource decodes the map Decode was given, or the pairs DecodeValues was
+// given, into dst, with the files. The two come as separate parameters so that
+// copying the map's entries cannot take the pairs' index, held on DecodeValues'
+// stack, to the heap.
 func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex, multipartFiles map[string][]*multipart.FileHeader) (err error) {
 	v := reflect.ValueOf(dst)
 	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
@@ -391,7 +403,7 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 		// below may take.
 		grow.used = w.grow.used
 	}
-	if rootInfo.requiredBehindUnexported && pending < len(rootInfo.requiredGroups) {
+	if rootInfo.requiredUnexported && pending < len(rootInfo.requiredGroups) {
 		pending = dropUnreachable(rootInfo.requiredGroups, satisfied, pending, v)
 	}
 	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
@@ -406,9 +418,9 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 }
 
 // decodeKey decodes the values of one source key into v, the struct whose
-// metadata is rootInfo, and returns errs with any error it met added, and
-// pending less the required groups the key settles in satisfied; those of the
-// slice elements it names it settles in *elems.
+// metadata is rootInfo. It returns errs with any error it met added, and
+// pending less the required groups the key settles in satisfied. The required
+// checks of the slice elements the key names it settles in *elems.
 func (d *Decoder) decodeKey(
 	v reflect.Value, rootInfo *structInfo, files map[string][]*multipart.FileHeader, grow *growTracker,
 	elems **elementChecks, satisfied, decided []uint64, path string, values []string, errs MultiError, pending int,
@@ -452,18 +464,18 @@ func (d *Decoder) decodeKey(
 	return errs, pending
 }
 
-// setDefaults sets the default values when the `default` tag is specified,
-// default is supported on basic/primitive types and their pointers,
-// nested structs can also have default tags
+// The errors setDefaults reports for a field whose default option cannot be
+// used.
 var (
 	errUnsupportedDefault = errors.New("default option is supported only on: bool, float variants, string, unit variants types or their corresponding pointers or slices")
 	errRequiredDefault    = errors.New("required fields cannot have a default value")
 )
 
 // resolveDefault converts the field's default option once, when the struct
-// metadata is built, so setDefaults assigns a resolved value on every call
-// instead of converting the string each time. Slice and pointer defaults are
-// still instantiated per call, so no two decoded values share one.
+// metadata is built, so that setDefaults assigns a resolved value on every call
+// without converting the string again. The option is supported on basic types,
+// and on pointers to and slices of them. Slice and pointer defaults are still
+// created per call, so no two decoded values share one.
 func (f *fieldInfo) resolveDefault() {
 	if f.defaultValue == "" {
 		return
@@ -510,9 +522,9 @@ func (f *fieldInfo) resolveDefault() {
 }
 
 // setDefault sets the default of the field f in v, a zero field that can be
-// set, if it has one: a fresh slice or pointer, counted toward grow as at
-// least floor bytes, so that no two decoded values share one. It reports
-// false, setting nothing, when grow refuses that.
+// set, if it has one. A slice or pointer is made fresh, so that no two decoded
+// values share one, and counts toward grow as at least floor bytes. When grow
+// refuses that, setDefault sets nothing and reports false.
 func setDefault(f *fieldInfo, v reflect.Value, grow *growTracker, floor uintptr) bool {
 	def := f.def
 	switch {
@@ -561,50 +573,53 @@ func setDefault(f *fieldInfo, v reflect.Value, grow *growTracker, floor uintptr)
 	return true
 }
 
-// defaultsWalk is the state of one setDefaults walk: the structs walked so
-// far. A destination the caller filled can hold a struct in several places,
-// under two pointers, or under a pointer and by value in another struct, and
-// can hold a pointer back to a struct the walk is inside. Each struct is
-// walked once, by the walk that reaches it first. A second walk would find
-// nothing left to do, and around a cycle it would recurse until the stack ran
-// out, a fatal error no recover catches.
+// defaultsWalk is the state of one setDefaults walk: the structs walked so far.
 //
-// A struct is reached through a pointer the walk follows, or by the walk of
-// the struct that holds it, by value or behind an embedded pointer: when that
-// walk starts, so that no pointer followed from there takes it first.
+// A destination the caller filled can hold a struct in several places, under
+// two pointers, or under a pointer and by value in another struct. It can also
+// hold a pointer back to a struct the walk is inside. Each struct is walked
+// once, by the walk that reaches it first. A second walk would find nothing
+// left to do, and around a cycle it would recurse until the stack ran out, a
+// fatal error no recover catches.
 //
-// The record of the fields that keys named is not part of it. The structs
-// recorded go to the heap when there are many, and what is kept beside them
-// is then taken to go there as well, which would move the record off the
-// stack Decode keeps it on.
+// The walk reaches a struct through a pointer it follows, or from the struct
+// that holds it by value or behind an embedded pointer. In the second case it
+// claims the struct when the walk of the holder starts, so that no pointer
+// followed from there takes it first.
+//
+// The record of the fields that keys named is not part of defaultsWalk. The
+// structs recorded go to the heap when there are many, and the compiler takes
+// what is kept beside them to go there as well. That would move the record off
+// the stack Decode keeps it on.
 type defaultsWalk struct {
 	// root describes the destination, for pointed.
 	root *structInfo
-	// tracking is set once a struct can be reached a second time: from the
-	// first pointer the walk follows, or from the start for a plan in which
-	// two structs can be one (see defaultsPlan.aliases). Until then nothing
-	// but the destination is recorded, which is what nearly every walk does.
+	// tracking is set once a struct can be reached a second time. That is from
+	// the first pointer the walk follows, or from the start for a plan in which
+	// two structs can be one (see defaultsPlan.aliases). Until then only the
+	// destination is recorded, which is what nearly every walk does.
 	tracking bool
-	// pointed holds the types of the structs a pointer can lead to, once
-	// the walk has asked for them; see cache.pointedTypes.
+	// pointed holds the types of the structs a pointer can lead to, once the
+	// walk has asked for them (see cache.pointedTypes).
 	pointed *pointedSet
-	// walked holds the first structs walked, and all of them move to more
-	// when there are more than fit. Every set pointer to a struct with
-	// something to default takes a place, so there is room for those of a
-	// wide destination.
+	// walked holds the first structs walked. When there are more than fit, all
+	// of them move to more. Every set pointer to a struct with something to
+	// default takes a place, so there is room for those of a wide destination.
 	walked [16]walkedStruct
 	n      int
 	more   walkedSet
 	// grow counts what the walk allocates in the structs it reaches through a
-	// pointer toward maxAllocBytes, on from what the keys allocated: the keys
+	// pointer toward maxAllocBytes, on top of what the keys allocated. The keys
 	// choose how many such structs there are, and the walk allocates in each.
-	// It counts in every such struct, also in those that were in the
-	// destination before the call. The walk cannot tell who made a struct, and
-	// one that the caller filled from the same request, with another decoder,
-	// is the client's choice as much as one a key made. What the walk
-	// allocates in the destination itself is bounded by the type, and not
-	// counted. The tracker is held here, by value, so that neither it nor the
-	// walk moves to the heap.
+	//
+	// It counts in every such struct, even one that was in the destination
+	// before the call. The walk cannot tell who made a struct, and one that the
+	// caller filled from the same request, with another decoder, is the
+	// client's choice as much as one a key made. What the walk allocates in the
+	// destination itself is bounded by the type and not counted.
+	//
+	// The tracker is held here by value, so that neither it nor the walk moves
+	// to the heap.
 	grow growTracker
 	// depth is the number of pointers the walk followed to the struct it is in.
 	depth int
@@ -612,8 +627,8 @@ type defaultsWalk struct {
 	refused bool
 }
 
-// tracker returns what the walk counts its allocations in the struct it is in
-// toward: nothing in the destination.
+// tracker returns what the walk's allocations in its current struct count
+// toward. For the destination that is nothing.
 func (w *defaultsWalk) tracker() *growTracker {
 	if w.depth == 0 {
 		return nil
@@ -621,11 +636,11 @@ func (w *defaultsWalk) tracker() *growTracker {
 	return &w.grow
 }
 
-// refuse reports, the first time, that the budget leaves no room for what the
-// default of the field name allocates. From then on the walk follows no
-// pointer, and in the structs it reached through one it allocates nothing,
-// though it still sets the defaults that allocate nothing there and in the
-// destination.
+// refuse reports, the first time only, that the budget leaves no room for what
+// the default of the field name allocates. From then on the walk follows no
+// pointer and allocates nothing in the structs it reached through one. It still
+// sets the defaults that allocate nothing there, and all those of the
+// destination itself.
 func (w *defaultsWalk) refuse(errs MultiError, name string) MultiError {
 	if w.refused {
 		return errs
@@ -635,11 +650,12 @@ func (w *defaultsWalk) refuse(errs MultiError, name string) MultiError {
 	return appendError(errs, "default-"+name, errAllocLimit)
 }
 
-// walkedStruct is a struct by address and type: a struct and its first field
-// share an address. Structs of size zero can share one too, but hold nothing
-// a default can be set in. The address stays a pointer, which the runtime
-// keeps right should the struct lie on a stack that moves; the type is kept
-// as typeAddr gives it, in one word, as type descriptors stay where they are.
+// walkedStruct is a struct by address and type, since a struct and its first
+// field share an address. Structs of size zero can share one too, but hold
+// nothing a default can be set in. The address stays a pointer, which the
+// runtime keeps right if the struct lies on a stack that moves. The type is
+// kept in one word, as typeAddr gives it, because type descriptors stay where
+// they are.
 type walkedStruct struct {
 	p unsafe.Pointer
 	t uintptr
@@ -650,7 +666,7 @@ func structAt(p unsafe.Pointer, t reflect.Type) walkedStruct {
 	return walkedStruct{p: p, t: typeAddr(t)}
 }
 
-// walkedSet is a set of structs for a walk that has many: a destination that
+// walkedSet is a set of structs for a walk that has many. A destination that
 // another decoder filled can be thousands of structs deep, and each is one
 // insertion. The slots are probed from the one the address hashes to, and the
 // set doubles when three quarters of them are taken.
@@ -702,7 +718,7 @@ func (set *walkedSet) slot(s walkedStruct) int {
 	}
 }
 
-// enter marks s walked, and reports whether it was not.
+// enter marks s walked, and reports whether it had not been.
 func (w *defaultsWalk) enter(s walkedStruct) bool {
 	if w.more.slots != nil {
 		return w.more.add(s)
@@ -722,19 +738,21 @@ func (w *defaultsWalk) enter(s walkedStruct) bool {
 }
 
 // providedFields records the fields with a default option that a key of the
-// call named and left zero: the ones the setDefaults walk finds zero and has
-// to leave so. The decoder resolves the key, so the record follows every
-// spelling the decoder accepts, whichever embedded structs the key names on
-// the way and through any pointer, and holds no key the decoder refused. A
-// field is recorded by address and type, as a walkedStruct is: a struct and
-// its first field share an address, but not a type.
+// call named and left zero. The setDefaults walk finds them zero and has to
+// leave them so.
+//
+// The decoder resolves the key, so the record follows every spelling the
+// decoder accepts, whichever embedded structs the key names on the way and
+// through any pointer. It holds no key the decoder refused. A field is recorded
+// by address and type, as a walkedStruct is, because a struct and its first
+// field share an address but not a type.
 //
 // Few keys send a zero to a field that has a default, so the first ones are
 // kept inline and an ordinary call allocates nothing for them.
 type providedFields struct {
-	// named is the field the last such key named. Its key is decoded after
-	// it is named, so whether the field was left zero shows only later: when
-	// the next field is named, or when the walk starts.
+	// named is the field the last such key named. It is named before its key is
+	// decoded, so whether the key left it zero shows only later, when the next
+	// field is named or the walk starts.
 	named reflect.Value
 	zero  [16]walkedStruct
 	n     int
@@ -782,10 +800,9 @@ func (p *providedFields) has(v reflect.Value) bool {
 	return slices.Contains(p.zero[:p.n], s)
 }
 
-// claims reports whether the plan holds a struct that the walk has to claim:
-// one of a type that a pointer leads to somewhere in the destination. No
-// other walk can have reached a struct of another type, or will, and that is
-// most of them.
+// claims reports whether the plan holds a struct that the walk has to claim,
+// which is one of a type that a pointer leads to somewhere in the destination.
+// Most structs are of other types, and no other walk can reach those.
 func (w *defaultsWalk) claims(c *cache, plan *defaultsPlan) bool {
 	if w.pointed == nil {
 		w.pointed = c.pointedTypes(w.root)
@@ -795,9 +812,9 @@ func (w *defaultsWalk) claims(c *cache, plan *defaultsPlan) bool {
 
 // claim marks the structs the plan reaches in v without a pointer step as
 // walked. It returns the ones that were walked already as a set of bits, bit
-// i&63 of word i>>6 for plan.structs[i], or nil when there is none: their
-// steps are left to the walk that reached them first, and so are the steps of
-// the structs they hold, which that walk reached with them.
+// i&63 of word i>>6 for plan.structs[i], or nil when there are none. Their
+// steps are left to the walk that reached them first. So are the steps of the
+// structs they hold, which that walk reached with them.
 func (w *defaultsWalk) claim(plan *defaultsPlan, v reflect.Value) []uint64 {
 	var taken []uint64
 	for i := range plan.structs {
@@ -829,10 +846,11 @@ func (w *defaultsWalk) claim(plan *defaultsPlan, v reflect.Value) []uint64 {
 }
 
 // setDefaults runs the planned walk of v, the struct struc describes. A zero
-// field in provided keeps its zero: a key of the call named it. The caller has
-// found that the walk can have an effect: it is skipped entirely where
-// struc.needsDefaultsWalk is unset (no default tags and no anonymous embedded
-// pointers to allocate anywhere in the tree), the overwhelmingly common case.
+// field in provided keeps its zero, because a key of the call named it. The
+// caller has checked that the walk can have an effect. It skips the walk where
+// struc.needsDefaultsWalk is unset, which means no default tags and no
+// anonymous embedded pointers to allocate anywhere in the tree. That is by far
+// the most common case.
 func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWalk, provided *providedFields) MultiError {
 	var errs MultiError
 	plan := &struc.defaults
@@ -933,9 +951,10 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 	return errs
 }
 
-// defaultElement defaults the element idx of v, the slice field f holds, when a
-// key first names one the call made: before the keys below it, so they win. An
-// element no key names stays zero, as one key can add a thousand of them.
+// defaultElement sets the defaults of the element idx of v, the slice field f
+// holds, when a key first names an element the call made. It does so before the
+// keys below the element are decoded, so they win. An element no key names
+// stays zero, as one key can add a thousand of them.
 func (d *Decoder) defaultElement(v reflect.Value, idx int, f *fieldInfo, grow *growTracker) error {
 	e := v.Index(idx)
 	if f.elemDefaults == elemDefaultsByPointer {
@@ -956,24 +975,26 @@ func (d *Decoder) defaultElement(v reflect.Value, idx int, f *fieldInfo, grow *g
 	return def.allocate(e, grow)
 }
 
-// defaultedElements records, per array of a slice the call grew, the elements
-// that took their defaults. Holding the arrays keeps their addresses unique.
+// defaultedElements records, for each array of a slice the call grew, the
+// elements that took their defaults. Holding the arrays keeps their addresses
+// unique.
 type defaultedElements struct {
 	inline [2]defaultedArray
 	n      int
 	more   map[unsafe.Pointer]*defaultedArray
 }
 
-// defaultedArray is the record of one array: bit i for element i, past the
-// first 64 only once an index goes there.
+// defaultedArray is the record of one array, with bit i for element i. The bits
+// past the first 64 are made only once an index goes there.
 type defaultedArray struct {
 	array unsafe.Pointer
 	low   uint64
 	high  *[maxParserIndex / 64]uint64
 }
 
-// defaultedBytes is what each array recorded counts toward maxAllocBytes,
-// inline or not, so that the count does not depend on the order of the keys.
+// defaultedBytes is what each array recorded counts toward maxAllocBytes. It is
+// the same whether or not the record is kept inline, so that the count does not
+// depend on the order of the keys.
 const defaultedBytes = unsafe.Sizeof(defaultedArray{}) + unsafe.Sizeof([maxParserIndex / 64]uint64{}) + elementIndexBytes
 
 // word returns the word that holds the bit of element i.
@@ -987,7 +1008,7 @@ func (a *defaultedArray) word(i int) *uint64 {
 	return &a.high[i/64-1]
 }
 
-// find returns the record of the array, nil if it has none.
+// find returns the record of the array, or nil if it has none.
 func (r *defaultedElements) find(array unsafe.Pointer) *defaultedArray {
 	for i := range r.n {
 		if r.inline[i].array == array {
@@ -997,8 +1018,8 @@ func (r *defaultedElements) find(array unsafe.Pointer) *defaultedArray {
 	return r.more[array]
 }
 
-// grew follows a slice from the array was to now; on its first growth, its
-// first fresh elements, the caller's, count as done.
+// grew follows a slice that grew from the array was to now. On the slice's
+// first growth, its first fresh elements are the caller's and count as done.
 func (r *defaultedElements) grew(was, now unsafe.Pointer, fresh int) {
 	for i := range r.n {
 		if r.inline[i].array == was {
@@ -1053,29 +1074,28 @@ func (r *defaultedElements) take(array unsafe.Pointer, idx int) bool {
 	return true
 }
 
-// elemAllocFloor is the least an allocation made in a new slice element counts
-// toward maxAllocBytes: the value behind an embedded pointer, or the slice or
-// pointer a default sets. An allocation of a few bytes costs far more than its
-// bytes do.
+// elemAllocFloor is the least that an allocation made in a new slice element
+// counts toward maxAllocBytes, whether it is the value behind an embedded
+// pointer or the slice or pointer a default sets. An allocation of a few bytes
+// costs far more than its bytes do.
 const elemAllocFloor = 64
 
-// elementDefaults is what a struct takes as a slice element the decoder
-// makes: the defaults setDefaults would set in a zero struct of its type, and
-// the embedded pointers it would allocate. A named struct pointer in a new
-// element is nil, so no struct is reached through one, and a default
-// setDefaults reports an error for is left unset, as there is no key to
-// report it under.
+// elementDefaults is what a struct takes as a slice element the decoder makes:
+// the defaults setDefaults would set in a zero struct of its type, and the
+// embedded pointers it would allocate. A named struct pointer in a new element
+// is nil, so no struct is reached through one. A default that setDefaults
+// reports an error for is left unset, as there is no key to report it under.
 type elementDefaults struct {
 	info *structInfo
-	// filled is an element holding the defaults that allocate nothing and
-	// lie behind no pointer, which every element shares; invalid if there
-	// are none.
+	// filled is an element holding the defaults that allocate nothing and lie
+	// behind no pointer, which every element shares. It is invalid if there are
+	// none.
 	filled reflect.Value
-	// allocs lists the embedded pointers an element allocates, a pointer
-	// before those behind it, and steps the defaults that are fresh in each
-	// element, a slice or a pointer, as indexes into the plan's steps. Each
-	// is one an element can take, so an element they are run for allocates
-	// for each of them, and counts.
+	// allocs lists the embedded pointers an element allocates, each before
+	// those behind it. steps lists the defaults that are made fresh in each
+	// element, slices and pointers, as indexes into the plan's steps. Both hold
+	// only what an element can take, so an element they are run for makes, and
+	// counts, every allocation listed.
 	allocs []elementAlloc
 	steps  []int
 }
@@ -1084,14 +1104,14 @@ type elementDefaults struct {
 type elementAlloc struct {
 	chain []int        // to the pointer, from the element
 	typ   reflect.Type // what it points to
-	// filled is what the new value starts as: the defaults in it that
-	// allocate nothing and lie behind no further pointer, set once and
-	// copied in with the value; invalid if there are none.
+	// filled is what the new value starts as. It holds the defaults in the
+	// value that allocate nothing and lie behind no further pointer, set once
+	// and copied in with the value. It is invalid if there are none.
 	filled reflect.Value
 }
 
-// elementDefaults returns what info's struct takes as a slice element, worked
-// out when first asked.
+// elementDefaults returns what info's struct takes as a slice element. It is
+// worked out when first asked.
 func (c *cache) elementDefaults(info *structInfo) *elementDefaults {
 	if d := info.asElementDefaults.Load(); d != nil {
 		return d
@@ -1178,9 +1198,8 @@ func (c *cache) elementDefaults(info *structInfo) *elementDefaults {
 	return d
 }
 
-// pointerPrefixes returns the prefixes of the field index chain from the
-// struct t that end at a pointer the chain passes through, the shortest
-// first.
+// pointerPrefixes returns the prefixes, shortest first, of the field index
+// chain from the struct t that end at a pointer the chain passes through.
 func pointerPrefixes(t reflect.Type, chain []int) [][]int {
 	var prefixes [][]int
 	for j, fi := range chain[:len(chain)-1] {
@@ -1193,10 +1212,11 @@ func pointerPrefixes(t reflect.Type, chain []int) [][]int {
 }
 
 // allocate allocates the embedded pointers of v, a new element, each with the
-// defaults its value shares with every other, and sets the defaults that are
-// fresh in each element, all counted toward grow, an allocation as at least
-// elemAllocFloor. Every pointer on the way to one of them is one of those the
-// element allocates, and comes before it, so the walks allocate nothing.
+// defaults its value shares with every other. It then sets the defaults that
+// are made fresh in each element. Everything counts toward grow, an allocation
+// as at least elemAllocFloor. Every pointer on the way to one of them is among
+// those the element allocates, and comes before it, so the walks themselves
+// allocate nothing.
 func (d *elementDefaults) allocate(v reflect.Value, grow *growTracker) error {
 	for i := range d.allocs {
 		a := &d.allocs[i]
@@ -1227,9 +1247,10 @@ func (d *elementDefaults) allocate(v reflect.Value, grow *growTracker) error {
 	return nil
 }
 
-// growCap is the capacity to give a slice being grown to n elements: room for
-// another doubling when the slice reserves ahead, so later indices mostly land
-// inside it, and exactly n when it does not, since the extra could go unused.
+// growCap is the capacity to give a slice being grown to n elements. When the
+// slice reserves ahead, that has room for another doubling, so later indices
+// mostly land inside it. When it does not, the capacity is exactly n, since the
+// extra could go unused.
 func (d *Decoder) growCap(n int, ahead bool) int {
 	if !ahead {
 		return n
@@ -1245,23 +1266,23 @@ func (d *Decoder) growCap(n int, ahead bool) int {
 }
 
 // The set of required fields (including those of nested structs) is
-// precomputed once per struct type in structInfo.requiredGroups, so what
-// follows only performs the per-request emptiness checks against src.
+// precomputed once per struct type in structInfo.requiredGroups, so the code
+// below only checks, per request, which of them src leaves empty.
 //
 // A group is satisfied by a value under one of its own paths, or by any
 // nested key below one of them ("d.e" satisfies required "d"). Direct paths
-// are looked up first, since they settle almost every group; what is left is
-// answered by walking the dotted prefixes of each source key, then by the keys
-// in another case. Decode runs those steps around its own loop over src;
-// checkRequired composes them for a standalone check.
+// are looked up first, since they settle almost every group. The rest are
+// answered by walking the dotted prefixes of each source key, and then by the
+// keys in another case. Decode runs those steps around its own loop over src,
+// and checkRequired puts them together for a standalone check.
 
-// requiredBitWords sizes the inline satisfied-group bitset: 256 required
-// keys, past which it is allocated.
+// requiredBitWords sizes the inline satisfied-group bitset for 256 required
+// keys. Past that, the bitset is allocated.
 const requiredBitWords = 4
 
-// markProvidedDirectly marks every required group src answers through one of
-// its own paths, returning the bitset — backed by inline when the groups fit
-// — and how many are still pending.
+// markProvidedDirectly marks every required group that src answers through one
+// of the group's own paths. It returns the bitset, which is backed by inline
+// when the groups fit, and how many groups are still pending.
 func markProvidedDirectly(groups []requiredGroup, src *source, inline []uint64) ([]uint64, int) {
 	if len(groups) == 0 {
 		return nil, 0
@@ -1282,12 +1303,12 @@ func markProvidedDirectly(groups []requiredGroup, src *source, inline []uint64) 
 	return satisfied, pending
 }
 
-// markProvidedByNestedKey walks the dotted prefixes of key from off, marking
-// every required group they name that val is non-empty for, and returns the
-// new pending count. Callers test for a dotted, non-empty key themselves, so
-// the keys that can answer nothing do not pay for a call. Only a key the
-// decoder can parse counts; unless parsed is set, c parses it on the first
-// prefix that names a group.
+// markProvidedByNestedKey walks the dotted prefixes of key from off. It marks
+// every required group they name that val is non-empty for, and returns the new
+// pending count. Callers check that the key is dotted and non-empty, so that
+// keys that can answer nothing do not pay for a call. Only a key the decoder
+// can parse counts. Unless parsed is set, c parses it on the first prefix that
+// names a group.
 func markProvidedByNestedKey(c *cache, parsed bool, info *structInfo, key string, off int, val []string, satisfied []uint64, pending int) int {
 	// Each lookup hashes the whole prefix, so stopping at the longest one keeps a long key linear.
 	for off <= info.maxRequiredPrefixLen {
@@ -1309,11 +1330,10 @@ func markProvidedByNestedKey(c *cache, parsed bool, info *structInfo, key string
 	return pending
 }
 
-// markAssigned settles the required groups key names through one of their own
-// paths by the value the decoder assigns from it. With ZeroEmpty an empty value
-// zeroes the field, so the last key to reach a field decides whether it is
-// provided, not whether any of them was non-empty; the groups an empty value
-// zeroed are recorded in decided.
+// markAssigned settles the required groups that key names through one of their
+// own paths, by the value the decoder assigns from it. With ZeroEmpty an empty
+// value zeroes the field, so a field is provided only if the last key to reach
+// it was non-empty. The groups an empty value zeroed are recorded in decided.
 func markAssigned(c *cache, info *structInfo, key string, val []string, satisfied, decided []uint64, pending int) int {
 	var buf [maxDirectKeyLen]byte
 	lower := key
@@ -1325,7 +1345,7 @@ func markAssigned(c *cache, info *structInfo, key string, val []string, satisfie
 		lower = utilstrings.ToLower(key)
 	}
 	for _, p := range info.foldedRequiredPaths[lower] {
-		if !isFileValue(val) && isMultipartField(p.typ) || info.exact && !c.keyReaches(info, key, p.path) {
+		if !isFileValue(val) && isMultipartField(p.typ) || (info.exact || info.caseTwins) && !c.keyReaches(info, key, p.path) {
 			continue // a text key assigns nothing to a file field, nor a key to a twin's
 		}
 		word, bit := p.group>>6, uint64(1)<<uint(p.group&63)
@@ -1344,7 +1364,7 @@ func markAssigned(c *cache, info *structInfo, key string, val []string, satisfie
 }
 
 // markProvidedFoldedUndecided is markProvidedFolded for a decode in which
-// markAssigned zeroed some groups: it leaves alone the ones the decode left
+// markAssigned zeroed some groups. It leaves alone the ones the decode left
 // zeroed, since a key in another case seen before the empty value no longer
 // counts for them. decided is reused to hold those groups, so it is not
 // meaningful afterwards.
@@ -1403,8 +1423,9 @@ func markProvidedFolded(c *cache, info *structInfo, src *source, satisfied []uin
 	return pending
 }
 
-// markProvidedByFoldedKey marks the groups key names in lower case; a lowercase
-// key was looked up exactly, so it is skipped unless a required path is not.
+// markProvidedByFoldedKey marks the groups that key names in lower case. A
+// lowercase key has been looked up exactly already, so it is skipped unless
+// some required path is not lowercase.
 func markProvidedByFoldedKey(c *cache, info *structInfo, key string, val []string, satisfied []uint64, pending int) int {
 	var buf [maxDirectKeyLen]byte
 	var lower string
@@ -1443,10 +1464,11 @@ func markProvidedByFoldedKey(c *cache, info *structInfo, key string, val []strin
 	return pending
 }
 
-// markProvidedReached is markProvided for owners found by folding key; under
-// ExactNames it skips the ones key does not reach (see keyReaches).
+// markProvidedReached is markProvided for owners found by folding key. Under
+// ExactNames, and where names differ only in case, it leaves out the ones key
+// does not reach (see keyReaches).
 func markProvidedReached(c *cache, info *structInfo, key string, owners []requiredPrefix, val []string, satisfied []uint64, pending int) int {
-	if !info.exact {
+	if !info.exact && !info.caseTwins {
 		return markProvided(owners, val, satisfied, pending)
 	}
 	for i := range owners {
@@ -1457,7 +1479,8 @@ func markProvidedReached(c *cache, info *structInfo, key string, owners []requir
 	return pending
 }
 
-// markProvided marks the owners' groups that val is non-empty for; group g is bit g&63 of satisfied[g>>6].
+// markProvided marks the owners' groups that val is non-empty for. Group g is
+// bit g&63 of satisfied[g>>6].
 func markProvided(owners []requiredPrefix, val []string, satisfied []uint64, pending int) int {
 	for _, p := range owners {
 		if satisfied[p.group>>6]&(1<<uint(p.group&63)) != 0 {
@@ -1472,14 +1495,14 @@ func markProvided(owners []requiredPrefix, val []string, satisfied []uint64, pen
 }
 
 // dropUnreachable clears the satisfied bit of every group whose field the
-// decoder cannot set in v, the destination, and counts it pending again. A key
-// that names such a field is passed over (see walkHops), so the field is
-// missing whether or not src named it: required counts only keys the decoder
-// can apply.
+// decoder cannot set in v, the destination, and counts the group as pending
+// again. The decoder passes over a key that names such a field (see walkHops),
+// so the field is missing whether or not src named it. Only keys the decoder
+// can apply count for required.
 func dropUnreachable(groups []requiredGroup, satisfied []uint64, pending int, v reflect.Value) int {
 	for gi := range groups {
 		bit := uint64(1) << uint(gi&63)
-		if satisfied[gi>>6]&bit == 0 || fieldReachable(v, groups[gi].index) {
+		if satisfied[gi>>6]&bit == 0 || fieldReachable(v, groups[gi].index, groups[gi].fields[0].whole) {
 			continue
 		}
 		satisfied[gi>>6] &^= bit
@@ -1488,12 +1511,22 @@ func dropUnreachable(groups []requiredGroup, satisfied []uint64, pending int, v 
 	return pending
 }
 
-// fieldReachable reports whether the decoder can set the field whose index
-// chain from the struct v is chain: every nil pointer on the way must be
-// settable, as walkHops allocates those, and the field itself must be
-// settable. A value or index that is no struct field is left to the normal
-// decode path and reported reachable.
-func fieldReachable(v reflect.Value, chain []int) bool {
+// fieldReachable reports whether the decoder can apply a key to the field whose
+// index chain from the struct v is chain.
+//
+// Every nil pointer on the way must be settable, as walkHops allocates those.
+// No field on the way may be unexported unless it is an embedded struct, as
+// nothing below such a field can be set.
+//
+// The field itself must be settable, with one exception. An embedded struct
+// that keys fill through its fields may be of an unexported type, held by value
+// or behind a pointer the caller set, because its fields can still be set.
+// whole tells that the field is not filled that way.
+//
+// A value or index that is no struct field is left to the normal decode path
+// and reported reachable.
+func fieldReachable(v reflect.Value, chain []int, whole bool) bool {
+	throughFields := false
 	for _, i := range chain {
 		for v.Kind() == reflect.Pointer {
 			if v.IsNil() {
@@ -1508,23 +1541,28 @@ func fieldReachable(v reflect.Value, chain []int) bool {
 		if v.Kind() != reflect.Struct || i < 0 || i >= v.NumField() {
 			return true
 		}
+		f := v.Type().Field(i)
+		if !f.IsExported() && !f.Anonymous {
+			return false
+		}
+		throughFields = !whole && f.Anonymous && indirectType(f.Type).Kind() == reflect.Struct
 		v = v.Field(i)
 	}
-	return v.CanSet()
+	return v.CanSet() || throughFields && (v.Kind() != reflect.Pointer || !v.IsNil())
 }
 
-// behindUnexportedPointer reports whether the field index chain from the
-// struct t passes through an unexported pointer, which the decoder cannot
-// allocate.
-func behindUnexportedPointer(t reflect.Type, chain []int) bool {
-	for _, fi := range chain[:len(chain)-1] {
+// mayBeUnreachable reports whether fieldReachable can find the field index
+// chain from the struct t unreachable in some destination. It can if a field on
+// the chain is unexported. An embedded struct held by value does not count when
+// the chain goes on through its fields or, unless whole is set, when keys fill
+// it through them.
+func mayBeUnreachable(t reflect.Type, chain []int, whole bool) bool {
+	for n, fi := range chain {
 		f := t.Field(fi)
-		if t = f.Type; t.Kind() == reflect.Pointer {
-			if !f.IsExported() {
-				return true
-			}
-			t = t.Elem()
+		if !f.IsExported() && (!f.Anonymous || f.Type.Kind() != reflect.Struct || whole && n == len(chain)-1) {
+			return true
 		}
+		t = indirectType(f.Type)
 	}
 	return false
 }
@@ -1543,8 +1581,8 @@ func missingRequired(groups []requiredGroup, satisfied []uint64, pending int) Mu
 	return errs
 }
 
-// checkRequired reports which of info's required keys src leaves empty: the
-// standalone form of what Decode folds into its own loop.
+// checkRequired reports which of info's required keys src leaves empty. It is
+// the standalone form of what Decode does within its own loop.
 func (d *Decoder) checkRequired(info *structInfo, src map[string][]string) MultiError {
 	var inline [requiredBitWords]uint64
 	s := source{m: src}
@@ -1566,7 +1604,7 @@ func (d *Decoder) checkRequired(info *structInfo, src map[string][]string) Multi
 	return missingRequired(info.requiredGroups, satisfied, pending)
 }
 
-// requiredGroup is one required field together with the ways to reach it; its
+// requiredGroup is one required field together with the ways to reach it. Its
 // position in structInfo.requiredGroups is its bitset index.
 type requiredGroup struct {
 	key    string // names the field in the error; two fields can share one
@@ -1574,8 +1612,8 @@ type requiredGroup struct {
 	fields []fieldWithPrefix
 }
 
-// requiredPrefix names a group a nested source key can satisfy, with the
-// field type that judges whether the key's value counts as non-empty.
+// requiredPrefix names a group a nested source key can satisfy, with the field
+// type that decides whether the key's value counts as non-empty.
 type requiredPrefix struct {
 	typ   reflect.Type
 	path  string // as written
@@ -1586,9 +1624,9 @@ type fieldWithPrefix struct {
 	*fieldInfo
 	prefix string
 	// searchPaths lists the src keys this required field answers to, and
-	// searchPathDots the corresponding nested-key prefixes; both are
-	// precomputed at cache-build time so per-request checks allocate
-	// nothing. A field no path may end at has no searchPaths.
+	// searchPathDots the corresponding nested-key prefixes. Both are computed
+	// when the metadata is built, so per-request checks allocate nothing. A
+	// field no path may end at has no searchPaths.
 	searchPaths    []string
 	searchPathDots []string
 }
@@ -1631,7 +1669,8 @@ func directlyProvided(fields []fieldWithPrefix, src *source) bool {
 	return false
 }
 
-// isEmpty returns true if value is empty for specific type, judging the last value as a scalar decodes it.
+// isEmpty returns true if value is empty for a specific type. It judges the
+// last value, as that is the one a scalar decodes.
 func isEmpty(t reflect.Type, value []string) bool {
 	if len(value) == 0 {
 		return true
@@ -1659,8 +1698,9 @@ var (
 	sliceMultipartFileHeaderPointerType = reflect.TypeFor[[]*multipart.FileHeader]()
 )
 
-// Supported multiple types:
-// *multipart.FileHeader, *[]multipart.FileHeader, []*multipart.FileHeader
+// handleMultipartField sets field from files if it has one of the types
+// isMultipartField accepts, and reports whether it does. An empty files sets
+// nothing. A *multipart.FileHeader takes the first file.
 func handleMultipartField(field reflect.Value, files []*multipart.FileHeader) bool {
 	fieldType := field.Type()
 	if !isMultipartField(fieldType) {
@@ -1701,8 +1741,9 @@ func handleMultipartField(field reflect.Value, files []*multipart.FileHeader) bo
 	return false
 }
 
-// Supported multiple types:
-// *multipart.FileHeader, *[]multipart.FileHeader, []*multipart.FileHeader
+// isMultipartField reports whether typ is one of the multipart file header
+// types a field can have: *multipart.FileHeader, []*multipart.FileHeader or
+// *[]*multipart.FileHeader.
 func isMultipartField(typ reflect.Type) bool {
 	// Check for *multipart.FileHeader
 	if typ == multipartFileHeaderPointerType {
@@ -1727,10 +1768,10 @@ func isMultipartField(typ reflect.Type) bool {
 }
 
 // walkHops follows a path to the target field, dereferencing pointers and
-// allocating the embedded pointers promoted fields need on the way. It
+// allocating the embedded pointers that promoted fields need on the way. It
 // returns the zero Value when a nil pointer that cannot be set, named or
-// embedded, blocks the walk, and an error once the call's allocation budget
-// is spent.
+// embedded, blocks the walk. It returns an error once the call's allocation
+// budget is spent.
 func walkHops(v reflect.Value, hops []pathHop, grow *growTracker) (reflect.Value, error) {
 	var err error
 	for _, hop := range hops {
@@ -1776,12 +1817,12 @@ func walkHops(v reflect.Value, hops []pathHop, grow *growTracker) (reflect.Value
 	return v, nil
 }
 
-// walkIndexChain walks v along a struct field index chain. Chains longer
-// than one element traverse embedded structs; intermediate nil pointers are
-// allocated so promoted fields stay reachable. It returns the zero Value
-// when the chain is blocked by a nil pointer that cannot be set (an
-// unexported embedded pointer), which callers treat as an unreachable
-// field, and an error once the call's allocation budget is spent.
+// walkIndexChain walks v along a struct field index chain. Chains longer than
+// one element go through embedded structs, and nil pointers on the way are
+// allocated so promoted fields stay reachable. It returns the zero Value when a
+// nil pointer that cannot be set (an unexported embedded pointer) blocks the
+// chain, which callers treat as an unreachable field. It returns an error once
+// the call's allocation budget is spent.
 func walkIndexChain(v reflect.Value, chain []int, grow *growTracker) (reflect.Value, error) {
 	for j, fi := range chain {
 		if j > 0 && v.Kind() == reflect.Pointer {
@@ -1800,9 +1841,9 @@ func walkIndexChain(v reflect.Value, chain []int, grow *growTracker) (reflect.Va
 	return v, nil
 }
 
-// growTracker counts what a Decode call allocates toward maxAllocBytes and
-// records the arrays it grows slices into by index, which then grow
-// geometrically: the room past the length of one is the call's own.
+// growTracker counts what a Decode call allocates toward maxAllocBytes. It also
+// records the arrays the call grows slices into by index. Those then grow
+// geometrically, because the room past the length of one is the call's own.
 type growTracker struct {
 	arrays [8]unsafe.Pointer
 	n      int
@@ -1810,19 +1851,19 @@ type growTracker struct {
 	// grows in each element that keys name.
 	more map[unsafe.Pointer]struct{}
 	used int
-	// provided takes the fields with a default option that keys name, for
-	// the setDefaults walk; nil for a destination that has no walk.
+	// provided takes the fields with a default option that keys name, for the
+	// setDefaults walk. It is nil for a destination that has no walk.
 	provided *providedFields
 	// defaulted takes the slice elements that took their defaults.
 	defaulted defaultedElements
 }
 
-// charge counts n values of size sz toward maxAllocBytes, unless g is nil, as
-// it is for the setDefaults walk in the destination itself. Checked before
-// adding, so the count cannot wrap and what is refused costs nothing. The
-// product is taken in full, as a slice of pointers charges once per element
-// and a division would cost more than the rest of the check; a high word
-// means it cannot fit.
+// charge counts n values of size sz toward maxAllocBytes. A nil g, as the
+// setDefaults walk has in the destination itself, counts nothing. The check
+// comes before adding, so the count cannot wrap and what is refused costs
+// nothing. The product is taken in full, and a high word means it cannot fit. A
+// division would cost more than the rest of the check, and a slice of pointers
+// charges once per element.
 func (g *growTracker) charge(n int, sz uintptr) error {
 	if g == nil {
 		return nil
@@ -1835,13 +1876,14 @@ func (g *growTracker) charge(n int, sz uintptr) error {
 	return nil
 }
 
-// room returns how many more values of size sz, which is not 0, the budget takes.
+// room returns how many more values of size sz the budget takes. sz must not be
+// 0.
 func (g *growTracker) room(sz uintptr) int {
 	return (maxAllocBytes - g.used) / int(sz)
 }
 
-// alloc points the nil pointer v at a new t, counted toward maxAllocBytes
-// unless g is nil, as it is for the setDefaults walk in the destination itself.
+// alloc points the nil pointer v at a new t, counted toward maxAllocBytes. A
+// nil g, as the setDefaults walk has in the destination itself, counts nothing.
 func (g *growTracker) alloc(v reflect.Value, t reflect.Type) error {
 	if err := g.charge(1, t.Size()); err != nil {
 		return err
@@ -2136,9 +2178,16 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 			} else {
 				// If the value implements the encoding.TextUnmarshaler interface
 				// apply UnmarshalText as the converter, binding it to the
-				// live value.
+				// live value. As above, a failed call leaves a zero v zero.
+				wasZero := v.IsZero()
+				if err := allocPromoting(v, grow); err != nil {
+					return err
+				}
 				um, _ := reflect.TypeAssert[encoding.TextUnmarshaler](v)
 				if err := um.UnmarshalText([]byte(val)); err != nil {
+					if wasZero {
+						v.SetZero()
+					}
 					return ConversionError{
 						Key:   path,
 						Type:  t,
@@ -2168,6 +2217,39 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 	return nil
 }
 
+var textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+
+// allocPromoting allocates the nil embedded pointers that a struct v can have
+// its UnmarshalText from, which would be called on nil otherwise. outer are the
+// types v is embedded in: one met again promotes nothing more.
+func allocPromoting(v reflect.Value, grow *growTracker, outer ...reflect.Type) error {
+	t := v.Type()
+	if t.Kind() != reflect.Struct || slices.Contains(outer, t) {
+		return nil
+	}
+	for i := range t.NumField() {
+		field, embedded := t.Field(i), v.Field(i)
+		if !field.Anonymous || !field.Type.Implements(textUnmarshalerType) {
+			continue
+		}
+		if embedded.Kind() == reflect.Pointer {
+			if embedded.IsNil() {
+				if !embedded.CanSet() {
+					continue
+				}
+				if err := grow.alloc(embedded, field.Type.Elem()); err != nil {
+					return err
+				}
+			}
+			embedded = embedded.Elem()
+		}
+		if err := allocPromoting(embedded, grow, append(outer, t)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type mapEntry struct {
 	key, val reflect.Value
 }
@@ -2178,12 +2260,12 @@ func newMapEntryPool(t reflect.Type) *sync.Pool {
 	}}
 }
 
-// decodeMapEntry decodes values into the entry of the map field v that the
-// rest of path from part.keyStart names, allocating the map on first use. The value is decoded as
-// a field of the map's value type, so it converts, reports errors and takes
-// the last of several values the way such a field does; the key is stored
-// exactly as sent. What decoding the value allocates counts toward grow, as it
-// does for a field; the map itself does not.
+// decodeMapEntry decodes values into the entry of the map field v that the rest
+// of path from part.keyStart names, allocating the map on first use. The value
+// is decoded as a field of the map's value type, so it converts, reports errors
+// and takes the last of several values the way such a field does. The key is
+// stored exactly as sent. What decoding the value allocates counts toward grow,
+// as it does for a field, but the map itself does not.
 func (d *Decoder) decodeMapEntry(v reflect.Value, path string, part *pathPart, values []string, grow *growTracker) error {
 	f := part.field
 	// A plain scalar field ignores an empty value unless ZeroEmpty is set, so
@@ -2237,11 +2319,11 @@ func (d *Decoder) decodeMapEntry(v reflect.Value, path string, part *pathPart, v
 	return err
 }
 
-// decodeBoxedSlice decodes values into the slice field v whose elements have
-// to round-trip through a reflect.Value: a custom converter, or pointer
-// elements. Each item goes straight into a slot of a detached slice, set on v
-// only if all convert. Each growth of the slice counts toward grow before it
-// is allocated, and so does the value behind each pointer element.
+// decodeBoxedSlice decodes values into the slice field v whose elements have to
+// round-trip through a reflect.Value, because of a custom converter or pointer
+// elements. Each item goes straight into a slot of a detached slice, which is
+// set on v only if all convert. Each growth of the slice counts toward grow
+// before it is allocated, and so does the value behind each pointer element.
 func (d *Decoder) decodeBoxedSlice(v reflect.Value, t, elemT reflect.Type, path string, values []string, conv valueConverter, m unmarshaler, isPtrElem bool, grow *growTracker) error {
 	limit := len(values) // a value yields at most one item more than it has commas
 	if !m.IsValid {      // an unmarshaler takes each value whole
@@ -2373,13 +2455,13 @@ func (d *Decoder) decodeBoxedSlice(v reflect.Value, t, elemT reflect.Type, path 
 	return nil
 }
 
-// setConvertedItem converts a builtin/custom converter result to the slice
-// element type and stores it as element i of sl, whose first element is at
-// base, wrapping it in a freshly allocated pointer for pointer-element slices.
-// The conversion must happen before the pointer wrap: builtin converters
+// setConvertedItem converts the result of a builtin or custom converter to the
+// slice element type and stores it as element i of sl, whose first element is
+// at base. For a pointer-element slice it wraps the item in a freshly allocated
+// pointer. The conversion must happen before the wrap. Builtin converters
 // return the underlying kind (e.g. int for a named `type MyInt int`), which is
-// not assignable to the named element type, so Set-ing it into a *MyInt
-// without converting first panics.
+// not assignable to the named element type, so setting it into a *MyInt
+// unconverted panics.
 func setConvertedItem(sl reflect.Value, base unsafe.Pointer, i int, item reflect.Value, elemT reflect.Type, isPtrElem bool) {
 	if item.Type() != elemT {
 		item = item.Convert(elemT)
@@ -2393,12 +2475,13 @@ func setConvertedItem(sl reflect.Value, base unsafe.Pointer, i int, item reflect
 	storePointer(base, i, ptr)
 }
 
-// setValue stores item in dst, a settable value of the same type. A scalar
-// goes through its kind's setter, which skips the assignability checks Set
-// repeats for every element; anything else goes through Set. So does a value
-// read through an unexported field, which Set refuses, as it does for a
-// field, and a float32: SetFloat would take it through float64 and back,
-// which quiets a signaling NaN, where Set copies its bits.
+// setValue stores item in dst, a settable value of the same type. A scalar goes
+// through its kind's setter, which skips the assignability checks that Set
+// repeats for every element. Everything else goes through Set.
+//
+// So does a value read through an unexported field, which Set refuses, as it
+// does for a field. A float32 does too, because SetFloat would take it through
+// float64 and back, which quiets a signaling NaN, where Set copies its bits.
 func setValue(dst, item reflect.Value) {
 	if !item.CanInterface() {
 		dst.Set(item)
@@ -2423,17 +2506,19 @@ func setValue(dst, item reflect.Value) {
 // storePointer stores p, a pointer to a slice's element type, as element i of
 // the slice of pointers whose first element is at base. Index and Set would
 // only check again what the caller knows, that a word-sized pointer fits the
-// slot; the store through *unsafe.Pointer keeps the write barrier the garbage
+// slot. The store through *unsafe.Pointer keeps the write barrier the garbage
 // collector needs.
 func storePointer(base unsafe.Pointer, i int, p reflect.Value) {
 	*(*unsafe.Pointer)(unsafe.Add(base, uintptr(i)*unsafe.Sizeof(base))) = p.UnsafePointer()
 }
 
-// sliceBudget bounds the first allocation: the client chooses how many values arrive.
+// sliceBudget bounds the first allocation, as the client chooses how many
+// values arrive.
 const sliceBudget = 4 << 10
 
-// decodeUnmarshalerSlice unmarshals each value into an element of a detached slice,
-// set on v only if all succeed; empty values are skipped unless ZeroEmpty is set.
+// decodeUnmarshalerSlice unmarshals each value into an element of a detached
+// slice, which is set on v only if all succeed. Empty values are skipped unless
+// ZeroEmpty is set.
 func (d *Decoder) decodeUnmarshalerSlice(v reflect.Value, t reflect.Type, path string, values []string, grow *growTracker) error {
 	var sl reflect.Value
 	var base unsafe.Pointer // sl's first element
@@ -2473,8 +2558,9 @@ func (d *Decoder) decodeUnmarshalerSlice(v reflect.Value, t reflect.Type, path s
 	return nil
 }
 
-// growSlice returns sl with more room: the budget at first, then doubled, up to limit.
-// Each growth counts toward grow before it is allocated, as the client chooses how far it goes.
+// growSlice returns sl with more room, the budget at first and then doubled, up
+// to limit. Each growth counts toward grow before it is allocated, as the
+// client chooses how far it goes.
 func growSlice(sl reflect.Value, t reflect.Type, limit int, grow *growTracker) (reflect.Value, error) {
 	size := t.Elem().Size()
 	var n int
@@ -2497,22 +2583,23 @@ func growSlice(sl reflect.Value, t reflect.Type, limit int, grow *growTracker) (
 }
 
 // decodeBuiltinSlice decodes values into the slice field v of type t whose
-// elements are of a builtin-convertible kind, parsing directly into a slice of
-// the unnamed type of that kind, which has t's layout whatever t and its
-// elements are named, instead of boxing every element in a reflect.Value. The
-// slice is built detached and only assigned to v when every value parsed,
+// elements are of a builtin-convertible kind. It parses directly into a slice
+// of the unnamed type of that kind, which has t's layout whatever t and its
+// elements are named, and so avoids boxing every element in a reflect.Value.
+// The slice is built detached and assigned to v only when every value parsed,
 // matching the all-or-nothing behavior of the generic path.
 //
-// A value that fails to parse as a whole is retried as a comma-separated
-// list. For non-string kinds a value containing a comma can never parse as a
-// whole (no builtin syntax admits commas — pinned by a test), and string
-// values always parse, so item boundaries are knowable upfront: the slice is
-// sized by a cheap comma count (an upper bound, since empty items may be
-// skipped) and truncated to the filled length at the end, or copied to a slice
-// of that length when at least half of it, and more than sliceBudget, is left
-// unfilled, so that the result does not pin the rest. The client chooses that
-// count, so what it reserves counts toward grow before it is allocated, and so
-// does such a copy.
+// A value that fails to parse as a whole is retried as a comma-separated list.
+// For non-string kinds a value containing a comma can never parse as a whole,
+// because no builtin syntax admits commas (a test pins this), and string values
+// always parse. So the item boundaries are known upfront. The slice is sized by
+// a cheap comma count, an upper bound since empty items may be skipped, and
+// truncated to the filled length at the end. When at least half of it, and more
+// than sliceBudget, is left unfilled, it is copied to a slice of the filled
+// length, so that the result does not pin the rest.
+//
+// The client chooses that count, so what it reserves counts toward grow before
+// it is allocated, and so does such a copy.
 func (d *Decoder) decodeBuiltinSlice(v reflect.Value, t reflect.Type, path string, values []string, grow *growTracker) error {
 	elemT := t.Elem()
 	k := elemT.Kind()
@@ -2583,8 +2670,8 @@ func (d *Decoder) decodeBuiltinSlice(v reflect.Value, t reflect.Type, path strin
 }
 
 // builtinKindSize is the size of an element of each kind a builtin converter
-// decodes, which decodeBuiltinSlice charges without asking the element type:
-// a named type has the size of its kind.
+// decodes. decodeBuiltinSlice charges it without asking the element type, as a
+// named type has the size of its kind.
 var builtinKindSize = [...]uintptr{
 	reflect.Bool:    unsafe.Sizeof(false),
 	reflect.Int:     unsafe.Sizeof(int(0)),
@@ -2602,17 +2689,18 @@ var builtinKindSize = [...]uintptr{
 	reflect.String:  unsafe.Sizeof(""),
 }
 
-// isNativeSlice reports whether t is a slice whose elements are of a kind
-// with a builtin converter, named or not, which decodeBuiltinSlice decodes
-// into a slice of the unnamed type of that kind: the two share a layout.
+// isNativeSlice reports whether t is a slice whose elements are of a kind with
+// a builtin converter, named or not. decodeBuiltinSlice decodes such a slice
+// into one of the unnamed type of that kind, as the two share a layout.
 func isNativeSlice(t reflect.Type) bool {
 	return t.Kind() == reflect.Slice && getBuiltinConverter(t.Elem().Kind()) != nil
 }
 
-// decodeNativeSlice decodes values for a slice field whose elements are of
-// T's kind, parsing into a native slice it returns only if every value parsed
-// (all-or-nothing), for storeNativeSlice to set. n is the precomputed element
-// upper bound, and elemT the field's element type, which an error names.
+// decodeNativeSlice decodes values for a slice field whose elements are of T's
+// kind. It parses into a native slice and returns it only if every value parsed
+// (all-or-nothing), for storeNativeSlice to set. n is the precomputed upper
+// bound on the elements, and elemT the field's element type, which an error
+// names.
 func decodeNativeSlice[T any](zeroEmpty bool, path string, values []string, elemT reflect.Type, n int, split bool, parse func(string) (T, bool)) ([]T, error) {
 	out := make([]T, 0, n)
 	var zero T
@@ -2657,12 +2745,12 @@ func decodeNativeSlice[T any](zeroEmpty bool, path string, values []string, elem
 	return out, nil
 }
 
-// storeNativeSlice sets out, what decodeNativeSlice kept of the n elements the
-// counts reserved, on the field v, a slice of T's kind, unless err says the
-// values did not parse. As in decodeBuiltinSlice, a list that leaves at least half of the
-// reservation, and more than sliceBudget, unfilled is set as a copy counted
-// toward grow rather than as a truncation, which would pin the whole array; so
-// is an empty one, which stays non-nil and holds no array.
+// storeNativeSlice sets out on the field v, a slice of T's kind, unless err
+// says the values did not parse. out is what decodeNativeSlice kept of the n
+// elements the counts reserved. As in decodeBuiltinSlice, a list that leaves at
+// least half of the reservation, and more than sliceBudget, unfilled is set as
+// a copy counted toward grow, because a truncation would pin the whole array.
+// An empty one is copied too, and stays non-nil while holding no array.
 func storeNativeSlice[T any](v reflect.Value, out []T, err error, n int, grow *growTracker) error {
 	if err != nil {
 		return err
@@ -2724,9 +2812,10 @@ func isTextUnmarshaler(v reflect.Value) unmarshaler {
 }
 
 // TextUnmarshaler helpers ----------------------------------------------------
-// unmarshaler describes how a type relates to encoding.TextUnmarshaler.
-// It carries type-level facts only; the decoder binds instances to live
-// values at the point of use.
+
+// unmarshaler describes how a type relates to encoding.TextUnmarshaler. It
+// carries type-level facts only, as the decoder binds instances to live values
+// at the point of use.
 type unmarshaler struct {
 	// IsValid indicates whether the resolved type indicated by the other
 	// flags implements the encoding.TextUnmarshaler interface.
@@ -2752,9 +2841,9 @@ type ConversionError struct {
 	Err   error        // low-level error (when it exists)
 }
 
-// The error strings below are assembled by concatenation instead of
-// fmt.Sprintf: %q is strconv.Quote and %d is utils.FormatInt, so the messages
-// are byte-identical without the reflection-based formatter.
+// Error assembles the message by concatenation, as the other errors below do.
+// %q is strconv.Quote and %d is utils.FormatInt, so the message is
+// byte-identical to that of fmt.Sprintf without the reflection-based formatter.
 func (e ConversionError) Error() string {
 	var output string
 
@@ -2777,10 +2866,10 @@ func (e ConversionError) Unwrap() error {
 	return e.Err
 }
 
-// converterNotFoundError reports a value of a type that nothing converts.
-// Like ConversionError it keeps the type and not its text, which for an
-// anonymous struct spells out every field and tag: a client can raise one of
-// these per key, and each would otherwise hold its own copy.
+// converterNotFoundError reports a value of a type that nothing converts. Like
+// ConversionError it keeps the type and not its text, which spells out every
+// field and tag of an anonymous struct. A client can raise one of these errors
+// per key, and each would otherwise hold its own copy of the text.
 type converterNotFoundError struct {
 	Type reflect.Type // type no converter, unmarshaler or builtin kind sets.
 }

@@ -67,8 +67,8 @@ func BenchmarkConvertInt(b *testing.B) {
 	}
 }
 
-// setBuiltinKind must handle exactly the kinds builtinConverters covers, and
-// with the same parse semantics; the two dispatch tables must not drift.
+// setBuiltinKind must handle exactly the kinds builtinConverters covers, with
+// the same parse semantics. The two dispatch tables must not drift apart.
 func TestSetBuiltinKindMatchesConverters(t *testing.T) {
 	samples := map[reflect.Kind][]string{
 		reflect.Bool:    {"true", "on", "0", "bogus"},
@@ -152,8 +152,8 @@ func typeForKind(k reflect.Kind) reflect.Type {
 	return reflect.TypeOf(struct{}{})
 }
 
-// decodeBuiltinSlice's sizing contract relies on no non-string builtin kind
-// parsing a comma-containing value as a whole; pin that invariant.
+// decodeBuiltinSlice sizes its slice on the assumption that no builtin kind but
+// string parses a value with a comma as a whole. This test pins that.
 func TestNoBuiltinKindParsesCommas(t *testing.T) {
 	inputs := []string{"1,2", "true,false", "on,off", "1.5,2", ",", "1,"}
 	for k, conv := range builtinConverters {

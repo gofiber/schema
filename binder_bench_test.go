@@ -7,8 +7,8 @@ import (
 )
 
 // binderDecoder returns a decoder set up as fiber's binder sets up the one of a
-// source: unknown keys ignored, empty values zeroing, the source's tag, and
-// exact names for a cookie.
+// source. Unknown keys are ignored, empty values zero their fields, the tag is
+// the source's, and a cookie gets exact names.
 func binderDecoder(tag string, exact bool) *Decoder {
 	d := NewDecoder()
 	d.IgnoreUnknownKeys(true)
@@ -26,7 +26,7 @@ type benchLine struct {
 }
 
 // BenchmarkBinderShapes decodes the pairs fiber's binders hand DecodeValues, in
-// the shapes requests bring them, each into a destination as fresh as a
+// the shapes requests bring them. Each decode gets a destination as fresh as a
 // handler's.
 func BenchmarkBinderShapes(b *testing.B) {
 	// A request's headers: a few of them name fields of the destination.

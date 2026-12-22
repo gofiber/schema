@@ -1671,8 +1671,8 @@ func TestRegisterConverterEReplaces(t *testing.T) {
 	}
 }
 
-// A nil function registers no converter, for either kind: the field decodes
-// as its kind would without one.
+// A nil function registers no converter, for either kind. The field decodes as
+// its kind would without one.
 func TestRegisterConverterENil(t *testing.T) {
 	t.Parallel()
 
@@ -1722,7 +1722,7 @@ func TestRegisterConverterESliceType(t *testing.T) {
 type convEItems []convEItem
 
 // A converter registered for a slice-of-structs type converts the field as a
-// whole too: a key naming an index below the field is an unknown key, so it
+// whole too. A key naming an index below the field is an unknown key, so it
 // sets no element past the converter and satisfies no required field.
 func TestRegisterConverterESliceOfStructsType(t *testing.T) {
 	t.Parallel()
@@ -2435,10 +2435,10 @@ func (f *fromTextStruct) UnmarshalText(text []byte) error {
 }
 
 // A registered converter overrides the type's encoding.TextUnmarshaler for the
-// elements of a slice as it does for a single value: a value the converter
-// refuses fails its key and an element is what the converter returns, whether
-// the slice is a field, behind a pointer or a map value, and whether it holds
-// values or pointers.
+// elements of a slice as it does for a single value. A value the converter
+// refuses fails its key, and an element is what the converter returns. This
+// holds for a slice that is a field, behind a pointer or a map value, and for
+// slices of values and of pointers.
 func TestRegisterConverterOverridesTextUnmarshalerInSlices(t *testing.T) {
 	t.Parallel()
 
@@ -2747,9 +2747,9 @@ type S26 struct {
 	A string `schema:"a"`
 }
 
-// Fields promoted through two levels of embedded pointers must be reachable;
-// this used to panic with "indirection through nil pointer to embedded
-// struct" because only the first level was allocated.
+// Fields promoted through two levels of embedded pointers must be reachable.
+// This used to panic with "indirection through nil pointer to embedded struct"
+// because only the first level was allocated.
 func TestDoubleEmbeddedPointer(t *testing.T) {
 	data := map[string][]string{
 		"f": {"raw a"},
@@ -2774,9 +2774,9 @@ func TestDoubleEmbeddedPointer(t *testing.T) {
 	}
 }
 
-// Embedded anonymous pointers must be allocated by Decode even when the
-// struct declares no defaults and src contains no matching keys — callers
-// rely on promoted fields being reachable after Decode.
+// Decode must allocate embedded anonymous pointers even when the struct
+// declares no defaults and src contains no matching keys, because callers rely
+// on promoted fields being reachable afterwards.
 func TestEmbeddedPointerAllocatedWithoutDefaults(t *testing.T) {
 	type Inner struct {
 		X string `schema:"x"`
@@ -2816,9 +2816,9 @@ type shadowOuter struct {
 	F string `schema:"g"`
 }
 
-// A promoted field whose Go name is shadowed by an outer field with a
-// different alias must decode into the embedded field its alias identifies
-// (this used to panic via mismatched cached unmarshaler metadata).
+// A promoted field whose Go name is shadowed by an outer field with a different
+// alias must decode into the embedded field its alias identifies. This used to
+// panic via mismatched cached unmarshaler metadata.
 func TestShadowedPromotedFieldDecodes(t *testing.T) {
 	var s shadowOuter
 	if err := NewDecoder().Decode(&s, map[string][]string{"f": {"val"}, "g": {"out"}}); err != nil {
@@ -2871,7 +2871,7 @@ func TestShadowedPromotedRequiredField(t *testing.T) {
 }
 
 // A required field of an embedded struct and that of a named struct tagged with
-// the embedded one's name share a key, yet they are two fields: each stays
+// the embedded one's name share a key, yet they are two fields. Each stays
 // required, and only a key that reaches a field provides it.
 func TestRequiredFieldsSharingAKey(t *testing.T) {
 	t.Parallel()
@@ -2917,8 +2917,8 @@ func TestRequiredFieldsSharingAKey(t *testing.T) {
 	}
 
 	// Under ExactNames an untagged field and one tagged with its Go name have a
-	// name each, Token the tagged one and token the untagged one, and both stay
-	// required.
+	// name each: Token is the tagged one's, and token the untagged one's. Both
+	// stay required.
 	type twins struct {
 		Token string `schema:",required"`
 		Other string `schema:"Token,required"`
@@ -2935,9 +2935,9 @@ func TestRequiredFieldsSharingAKey(t *testing.T) {
 	}
 }
 
-// Two promoted fields sharing a Go name but carrying distinct aliases must
-// both be addressable by their aliases (the name-based walk used to skip or
-// reject them).
+// Two promoted fields sharing a Go name but carrying distinct aliases must both
+// be addressable by their aliases. The name-based walk used to skip or reject
+// them.
 func TestAmbiguousPromotedNamesDistinctAliases(t *testing.T) {
 	type ambA struct {
 		X string `schema:"xa"`
@@ -2969,8 +2969,8 @@ func TestAmbiguousPromotedNamesDistinctAliases(t *testing.T) {
 	}
 }
 
-// Growing a slice must never write into spare capacity of the caller's
-// original backing array — other slices may alias it.
+// Growing a slice must never write into spare capacity of the caller's original
+// backing array, as other slices may alias it.
 func TestSliceGrowthDetachesFromCallerArray(t *testing.T) {
 	type item struct {
 		P int `schema:"p"`
@@ -2997,8 +2997,8 @@ func TestSliceGrowthDetachesFromCallerArray(t *testing.T) {
 	}
 }
 
-// Reused destination slices must not leak stale element data into slots the
-// decoder grows into, and out-of-order indices must land correctly.
+// Slots the decoder grows into in a reused destination slice must not hold
+// stale element data. Out-of-order indices must land correctly.
 func TestDecodeSliceIndexGrowth(t *testing.T) {
 	type item struct {
 		Name  string `schema:"name"`
@@ -3047,9 +3047,9 @@ func TestDecodeSliceIndexGrowth(t *testing.T) {
 	}
 }
 
-// Growing a slice of structs reuses capacity this call reserved, but must
-// never extend one the caller supplied: memory past its length may still be
-// aliased by another of their slices.
+// Growing a slice of structs reuses capacity this call reserved, but must never
+// extend one the caller supplied. Memory past its length may still be aliased
+// by another of the caller's slices.
 func TestSliceGrowthDoesNotExtendCallerCapacity(t *testing.T) {
 	t.Parallel()
 
@@ -3085,8 +3085,9 @@ func TestSliceGrowthDoesNotExtendCallerCapacity(t *testing.T) {
 	}
 }
 
-// An empty slice the caller supplied is grown into an array of the call's
-// own, however much room the caller's has: another of their slices may use it.
+// An empty slice the caller supplied is grown into an array of the call's own,
+// however much room the caller's has, because another of the caller's slices
+// may use it.
 func TestSliceGrowthFromEmptyCallerSlice(t *testing.T) {
 	t.Parallel()
 
@@ -3111,10 +3112,10 @@ func TestSliceGrowthFromEmptyCallerSlice(t *testing.T) {
 	}
 }
 
-// A slice grows to the capacity the budget counts, whatever size the
-// allocator rounds its array to: a field of the destination to twice the
-// index plus one from its first growth, another slice to the index plus one,
-// and a slice default to the number of values in its tag.
+// A slice grows to the capacity the budget counts, whatever size the allocator
+// rounds its array to. For a field of the destination that is twice the index
+// plus one, from its first growth, and for another slice the index plus one.
+// For a slice default it is the number of values in its tag.
 func TestSliceGrowthCapacity(t *testing.T) {
 	t.Parallel()
 
@@ -3143,8 +3144,8 @@ func TestSliceGrowthCapacity(t *testing.T) {
 	}
 }
 
-// The same struct type at two places in a tree means two different slices;
-// growing one must never be mistaken for growing the other.
+// The same struct type at two places in a tree means two different slices.
+// Growing one must never be mistaken for growing the other.
 func TestSliceGrowthKeepsSiblingSlicesApart(t *testing.T) {
 	t.Parallel()
 
@@ -3383,7 +3384,8 @@ func TestDefaultValuesAreIgnoredIfValuesAreProvided(t *testing.T) {
 	}
 }
 
-// The required check matches keys as the decoder does: in any case, judging the last value.
+// The required check matches keys as the decoder does, in any case, and judges
+// the last value.
 func TestRequiredMatchesDecoding(t *testing.T) {
 	t.Parallel()
 
@@ -3949,9 +3951,10 @@ func TestRequiredFileKeepsFileOverTextKey(t *testing.T) {
 	}
 }
 
-// An empty list of files holds no file, as a key with no values holds no
-// value, so it leaves a required file field missing, of the destination and of
-// a slice element alike, and does not unsettle a file another spelling bound.
+// An empty list of files holds no file, just as a key with no values holds no
+// value. It therefore leaves a required file field missing, of the destination
+// and of a slice element alike, and does not unsettle a file another spelling
+// bound.
 func TestRequiredFileEmptyListIsMissing(t *testing.T) {
 	t.Parallel()
 
@@ -4975,7 +4978,8 @@ func TestHandleMultipartField(t *testing.T) {
 	}
 }
 
-// A negative index names no element; on 32-bit ints it would wrap to a large one.
+// A negative index names no element. On 32-bit ints it would wrap to a large
+// one.
 func TestDecodeNegativeIndexIsUnknown(t *testing.T) {
 	t.Parallel()
 
@@ -5182,9 +5186,9 @@ func TestDecodeFirstIndexGrowsGeometrically(t *testing.T) {
 	}
 }
 
-// A slice field of the destination itself counts the room each growth by index adds: an index
-// into a large element type is refused once the array would pass the budget, and room reserved
-// ahead stops at what the budget can still take.
+// A slice field of the destination itself counts the room each growth by index
+// adds. An index into a large element type is refused once the array would pass
+// the budget, and room reserved ahead stops at what the budget can still take.
 func TestDecodeCountsRootSliceGrowth(t *testing.T) {
 	t.Parallel()
 	type row struct {
@@ -5220,8 +5224,9 @@ func TestDecodeCountsRootSliceGrowth(t *testing.T) {
 	}
 }
 
-// Rows that fit the budget together fill up to the index limit in any key order: the arrays a
-// slice grows out of count once, not again with every growth, also beside an embedded pointer.
+// Rows that fit the budget together fill up to the index limit in any key
+// order. The arrays a slice grows out of count once and not again with every
+// growth, even beside an embedded pointer.
 func TestDecodeRootSliceFillsWithinBudget(t *testing.T) {
 	t.Parallel()
 	type row struct {
@@ -5255,9 +5260,9 @@ func TestDecodeRootSliceFillsWithinBudget(t *testing.T) {
 	}
 }
 
-// A slice below an index grows geometrically as a root slice does, counting the room each growth
-// adds, so rows filled in index order, as a browser sends a form, fit in any key order, while
-// rows past the budget are still refused.
+// A slice below an index grows geometrically as a root slice does, counting the
+// room each growth adds. Rows filled in index order, as a browser sends a form,
+// therefore fit in any key order, while rows past the budget are still refused.
 func TestDecodeNestedSliceFillsWithinBudget(t *testing.T) {
 	t.Parallel()
 	type item struct{ A, B int }
@@ -5298,8 +5303,8 @@ func TestDecodeNestedSliceFillsWithinBudget(t *testing.T) {
 	check("descending", &desc, d.DecodeValues(&desc, keys, values), false)
 	check("map order", &shuffled, d.Decode(&shuffled, src), false)
 
-	// Rows of large items: those the budget holds fill, the rest are refused, and the arrays
-	// left in the destination stay within the budget.
+	// Rows of large items. Those the budget holds fill, the rest are refused,
+	// and the arrays left in the destination stay within the budget.
 	type bigItem struct {
 		A   int `schema:"a"`
 		Pad [1 << 10]byte
@@ -5380,9 +5385,9 @@ func TestDecodeCountsPointerTargets(t *testing.T) {
 	}
 }
 
-// A slice decoded from a key's values counts toward the budget wherever it is: the room it
-// reserves is the client's count of values and commas, so it counts even when the empty items
-// are dropped, as they are without ZeroEmpty.
+// A slice decoded from a key's values counts toward the budget wherever it is.
+// The room it reserves is the client's count of values and commas, so it counts
+// even when the empty items are dropped, as they are without ZeroEmpty.
 func TestDecodeCountsValueSlices(t *testing.T) {
 	t.Parallel()
 	type item struct {
@@ -5476,8 +5481,9 @@ func TestDecodeCountsValueSlices(t *testing.T) {
 	}
 }
 
-// decodeBuiltinSlice charges an element by its kind's entry in builtinKindSize, so every kind a
-// builtin converter decodes needs its true size there: a missing one would count for nothing.
+// decodeBuiltinSlice charges an element by its kind's entry in builtinKindSize,
+// so every kind a builtin converter decodes needs its true size there. A
+// missing one would count for nothing.
 func TestBuiltinKindSizeCoversEveryConverterKind(t *testing.T) {
 	t.Parallel()
 	byKind := map[reflect.Kind]reflect.Type{}
@@ -5499,9 +5505,10 @@ func TestBuiltinKindSizeCoversEveryConverterKind(t *testing.T) {
 	}
 }
 
-// A list that keeps none of what its counts reserved, as empty items are dropped without
-// ZeroEmpty, holds an empty slice with no room, however little it reserved; one that keeps at
-// most half and leaves more than sliceBudget unfilled holds a slice of exactly what it keeps.
+// A list can keep none of what its counts reserved, as empty items are dropped
+// without ZeroEmpty. It then holds an empty slice with no room, however little
+// it reserved. A list that keeps at most half, and leaves more than sliceBudget
+// unfilled, holds a slice of exactly what it keeps.
 func TestDecodeDroppedItemsKeepNoRoom(t *testing.T) {
 	t.Parallel()
 	type S struct {
@@ -5532,8 +5539,9 @@ func TestDecodeDroppedItemsKeepNoRoom(t *testing.T) {
 	}
 }
 
-// A small list that drops some of its empty items keeps the room it reserved rather than paying
-// for a copy: what it leaves unfilled is bounded as a growing slice's is.
+// A small list that drops some of its empty items keeps the room it reserved,
+// which saves paying for a copy. What it leaves unfilled is bounded as a
+// growing slice's is.
 func TestDecodeSmallDroppedListAllocatesOnce(t *testing.T) { //nolint:paralleltest // testing.AllocsPerRun panics in a parallel test
 	type S struct {
 		Ints []int `schema:"ints"`
@@ -5552,8 +5560,9 @@ func TestDecodeSmallDroppedListAllocatesOnce(t *testing.T) { //nolint:parallelte
 	}
 }
 
-// A list that drops empty items keeps what it reserved rather than paying for a copy when it
-// keeps more than half of it, however much is left unfilled, or leaves at most sliceBudget.
+// A list that drops empty items keeps what it reserved, without a copy, in two
+// cases. One is that it keeps more than half of it, however much is left
+// unfilled. The other is that it leaves at most sliceBudget.
 func TestDecodeDroppedItemsKeepTheirRoom(t *testing.T) {
 	t.Parallel()
 	type S struct {
@@ -5586,8 +5595,9 @@ func TestDecodeDroppedItemsKeepTheirRoom(t *testing.T) {
 	}
 }
 
-// The copy of what a list keeps counts toward the budget, so a list that fills the budget with
-// its reservation and keeps one item is refused, leaving the field as it was; one item fewer fits.
+// The copy of what a list keeps counts toward the budget. A list that fills the
+// budget with its reservation and keeps one item is therefore refused, leaving
+// the field as it was, and one with one item fewer fits.
 func TestDecodeDroppedItemsCopyCounts(t *testing.T) {
 	t.Parallel()
 	type S struct {
@@ -5623,9 +5633,10 @@ func TestDecodeDroppedItemsCopyCounts(t *testing.T) {
 	}
 }
 
-// Slices decoded from values share one budget. A list of a built-in type reserves its room in
-// one charge, so a key refused for it takes nothing from the budget; what a key has allocated
-// before it fails or is refused stays counted, or each failing key could allocate the budget again.
+// Slices decoded from values share one budget. A list of a built-in type
+// reserves its room in one charge, so a key refused for it takes nothing from
+// the budget. What a key has allocated before it fails or is refused stays
+// counted, or each failing key could allocate the budget again.
 func TestDecodeValueSlicesShareTheBudget(t *testing.T) {
 	t.Parallel()
 	type S struct {
@@ -5682,11 +5693,12 @@ func TestDefaultsWalkAllocatesNestedEmbeddedPointer(t *testing.T) {
 	}
 }
 
-// The keys choose how many structs the defaults walk comes to through pointers, and it
-// allocates in each of them, so that counts toward the budget as well: the value behind an
-// embedded pointer that no key's path allocates, and the slice or pointer a default sets. On
-// a type that points to itself twice it would otherwise multiply what the budget lets the
-// keys allocate.
+// The keys choose how many structs the defaults walk comes to through pointers,
+// and it allocates in each of them, so that counts toward the budget as well.
+// It allocates the value behind an embedded pointer that no key's path
+// allocates, and the slice or pointer a default sets. On a type that points to
+// itself twice it would otherwise multiply what the budget lets the keys
+// allocate.
 func TestDefaultsWalkCountsTowardBudget(t *testing.T) {
 	t.Parallel()
 	type Options struct {
@@ -5700,8 +5712,8 @@ func TestDefaultsWalkCountsTowardBudget(t *testing.T) {
 		L, R *below
 		Name string
 	}
-	// behind reaches its default through an embedded pointer the walk allocates on
-	// the way; the keys, which pass through every struct, allocate the first.
+	// behind reaches its default through an embedded pointer the walk allocates
+	// on the way. The keys pass through every struct and allocate the first.
 	type behind struct {
 		*Held `schema:"held,default:1"`
 		L, R  *behind
@@ -5756,8 +5768,9 @@ func TestDefaultsWalkCountsTowardBudget(t *testing.T) {
 	}
 }
 
-// What the defaults walk allocates in the destination itself is bounded by its type, so it
-// is not counted: keys that fill the budget leave the destination's own defaults set.
+// What the defaults walk allocates in the destination itself is bounded by its
+// type, so it is not counted. Keys that fill the budget leave the destination's
+// own defaults set.
 func TestDefaultsWalkLeavesTheDestinationUncounted(t *testing.T) {
 	t.Parallel()
 	type row struct {
@@ -5790,11 +5803,13 @@ func TestDefaultsWalkLeavesTheDestinationUncounted(t *testing.T) {
 	}
 }
 
-// The walk counts what it allocates behind pointers in every struct it comes to, also in those
-// the caller put in the destination before the call: it cannot tell who made a struct, and one
-// the caller filled from the same request with another decoder is the client's choice as much
-// as one a key made. A destination the caller built so gets the budget's worth of such
-// defaults and an error, with or without keys, and one that needs less gets them all.
+// The walk counts what it allocates behind pointers in every struct it comes
+// to, even in those the caller put in the destination before the call. It
+// cannot tell who made a struct, and one the caller filled from the same
+// request with another decoder is the client's choice as much as one a key
+// made. A destination the caller built so gets the budget's worth of such
+// defaults and an error, with or without keys. One that needs less gets them
+// all.
 func TestDefaultsWalkCountsInCallersStructs(t *testing.T) {
 	t.Parallel()
 	type Options struct {
@@ -5854,9 +5869,9 @@ func TestDefaultsWalkCountsInCallersStructs(t *testing.T) {
 	}
 }
 
-// Once the budget refuses the walk, it follows no more pointers and allocates nothing more in
-// the structs it reached through one, but it still sets the defaults that allocate nothing,
-// there and in the destination.
+// Once the budget refuses the walk, it follows no more pointers and allocates
+// nothing more in the structs it reached through one. It still sets the
+// defaults that allocate nothing, there and in the destination.
 func TestDefaultsWalkRefusedSetsWhatAllocatesNothing(t *testing.T) {
 	t.Parallel()
 	type node struct {
@@ -5883,8 +5898,9 @@ func TestDefaultsWalkRefusedSetsWhatAllocatesNothing(t *testing.T) {
 	if len(root.Tags) != 26 || root.X != 5 {
 		t.Fatalf("destination got Tags %v and X %d, want its defaults", root.Tags, root.X)
 	}
-	// The struct refused its slice, and the ones the walk was in then, still get X; the
-	// ones it would have come to after are left as the keys left them.
+	// The struct refused its slice, and the ones the walk was in then, still
+	// get X. The ones it would have come to after are left as the keys left
+	// them.
 	var refused, left, wrong int
 	var visit func(*node)
 	visit = func(p *node) {
@@ -5908,7 +5924,7 @@ func TestDefaultsWalkRefusedSetsWhatAllocatesNothing(t *testing.T) {
 	}
 }
 
-// padText fills the budget with forty values; it unmarshals from any text.
+// padText fills the budget with forty values. It unmarshals from any text.
 type padText [maxAllocBytes / 40]byte
 
 func (*padText) UnmarshalText([]byte) error { return nil }
@@ -6009,7 +6025,8 @@ func TestDefaultsWalkOfDeepDestinationIsLinear(t *testing.T) {
 
 func TestRequiredCheckLinearInKeyLength(t *testing.T) {
 	t.Parallel()
-	// Nine required keys: a map of at most eight compares long keys by length without hashing them.
+	// Nine required keys, as a map of at most eight compares long keys by
+	// length without hashing them.
 	type form struct {
 		A string `schema:"a,required"`
 		B string `schema:"b,required"`
@@ -6163,9 +6180,9 @@ func BenchmarkCheckRequiredFields(b *testing.B) {
 	}
 }
 
-// referenceCheckRequired is the pre-rewrite required-field check: a linear
-// scan of the whole source map per group and field path, keys compared in
-// any case. The bitset and prefix index that replaced it must agree with it on
+// referenceCheckRequired is a plain form of the required-field check: a linear
+// scan of the whole source map per group and field path, with keys compared in
+// any case. The bitset and prefix index of the real check must agree with it on
 // every input.
 func referenceCheckRequired(c *cache, info *structInfo, src map[string][]string) map[string]bool {
 	missing := map[string]bool{}
@@ -6374,8 +6391,8 @@ func TestLongAliasResolvesCaseInsensitively(t *testing.T) {
 	}
 }
 
-// A prefixed key longer than the stack buffer falls back to concatenating,
-// and the default must still see that the request provided the field.
+// A prefixed key longer than the stack buffer falls back to concatenating. The
+// default must still see that the request provided the field.
 func TestLongPrefixedKeySuppressesDefault(t *testing.T) {
 	t.Parallel()
 
@@ -6408,9 +6425,9 @@ func TestLongPrefixedKeySuppressesDefault(t *testing.T) {
 	}
 }
 
-// growCap doubles the reservation, but maxSize+1 overflows at the extreme;
-// the slice must still come out the length the indices call for, and a
-// tracked slice must still get the room its charge to the budget assumes.
+// growCap doubles the reservation, but maxSize+1 overflows at the extreme. The
+// slice must still come out the length the indices call for, and a tracked
+// slice must still get the room its charge to the budget assumes.
 func TestSliceGrowthWithExtremeMaxSize(t *testing.T) {
 	t.Parallel()
 
@@ -6478,8 +6495,8 @@ func TestCheckRequiredWithoutRequiredFields(t *testing.T) {
 	}
 }
 
-// Past 256 required keys the satisfied-group bitset is allocated rather than
-// taken from the inline array; every key must still be reported.
+// Past 256 required keys the satisfied-group bitset is allocated, as the inline
+// array cannot hold it. Every key must still be reported.
 func TestCheckRequiredBeyondInlineBitset(t *testing.T) {
 	t.Parallel()
 
@@ -6521,10 +6538,10 @@ func TestCheckRequiredBeyondInlineBitset(t *testing.T) {
 	}
 }
 
-// A key for a required field behind an unsettable nil embedded pointer does
-// not count as provided: the decoder cannot allocate the pointer and drops the
-// key, so the field is missing as it is in the destination (issue #127). The
-// same holds for the key below a slice element.
+// A key for a required field behind an unsettable nil embedded pointer does not
+// count as provided. The decoder cannot allocate the pointer and drops the key,
+// so the field is missing, as it is in the destination (issue #127). The same
+// holds for the key below a slice element.
 func TestRequiredBehindUnsettableEmbeddedPointer(t *testing.T) {
 	t.Parallel()
 
@@ -6602,19 +6619,19 @@ func TestFieldReachable(t *testing.T) {
 	}
 	v := reflect.ValueOf(&outer{}).Elem()
 	// A nil exported pointer is allocated by the walk, so what lies below it decides.
-	if fieldReachable(v, []int{0, 0, 0}) {
+	if fieldReachable(v, []int{0, 0, 0}, false) {
 		t.Fatal("field below a nil unexported pointer reported reachable")
 	}
-	if !fieldReachable(v, []int{1, 0}) {
+	if !fieldReachable(v, []int{1, 0}, false) {
 		t.Fatal("field below a nil exported pointer reported unreachable")
 	}
-	if !fieldReachable(reflect.ValueOf(1), []int{0}) {
+	if !fieldReachable(reflect.ValueOf(1), []int{0}, false) {
 		t.Fatal("a value that is no struct is left to the decode path")
 	}
 }
 
-// A field promoted through an unexported embedded pointer cannot be reached:
-// the pointer is nil and unsettable, so the walk stops and the key is a no-op.
+// A field promoted through an unexported embedded pointer cannot be reached.
+// The pointer is nil and unsettable, so the walk stops and the key is a no-op.
 func TestWalkStopsAtUnsettableEmbeddedPointer(t *testing.T) {
 	t.Parallel()
 
@@ -6648,7 +6665,7 @@ type unreachableOuter struct {
 	Visible string `schema:"visible"`
 }
 
-// A typical listing request: pagination and sorting fields carry defaults, a
+// A typical listing request. Pagination and sorting fields carry defaults, a
 // nested filter struct carries its own, and the request supplies only some.
 type defaultsPage struct {
 	Size  int    `schema:"size,default:20"`
@@ -6665,9 +6682,9 @@ type defaultsRequest struct {
 }
 
 // Defaults are resolved once per struct type, so what each Decode hands out
-// must still be its own: a slice default mutated by one caller must not turn
-// up in the next result, a pointer default must be a fresh pointee, and a
-// nested struct's defaults must respect the keys provided under its prefix.
+// must still be its own. A slice default mutated by one caller must not turn up
+// in the next result, and a pointer default must be a fresh pointee. A nested
+// struct's defaults must respect the keys provided under its prefix.
 func TestDefaultsAreFreshPerDecode(t *testing.T) {
 	t.Parallel()
 
@@ -6728,8 +6745,8 @@ func TestDefaultsAreFreshPerDecode(t *testing.T) {
 	}
 }
 
-// A wide request struct in which only two fields carry defaults: the walk
-// must not pay for the twenty-odd plain fields around them.
+// A wide request struct in which only two fields carry defaults. The walk must
+// not pay for the twenty-odd plain fields around them.
 type defaultsWide struct {
 	F01, F02, F03, F04, F05, F06, F07, F08 string `schema:"f01"`
 	F09, F10, F11, F12, F13, F14, F15, F16 string `schema:"f09"`
@@ -6840,9 +6857,9 @@ func TestConversionErrorError(t *testing.T) {
 	}
 }
 
-// The error messages are assembled by concatenation rather than fmt.Sprintf:
-// quoting, index rendering and the wrapped-error suffix all have to stay
-// byte-identical to the formatter they replaced.
+// The error messages are assembled by concatenation. Quoting, index rendering
+// and the wrapped-error suffix all have to be byte-identical to what
+// fmt.Sprintf gives.
 func TestErrorMessagesMatchSprintf(t *testing.T) {
 	t.Parallel()
 	keys := []string{"", "f", "a.b.0.c", `we"ird`, "tab\there", "ünïcøde", "a\x00b"}
@@ -7332,9 +7349,9 @@ func TestDecodeTextUnmarshalerSliceReplacesPreviousValues(t *testing.T) {
 	}
 }
 
-// Malformed path keys must all surface as invalid-path/unknown-key errors,
-// covering the parser's error branches including the SWAR word-scan hitting
-// a separator at the segment start.
+// Malformed path keys must all surface as invalid-path or unknown-key errors.
+// The keys cover the parser's error branches, including the SWAR word-scan
+// hitting a separator at the segment start.
 func TestDecodeMalformedPathKeys(t *testing.T) {
 	type Inner struct {
 		V string `schema:"v"`
@@ -7542,7 +7559,7 @@ func TestArrayOfPointersFieldWalk(t *testing.T) {
 }
 
 // Reconfiguring a decoder concurrently with Decode must never latch stale
-// metadata: once SetAliasTag returns, subsequent decodes observe the new tag.
+// metadata. Once SetAliasTag returns, later decodes observe the new tag.
 func TestDecoderReconfigureDuringDecode(t *testing.T) {
 	type T1 struct {
 		A string `schema:"schemaname" url:"urlname"`
@@ -7569,7 +7586,7 @@ func TestDecoderReconfigureDuringDecode(t *testing.T) {
 }
 
 // Concurrent decodes of the same fresh path exercise the parse cache's
-// lost-race insertion path; results must be identical either way.
+// lost-race insertion path. Results must be identical either way.
 func TestConcurrentSamePathDecode(t *testing.T) {
 	type S struct {
 		A string `schema:"a"`
@@ -7592,7 +7609,7 @@ func TestConcurrentSamePathDecode(t *testing.T) {
 	}
 }
 
-// Unexported embedded pointers are not settable; decoding must skip them
+// Unexported embedded pointers are not settable. Decoding must skip them
 // instead of panicking, and sibling fields must still decode.
 func TestUnexportedEmbeddedPointerSkipped(t *testing.T) {
 	type inner struct {
@@ -7613,10 +7630,10 @@ func TestUnexportedEmbeddedPointerSkipped(t *testing.T) {
 		t.Errorf("unsettable embedded pointer unexpectedly allocated")
 	}
 
-	// Keys targeting fields promoted through the unsettable pointer are
-	// skipped silently once the path parses (the field exists in metadata).
-	// Default unknown-key behavior is used deliberately: if "x" ever fell
-	// out of the metadata, Decode would return an UnknownKeyError here.
+	// Keys targeting fields promoted through the unsettable pointer are skipped
+	// silently once the path parses, as the field exists in the metadata.
+	// Default unknown-key behavior is used deliberately. If "x" ever fell out
+	// of the metadata, Decode would return an UnknownKeyError here.
 	var o2 outer
 	dec := NewDecoder()
 	if err := dec.Decode(&o2, map[string][]string{"x": {"v"}, "a": {"ok"}}); err != nil {
@@ -7640,9 +7657,9 @@ func TestUnexportedEmbeddedPointerSkipped(t *testing.T) {
 	}
 }
 
-// A structInfo stored by a build that raced a reconfiguration carries the
-// old generation and must never be served after the reconfiguration
-// returned, even if it lands in the cache.
+// A structInfo stored by a build that raced a reconfiguration carries the old
+// generation. It must never be served after the reconfiguration returned, even
+// if it lands in the cache.
 func TestDecoderStaleCacheEntryIgnored(t *testing.T) {
 	type T1 struct {
 		A string `schema:"schemaname" url:"urlname"`
@@ -7732,9 +7749,9 @@ type namedIntElem int
 
 type myStr string
 
-// Slices of pointers to named builtin types must decode without panicking:
-// the converter yields the underlying kind, which must be Converted to the
-// named element type before being stored into the *Named pointer.
+// Slices of pointers to named builtin types must decode without panicking. The
+// converter yields the underlying kind, which must be converted to the named
+// element type before being stored into the *Named pointer.
 func TestDecodeNamedPointerElemSlice(t *testing.T) {
 	type S struct {
 		P  []*namedIntElem `schema:"p"`
@@ -7790,14 +7807,14 @@ type (
 	dfRatio float64
 )
 
-// dfLevelPtr is a named pointer type: *int is NOT convertible to it, so the
-// default must be built as a *dfLevel (which is assignable) rather than
-// converted from a base-kind pointer.
+// dfLevelPtr is a named pointer type. *int does not convert to it, so the
+// default must be built as a *dfLevel, which is assignable, and not converted
+// from a base-kind pointer.
 type dfLevelPtr *dfLevel
 
 // Defaults on named types (scalar, pointer-to-named, and named-element slice)
-// must be applied, not panic. The builtin converters return the underlying
-// kind, which must be converted to the named target before Set/Append.
+// must be applied without a panic. The builtin converters return the underlying
+// kind, which must be converted to the named target before Set or Append.
 func TestDefaultsOnNamedTypes(t *testing.T) {
 	type S struct {
 		R  dfRole     `schema:"r,default:admin"`
@@ -7839,9 +7856,9 @@ func TestDefaultsOnNamedTypes(t *testing.T) {
 	}
 }
 
-// Decode must not mutate the caller's src map when multipart files are
-// passed: file keys are merged into an internal copy, and a caller-provided
-// value under the same key stays intact in the caller's map.
+// Decode must not mutate the caller's src map when multipart files are passed.
+// File keys are merged into an internal copy, and a value the caller gave under
+// the same key stays intact in the caller's map.
 func TestDecodeDoesNotMutateCallerSrc(t *testing.T) {
 	type S struct {
 		F *multipart.FileHeader `schema:"f"`
@@ -8369,8 +8386,8 @@ func BenchmarkMapFieldDecode(b *testing.B) {
 
 // hexID mirrors a 16-byte ID such as uuid.UUID. hex.Decode writes the bytes it
 // decodes before an invalid one, and a short value leaves the remaining bytes
-// as they were, so it shows both what a failed call left behind and whether
-// the receiver started out zero.
+// as they were. The type therefore shows both what a failed call left behind
+// and whether the receiver started out zero.
 type hexID [16]byte
 
 func (id *hexID) UnmarshalText(text []byte) error {
@@ -8443,7 +8460,7 @@ func TestDecodeTextUnmarshalerFieldStartsFromZero(t *testing.T) {
 }
 
 // TestDecodeTextUnmarshalerFieldAllocatesOnlyTheText pins that a zero field
-// whose pointer implements encoding.TextUnmarshaler is decoded in place: the
+// whose pointer implements encoding.TextUnmarshaler is decoded in place. The
 // only allocation left is the []byte copy of the value.
 func TestDecodeTextUnmarshalerFieldAllocatesOnlyTheText(t *testing.T) { //nolint:paralleltest // testing.AllocsPerRun panics in a parallel test
 	type S struct {
@@ -8603,8 +8620,9 @@ func BenchmarkCommaListNamedDecode(b *testing.B) {
 	}
 }
 
-// Slices whose elements round-trip through a reflect.Value, pointers and a type with a
-// converter. ptrs and convs include a comma list; strings are never split.
+// Slices whose elements round-trip through a reflect.Value: pointers, and a
+// type with a converter. ptrs and convs include a comma list, while strings are
+// never split.
 func BenchmarkBoxedSliceDecode(b *testing.B) {
 	type S struct {
 		Ptrs  []*int        `schema:"ptrs"`
@@ -8739,7 +8757,8 @@ func TestDecodeMapFieldEmbedded(t *testing.T) {
 	}
 }
 
-// What follows a map field's alias is its key as sent; an alias alone is no entry.
+// What follows a map field's alias is its key as sent. An alias alone is no
+// entry.
 func TestDecodeMapFieldKeyForms(t *testing.T) {
 	t.Parallel()
 
@@ -8775,8 +8794,9 @@ func TestDecodeMapFieldKeyForms(t *testing.T) {
 	}
 }
 
-// Entries are built in pooled values; nothing of one may show in another (its
-// value, a pointer it allocated, a failed entry). Many rounds vary the order.
+// Entries are built in pooled values, and nothing of one may show in another,
+// be it its value, a pointer it allocated or a failed entry. Many rounds vary
+// the order.
 func TestDecodeMapFieldEntriesDoNotCarryOver(t *testing.T) {
 	t.Parallel()
 
@@ -8818,7 +8838,8 @@ func TestDecodeMapFieldEntriesDoNotCarryOver(t *testing.T) {
 	}
 }
 
-// Pointers and slices an entry holds are its own: the next entry must not write through them.
+// Pointers and slices an entry holds are its own. The next entry must not write
+// through them.
 func TestDecodeMapFieldEntriesAreIndependent(t *testing.T) {
 	t.Parallel()
 
@@ -8861,8 +8882,9 @@ func (x *inlineText) UnmarshalText(text []byte) error {
 }
 
 // UnmarshalText may keep the address of the value it fills. A map value that
-// does must not be filled in the pooled value: its copy in the map would read
-// what the pool holds next, zeroes and then the entries of other calls.
+// does must not be filled in the pooled value, because its copy in the map
+// would read what the pool holds next: zeroes, and then the entries of other
+// calls.
 func TestDecodeMapFieldValueKeepingItsAddress(t *testing.T) {
 	t.Parallel()
 
@@ -8912,7 +8934,8 @@ func TestDecodeMapFieldNamedTypes(t *testing.T) {
 	}
 }
 
-// Goroutines decoding map fields through one decoder share its pools; results must not mix.
+// Goroutines decoding map fields through one decoder share its pools. Results
+// must not mix.
 func TestDecodeMapFieldConcurrent(t *testing.T) {
 	t.Parallel()
 
@@ -8962,8 +8985,9 @@ func TestDecodeMapFieldConverterPanic(t *testing.T) {
 	}
 }
 
-// Elements that unmarshal themselves keep their order; an empty value is skipped
-// unless ZeroEmpty is set, and a slice with nothing left is empty, not nil.
+// Elements that unmarshal themselves keep their order. An empty value is
+// skipped unless ZeroEmpty is set, and a slice with nothing left is empty and
+// not nil.
 func TestDecodeUnmarshalerSlice(t *testing.T) {
 	t.Parallel()
 
@@ -9112,8 +9136,9 @@ func (b *bigUnmarshaler) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// A slice of unmarshalers claims memory for the values accepted, not sent: 2048
-// slots are 128 MiB here. It reads allocator totals, so it does not run in parallel.
+// A slice of unmarshalers claims memory for the values accepted, whatever was
+// sent. The 2048 slots sent here would take 128 MiB. The test reads allocator
+// totals, so it does not run in parallel.
 func TestDecodeUnmarshalerSliceClaimsWhatItAccepts(t *testing.T) {
 	type S struct {
 		Big []bigUnmarshaler `schema:"big"`
@@ -9150,7 +9175,8 @@ func TestDecodeUnmarshalerSliceClaimsWhatItAccepts(t *testing.T) {
 			t.Errorf("%s: Big = %v, want an empty non-nil slice", tc.name, s.Big)
 		}
 		if err != nil {
-			// The first value's error: any other means the values never reached the unmarshaler.
+			// The first value's error. Any other means the values never reached
+			// the unmarshaler.
 			var me MultiError
 			if !errors.As(err, &me) {
 				t.Fatalf("%s: err = %v, want a MultiError", tc.name, err)
@@ -9163,8 +9189,9 @@ func TestDecodeUnmarshalerSliceClaimsWhatItAccepts(t *testing.T) {
 	}
 }
 
-// A slice of unmarshalers counts each growth toward the budget, so it holds what the budget
-// holds of its doublings, however many values are sent; values that are skipped take nothing.
+// A slice of unmarshalers counts each growth toward the budget. It therefore
+// holds as many of its doublings as the budget has room for, however many
+// values are sent. Values that are skipped take nothing.
 func TestDecodeCountsUnmarshalerSlices(t *testing.T) {
 	t.Parallel()
 	type S struct {
@@ -9208,9 +9235,10 @@ func TestDecodeCountsUnmarshalerSlices(t *testing.T) {
 	}
 }
 
-// grownBytes is what a slice of size-byte elements that grows as values are accepted reserves
-// to hold k elements when it may hold at most limit: a first slice of at most sliceBudget,
-// doubled up to limit until it holds k.
+// grownBytes is what a slice of size-byte elements that grows as values are
+// accepted reserves to hold k elements when it may hold at most limit. The
+// first slice is at most sliceBudget, and it is doubled up to limit until it
+// holds k.
 func grownBytes(k, limit, size int) int {
 	total, n := 0, 0
 	for n < k {
@@ -9225,9 +9253,9 @@ func grownBytes(k, limit, size int) int {
 	return total
 }
 
-// A slice of boxed elements, pointers or values from a converter, counts each growth toward
-// the budget, and each value a pointer element points to; an empty item kept for ZeroEmpty
-// points to none.
+// A slice of boxed elements, pointers or values from a converter, counts each
+// growth toward the budget. So does each value a pointer element points to, but
+// an empty item kept for ZeroEmpty points to none.
 func TestDecodeCountsBoxedSlices(t *testing.T) {
 	t.Parallel()
 	type S struct {
@@ -9305,8 +9333,9 @@ func TestDecodeCountsBoxedSlices(t *testing.T) {
 	}
 }
 
-// A converter may take a value with commas whole, so only the values it refuses are split,
-// and the slice needs room for an element per value and per comma when every one is.
+// A converter may take a value with commas whole, so only the values it refuses
+// are split. When it refuses every one, the slice needs room for an element per
+// value and per comma.
 func TestDecodeBoxedSliceSplitsWhatDoesNotConvert(t *testing.T) {
 	t.Parallel()
 	type pair string
@@ -9447,10 +9476,10 @@ func TestDecodeCommaListsSplitAlike(t *testing.T) {
 // rewrittenItem has a converter that rewrites the source while the decoder reads it.
 type rewrittenItem int
 
-// A converter that rewrites a later value of the source while the decoder runs makes that value
-// yield more items than its commas allowed for when the decode began. The key is reported and
-// its field left unset, nothing is stored past the end of the slice it fills, and the other keys
-// still decode.
+// A converter that rewrites a later value of the source while the decoder runs
+// makes that value yield more items than its commas allowed for when the decode
+// began. The key is reported and its field left unset. Nothing is stored past
+// the end of the slice it fills, and the other keys still decode.
 func TestDecodeBoxedSliceValuesChangedMidDecode(t *testing.T) {
 	t.Parallel()
 	type S struct {
@@ -9479,8 +9508,9 @@ func TestDecodeBoxedSliceValuesChangedMidDecode(t *testing.T) {
 	}
 }
 
-// A converter's value read through an unexported field is refused in a slice element as it is
-// in a field: Set refuses it, and the kind setters that stand in for Set must not let it through.
+// A converter's value read through an unexported field is refused in a slice
+// element as it is in a field. Set refuses it, and the kind setters that stand
+// in for Set must not let it through.
 func TestDecodeConverterReadOnlyValueRefusedAlike(t *testing.T) {
 	t.Parallel()
 	type cents int64
@@ -9506,8 +9536,9 @@ func TestDecodeConverterReadOnlyValueRefusedAlike(t *testing.T) {
 	}
 }
 
-// A converter's float32 reaches a slice element bit for bit, as it reaches a field: SetFloat would
-// take it through float64 and back, which quiets a signaling NaN.
+// A converter's float32 reaches a slice element bit for bit, as it reaches a
+// field. SetFloat would take it through float64 and back, which quiets a
+// signaling NaN.
 func TestDecodeFloat32SliceKeepsConverterBits(t *testing.T) {
 	t.Parallel()
 	type f32 float32
@@ -9577,9 +9608,9 @@ func TestDecodeConvertedSliceElementsOfEveryKind(t *testing.T) {
 	}
 }
 
-// A slice whose elements neither convert nor unmarshal themselves, as those of a [][2]int,
-// which the cache takes for the int its arrays hold, is reported under its key as having no
-// converter.
+// A slice whose elements neither convert nor unmarshal themselves is reported
+// under its key as having no converter. The elements here are those of a
+// [][2]int, which the cache takes for the int its arrays hold.
 func TestDecodeSliceOfArraysWithoutConverter(t *testing.T) {
 	t.Parallel()
 	var s struct {
@@ -9605,8 +9636,9 @@ func (p *textPair) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// A slice of a type that unmarshals itself needs no converter though its kind has none: an array
-// type, as a UUID is, and a struct as a map value.
+// A slice of a type that unmarshals itself needs no converter even if its kind
+// has none. That goes for an array type, as a UUID is, and for a struct as a
+// map value.
 func TestDecodeSliceOfUnmarshalersNeedsNoConverter(t *testing.T) {
 	t.Parallel()
 	type S struct {
@@ -9651,9 +9683,10 @@ func (valuePair) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// A key ending at an index into a slice of arrays of unmarshalers names an array, which nothing
-// decodes: it is reported under its own name rather than ending the whole decode in a panic,
-// whether the element unmarshals through a pointer or a value receiver.
+// A key ending at an index into a slice of arrays of unmarshalers names an
+// array, which nothing decodes. It is reported under its own name and does not
+// end the whole decode in a panic, whether the element unmarshals through a
+// pointer or a value receiver.
 func TestDecodeIndexIntoSliceOfUnmarshalerArrays(t *testing.T) {
 	t.Parallel()
 	type S struct {
@@ -9709,10 +9742,12 @@ func (p *plainPair) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// A slice of a type that unmarshals itself is decoded element by element whatever the type's
-// kind: one of slices, such as net.IP, from the field's own key, as a []uuid.UUID is, and one of
-// arrays of structs from the key naming an index, as a slice of structs that unmarshal themselves
-// is. A slice type that unmarshals itself is decoded as a whole, as a map type is.
+// A slice of a type that unmarshals itself is decoded element by element,
+// whatever the type's kind. A slice of slices, such as []net.IP, is decoded
+// from the field's own key, as a []uuid.UUID is. A slice of arrays of structs
+// is decoded from the key naming an index, as a slice of structs that unmarshal
+// themselves is. A slice type that unmarshals itself is decoded as a whole, as
+// a map type is.
 func TestDecodeSlicesOfSelfUnmarshalingTypes(t *testing.T) {
 	t.Parallel()
 	type S struct {
@@ -9778,9 +9813,9 @@ func TestDecodeSlicesOfSelfUnmarshalingTypes(t *testing.T) {
 
 // A key that ends at a slice element is an error naming the element's type. An
 // anonymous struct's name is its whole definition, tags included, so an error
-// must not hold a copy of it: a client raises one per spelling of the key.
+// must not hold a copy of it. A client can raise one per spelling of the key.
 //
-// Not parallel: TotalAlloc counts the allocations of every running test.
+// Not parallel, as TotalAlloc counts the allocations of every running test.
 func TestConverterNotFoundErrorDoesNotCopyTypeText(t *testing.T) {
 	elem := reflect.StructOf([]reflect.StructField{{
 		Name: "Note",
@@ -9815,9 +9850,9 @@ func TestConverterNotFoundErrorDoesNotCopyTypeText(t *testing.T) {
 }
 
 // A key fills a required field, or keeps a default away, only through a name
-// that reaches the field: not the name of an embedded struct that a field
-// declared before it takes, whatever that field does with the key, nor a tag
-// holding a dot.
+// that reaches the field. The name of an embedded struct does not if a field
+// declared before it takes that name, whatever that field does with the key.
+// Neither does a tag holding a dot.
 func TestRequiredAndDefaultThroughTakenName(t *testing.T) {
 	t.Parallel()
 
@@ -9893,5 +9928,893 @@ func TestRequiredAndDefaultThroughTakenName(t *testing.T) {
 	requireMissing(t, d.Decode(&s, map[string][]string{"auth.token": {"x"}, "auth.ttl": {"0"}}), "auth.token")
 	if s.TTL != 60 {
 		t.Fatalf("decoded %+v, want the default", s)
+	}
+}
+
+type (
+	wholeRows  []map[string]string // a slice whose elements nothing decodes
+	wholeFlags map[string]bool
+	wholePair  [2]complex128 // an array whose elements nothing decodes
+	wholeSet   map[string]bool
+)
+
+func (s *wholeSet) UnmarshalText(text []byte) error {
+	*s = wholeSet{string(text): true}
+	return nil
+}
+
+// A type with a converter or encoding.TextUnmarshaler is decoded as a whole
+// whatever its kind and whatever it holds: as a field, behind a pointer, in a
+// slice, and as the value of a map. A slice or array type used to be judged by
+// its elements even with a converter of its own. A map of map types used to be
+// refused before asking whether they decode themselves, though a map of
+// pointers to them was not.
+func TestDecodeWholeTypesOfAnyKind(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		Rows      wholeRows            `schema:"rows"`
+		RowsPtr   *wholeRows           `schema:"rowsptr"`
+		RowsList  []wholeRows          `schema:"rowslist"`
+		RowsMap   map[string]wholeRows `schema:"rowsmap"`
+		Pair      wholePair            `schema:"pair"`
+		PairPtr   *wholePair           `schema:"pairptr"`
+		PairList  []wholePair          `schema:"pairlist"`
+		PairPtrs  []*wholePair         `schema:"pairptrs"`
+		PairMap   map[string]wholePair `schema:"pairmap"`
+		Flags     wholeFlags
+		FlagsMap  map[string]wholeFlags   `schema:"flagsmap"`
+		FlagsPtrs map[string]*wholeFlags  `schema:"flagsptrs"`
+		FlagsList map[string][]wholeFlags `schema:"flagslist"`
+		SetMap    map[string]wholeSet     `schema:"setmap"`
+		Required  map[string]wholeSet     `schema:"required,required"`
+	}
+	d := NewDecoder()
+	d.RegisterConverter(wholeRows{}, func(s string) reflect.Value { return reflect.ValueOf(wholeRows{{"v": s}}) })
+	d.RegisterConverter(wholePair{}, func(s string) reflect.Value { return reflect.ValueOf(wholePair{complex(float64(len(s)), 0)}) })
+	d.RegisterConverter(wholeFlags{}, func(s string) reflect.Value { return reflect.ValueOf(wholeFlags{s: true}) })
+
+	var s S
+	err := d.Decode(&s, map[string][]string{
+		"rows": {"a"}, "rowsptr": {"b"}, "rowslist": {"c", "d"}, "rowsmap.k": {"e"},
+		"pair": {"1"}, "pairptr": {"22"}, "pairlist": {"333", "1"}, "pairptrs": {"1"}, "pairmap.k": {"22"},
+		"flags": {"f"}, "flagsmap.k": {"g"}, "flagsptrs.k": {"h"}, "flagslist.k": {"i", "j"},
+		"setmap.k": {"x"}, "setmap.l": {"y"}, "required.k": {"z"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := S{
+		Rows: wholeRows{{"v": "a"}}, RowsPtr: &wholeRows{{"v": "b"}}, RowsList: []wholeRows{{{"v": "c"}}, {{"v": "d"}}},
+		RowsMap: map[string]wholeRows{"k": {{"v": "e"}}},
+		Pair:    wholePair{1}, PairPtr: &wholePair{2}, PairList: []wholePair{{3}, {1}}, PairPtrs: []*wholePair{{1}},
+		PairMap: map[string]wholePair{"k": {2}},
+		Flags:   wholeFlags{"f": true}, FlagsMap: map[string]wholeFlags{"k": {"g": true}},
+		FlagsPtrs: map[string]*wholeFlags{"k": {"h": true}}, FlagsList: map[string][]wholeFlags{"k": {{"i": true}, {"j": true}}},
+		SetMap: map[string]wholeSet{"k": {"x": true}, "l": {"y": true}}, Required: map[string]wholeSet{"k": {"z": true}},
+	}
+	if !reflect.DeepEqual(s, want) {
+		t.Errorf("got  %+v\nwant %+v", s, want)
+	}
+}
+
+type mapOfItself map[string]mapOfItself
+
+// A map type that holds itself has no value to decode, and describing one ends.
+func TestDecodeMapOfItselfIgnored(t *testing.T) {
+	t.Parallel()
+
+	var s struct {
+		M mapOfItself `schema:"m"`
+	}
+	err := NewDecoder().Decode(&s, map[string][]string{"m.a": {"x"}, "m.a.b": {"x"}})
+	if errs, ok := err.(MultiError); !ok || len(errs) != 2 || !errors.As(errs["m.a"], new(UnknownKeyError)) || !errors.As(errs["m.a.b"], new(UnknownKeyError)) {
+		t.Errorf("got %v, want two unknown keys", err)
+	}
+}
+
+type EmbeddedSkipped struct {
+	Token string `schema:"token"`
+}
+
+type EmbeddedCount int
+
+type EmbeddedLabels map[string]string
+
+// Only an embedded pointer whose fields keys can reach is allocated. One that
+// the tag "-" skips is never set. One to a type without fields has none to keep
+// reachable, and when it was allocated, a count that was not sent could no
+// longer be told from one sent as zero.
+func TestEmbeddedPointersLeftNil(t *testing.T) {
+	t.Parallel()
+
+	type element struct {
+		*EmbeddedSkipped `schema:"-"`
+		*EmbeddedCount   `schema:"count"`
+		Name             string `schema:"name"`
+		Size             int    `schema:"size,default:3"`
+	}
+	type S struct {
+		*EmbeddedSkipped `schema:"-"`
+		*EmbeddedCount   `schema:"count"`
+		*EmbeddedLabels
+		Name     string    `schema:"name"`
+		Nested   element   `schema:"nested"`
+		Elements []element `schema:"elements"`
+	}
+	for _, src := range []map[string][]string{
+		{},
+		{"name": {"x"}, "nested.name": {"y"}, "elements.1.name": {"z"}},
+	} {
+		var s S
+		if err := NewDecoder().Decode(&s, src); err != nil {
+			t.Fatal(err)
+		}
+		if s.EmbeddedSkipped != nil || s.EmbeddedCount != nil || s.EmbeddedLabels != nil {
+			t.Errorf("%v: got %+v, want its embedded pointers nil", src, s)
+		}
+		for _, e := range append(s.Elements, s.Nested) {
+			if e.EmbeddedSkipped != nil || e.EmbeddedCount != nil {
+				t.Errorf("%v: got %+v below, want its embedded pointers nil", src, e)
+			}
+		}
+	}
+
+	var s S
+	err := NewDecoder().Decode(&s, map[string][]string{"count": {"0"}, "nested.count": {"2"}, "elements.0.count": {"4"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.EmbeddedCount == nil || *s.EmbeddedCount != 0 || s.Nested.EmbeddedCount == nil || *s.Nested.EmbeddedCount != 2 ||
+		len(s.Elements) != 1 || s.Elements[0].EmbeddedCount == nil || *s.Elements[0].EmbeddedCount != 4 {
+		t.Errorf("got %+v, want the counts sent", s)
+	}
+
+	// Left nil, one with a default takes it.
+	var d struct {
+		*EmbeddedCount `schema:"count,default:5"`
+	}
+	if err := NewDecoder().Decode(&d, nil); err != nil || d.EmbeddedCount == nil || *d.EmbeddedCount != 5 {
+		t.Errorf("got %v and %+v, want the default 5", err, d)
+	}
+
+	// Keys do not reach the fields of a file either, or those of a struct
+	// decoded as a whole. A file that was not sent can therefore be told by its
+	// nil pointer.
+	var w struct {
+		*multipart.FileHeader `schema:"file"`
+		*time.Time            `schema:"at"`
+		Name                  string `schema:"name"`
+	}
+	if err := NewDecoder().Decode(&w, map[string][]string{"name": {"x"}}); err != nil || w.FileHeader != nil || w.Time != nil {
+		t.Errorf("got %v and %+v, want no file and no time", err, w)
+	}
+	file := &multipart.FileHeader{Filename: "f"}
+	err = NewDecoder().Decode(&w, map[string][]string{"at": {"2026-01-02T03:04:05Z"}}, map[string][]*multipart.FileHeader{"file": {file}})
+	if err != nil || w.FileHeader != file || w.Time == nil || w.Year() != 2026 {
+		t.Errorf("got %v and %+v, want the file and the time sent", err, w)
+	}
+
+	// Nothing to allocate or default leaves the walk out.
+	type plain struct {
+		*EmbeddedSkipped `schema:"-"`
+		*EmbeddedCount
+		Name string `schema:"name"`
+	}
+	if NewDecoder().cache.get(reflect.TypeFor[plain]()).needsDefaultsWalk {
+		t.Error("embedded pointers that stay nil must not force the defaults walk")
+	}
+}
+
+type reachDetails struct {
+	Number string `schema:"number"`
+}
+
+type reachStrict struct {
+	Number string `schema:"number,required"`
+}
+
+type reachStamp struct{ V string }
+
+// A required embedded struct of an unexported type is provided by a key below
+// it wherever the decoder can apply one, which is when it is held by value, or
+// behind a pointer the caller set. That it cannot be set itself says nothing
+// about its fields. It used to be reported missing even with the value the key
+// had set.
+func TestRequiredEmbeddedStructReachedThroughItsFields(t *testing.T) {
+	t.Parallel()
+
+	type byPointer struct {
+		*reachDetails `schema:"details,required"`
+	}
+	type strict struct {
+		*reachStrict `schema:"details,required"`
+	}
+	type byValue struct {
+		reachStrict `schema:"details,required"`
+	}
+	type form struct {
+		Items []byValue  `schema:"items"`
+		Ptrs  []*strict  `schema:"ptrs"`
+		Named *byPointer `schema:"named"`
+	}
+	d := NewDecoder()
+	src := map[string][]string{"details.number": {"1"}}
+
+	p := byPointer{reachDetails: &reachDetails{}}
+	if err := d.Decode(&p, src); err != nil || p.Number != "1" {
+		t.Errorf("pointer set by the caller: got %v and %+v", err, p.reachDetails)
+	}
+	s := strict{reachStrict: &reachStrict{}}
+	if err := d.Decode(&s, src); err != nil || s.Number != "1" {
+		t.Errorf("with a required field: got %v and %+v", err, s.reachStrict)
+	}
+	var v byValue
+	if err := d.Decode(&v, src); err != nil || v.Number != "1" {
+		t.Errorf("by value: got %v and %+v", err, v)
+	}
+	f := form{Ptrs: []*strict{{reachStrict: &reachStrict{}}}}
+	if err := d.Decode(&f, map[string][]string{"items.0.details.number": {"2"}, "ptrs.0.details.number": {"3"}}); err != nil ||
+		f.Items[0].Number != "2" || f.Ptrs[0].Number != "3" {
+		t.Errorf("in elements: got %v and %+v", err, f)
+	}
+
+	// Behind a nil pointer that cannot be set the key is dropped, whether or
+	// not a field below is required too.
+	requireMissing(t, d.Decode(&byPointer{}, src), "details")
+	requireMissing(t, d.Decode(&strict{}, src), "details", "details.number")
+
+	// One decoded as a whole has no key below it, and its own cannot set it.
+	type whole struct {
+		*reachStamp `schema:"stamp,required"`
+	}
+	type wholeValue struct {
+		reachStamp `schema:"stamp,required"`
+	}
+	d.RegisterConverter(reachStamp{}, func(s string) reflect.Value { return reflect.ValueOf(reachStamp{V: s}) })
+	requireMissing(t, d.Decode(&whole{reachStamp: &reachStamp{}}, map[string][]string{"stamp": {"x"}}), "stamp")
+	requireMissing(t, d.Decode(&wholeValue{}, map[string][]string{"stamp": {"x"}}), "stamp")
+}
+
+// A field the decoder cannot set is missing whatever its key sends, as the
+// value is lost. That is an unexported field, or one of a struct held by an
+// unexported field. It used to be so only beside an unexported embedded pointer
+// with a required field of its own.
+func TestRequiredUnexportedFieldIsMissing(t *testing.T) {
+	t.Parallel()
+
+	type inner struct {
+		Key string `schema:"key,required"`
+	}
+	type S struct {
+		name  string `schema:"name,required"`
+		cfg   inner  `schema:"cfg"`
+		Name  string `schema:"public,required"`
+		inner `schema:"in"`
+	}
+	type list struct {
+		Items []S `schema:"items"`
+	}
+	src := map[string][]string{"name": {"x"}, "cfg.key": {"x"}, "public": {"x"}, "in.key": {"x"}}
+	keys, values := []string{"name", "cfg.key", "public", "in.key"}, []string{"x", "x", "x", "x"}
+	below := map[string][]string{}
+	for key, val := range src {
+		below["items.0."+key] = val
+	}
+	for _, zeroEmpty := range []bool{false, true} {
+		d := NewDecoder()
+		d.ZeroEmpty(zeroEmpty)
+		var s S
+		requireMissing(t, d.Decode(&s, src), "name", "cfg.key")
+		requireMissing(t, d.DecodeValues(&s, keys, values), "name", "cfg.key")
+		if s.name != "" || s.cfg.Key != "" || s.Name != "x" || s.Key != "x" {
+			t.Errorf("got %+v, want the exported fields alone set", s)
+		}
+		var l list
+		requireMissing(t, d.Decode(&l, below), "items.0.name", "items.0.cfg.key")
+	}
+}
+
+type TwinPromoted struct {
+	ID   string `schema:"ID,required"`
+	Note string `schema:"note"`
+}
+
+type TwinOther struct {
+	Note string `schema:"NOTE"`
+}
+
+type TwinUser struct {
+	User string `schema:"user"`
+	Name string `schema:"name"`
+}
+
+// When the names of two fields differ only in case, a key spelled as one of
+// them names that one, and a key in any other spelling names the first, as in
+// encoding/json. Every spelling used to go to the first, so the second could
+// not be decoded (issue #108).
+func TestDecodeNamesThatDifferOnlyInCase(t *testing.T) {
+	t.Parallel()
+
+	type point struct {
+		Low string `schema:"x"`
+		Up  string `schema:"X"`
+	}
+	type S struct {
+		Url    string            //nolint:revive // two names that differ in case, as the issue has them
+		URL    string            //
+		First  string            `schema:"TOKEN"`
+		Second string            `schema:"token"`
+		In     point             `schema:"in"`
+		IN     *point            `schema:"IN"`
+		Items  []point           `schema:"items"`
+		Meta   map[string]string `schema:"meta"`
+		META   map[string]string `schema:"META"`
+		TwinPromoted
+		Own string `schema:"id"`
+		*TwinOther
+	}
+	for _, tc := range []struct {
+		pairs string
+		want  S
+	}{
+		{"Url=a&URL=b", S{Url: "a", URL: "b"}},
+		{"url=a", S{Url: "a"}},
+		{"uRL=a&URL=b", S{Url: "a", URL: "b"}},
+		{"TOKEN=a&token=b", S{First: "a", Second: "b"}},
+		{"Token=a", S{First: "a"}},
+		{"in.x=a&in.X=b&IN.x=c&IN.X=d", S{In: point{"a", "b"}, IN: &point{"c", "d"}}},
+		{"In.X=b", S{In: point{Up: "b"}}},
+		{"items.0.x=a&items.0.X=b&ITEMS.1.X=c", S{Items: []point{{"a", "b"}, {Up: "c"}}}},
+		{"meta.k=a&META.k=b&Meta.l=c", S{Meta: map[string]string{"k": "a", "l": "c"}, META: map[string]string{"k": "b"}}},
+		{"id=a&Id=b", S{Own: "b"}},
+		{"ID=a", S{Own: "a"}}, // a field of the struct shadows a promoted one in any case
+		{"note=a&NOTE=b", S{TwinPromoted: TwinPromoted{Note: "a"}, TwinOther: &TwinOther{Note: "b"}}},
+	} {
+		if tc.want.TwinOther == nil {
+			tc.want.TwinOther = &TwinOther{} // allocated in every call
+		}
+		keys, values := splitPairs(tc.pairs)
+		d := NewDecoder()
+		for range 2 { // the second time from the path cache
+			var got S
+			err := d.DecodeValues(&got, keys, values)
+			requireMissing(t, err, "TwinPromoted.ID")
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s:\ngot  %+v\nwant %+v", tc.pairs, got, tc.want)
+			}
+		}
+	}
+
+	// What the encoder writes under two such names is read back.
+	src := point{Low: "1", Up: "2"}
+	form := map[string][]string{}
+	if err := NewEncoder().Encode(src, form); err != nil {
+		t.Fatal(err)
+	}
+	var back point
+	if err := NewDecoder().Decode(&back, form); err != nil || back != src {
+		t.Errorf("round trip through %v: got %+v and %v, want %+v", form, back, err, src)
+	}
+}
+
+// Required, defaults and ZeroEmpty follow the field a key reaches, and not the
+// other one whose name differs only in case. That holds below a struct of such
+// a name and inside one as well.
+func TestRequiredNamesThatDifferOnlyInCase(t *testing.T) {
+	t.Parallel()
+
+	type inner struct {
+		V string `schema:"v,required"`
+	}
+	type S struct {
+		Low    string `schema:"x,required"`
+		Up     string `schema:"X,required"`
+		InLow  inner  `schema:"in"`
+		InUp   inner  `schema:"In"`
+		DefLow int    `schema:"n,default:5"`
+		DefUp  int    `schema:"N,default:6"`
+	}
+	type nested struct {
+		S S `schema:"s"`
+	}
+	type list struct {
+		L []S `schema:"l"`
+	}
+	for _, tc := range []struct {
+		pairs   string
+		missing []string
+		zero    []string // missing with ZeroEmpty
+		low, up int
+	}{
+		{"x=v", []string{"X", "in.v", "In.v"}, nil, 5, 6},
+		{"X=v", []string{"x", "in.v", "In.v"}, nil, 5, 6},
+		{"x=v&X=v&in.v=a", []string{"In.v"}, nil, 5, 6},
+		{"x=v&X=v&In.v=a", []string{"in.v"}, nil, 5, 6},
+		{"x=v&X=v&IN.V=a", []string{"In.v"}, nil, 5, 6},
+		{"x=v&X=v&in.v=a&In.v=b&n=0", nil, nil, 0, 6},
+		{"x=v&X=v&in.V=a&In.V=b&N=0", nil, nil, 5, 0},
+		{"x=v&X=v&in.v=a&In.v=b&X=", []string{"X"}, []string{"X"}, 5, 6},
+		{"x=v&X=v&in.v=a&In.v=b&IN.V=", nil, []string{"in.v"}, 5, 6},
+	} {
+		for _, zeroEmpty := range []bool{false, true} {
+			d := NewDecoder()
+			d.ZeroEmpty(zeroEmpty)
+			missing := tc.missing
+			if zeroEmpty && tc.zero != nil {
+				missing = tc.zero
+			}
+			for _, prefix := range []string{"", "s.", "S.", "l.0."} {
+				keys, values := splitPairs(tc.pairs)
+				for i := range keys {
+					keys[i] = prefix + keys[i]
+				}
+				var want []string
+				for _, key := range missing {
+					want = append(want, strings.ToLower(prefix)+key)
+				}
+				var dst any
+				var s S
+				var n nested
+				var l list
+				var got func() S
+				switch prefix {
+				case "":
+					dst, got = &s, func() S { return s }
+				case "l.0.":
+					dst, got = &l, func() S { return l.L[0] }
+				default:
+					dst, got = &n, func() S { return n.S }
+				}
+				err := d.DecodeValues(dst, keys, values)
+				if len(want) == 0 && err != nil {
+					t.Errorf("%q: %v", keys, err)
+				} else if len(want) > 0 {
+					requireMissing(t, err, want...)
+				}
+				if g := got(); g.DefLow != tc.low || g.DefUp != tc.up {
+					t.Errorf("%q: got defaults %d and %d, want %d and %d", keys, g.DefLow, g.DefUp, tc.low, tc.up)
+				}
+			}
+		}
+	}
+}
+
+// The name of an embedded struct takes keys in any case, even beside a field
+// whose name differs from it only in case. Otherwise keys through it that
+// decode today would stop decoding.
+func TestEmbeddedNameInAnotherCaseThanAField(t *testing.T) {
+	t.Parallel()
+
+	var s struct {
+		TwinUser `schema:"User"`
+	}
+	if err := NewDecoder().Decode(&s, map[string][]string{"user.name": {"a"}, "User.user": {"b"}}); err != nil || s.Name != "a" || s.User != "b" {
+		t.Errorf("got %v and %+v, want a and b through the embedded struct", err, s)
+	}
+}
+
+type TwinHolder struct {
+	TwinUser `schema:"in"`
+}
+
+type TwinIn struct {
+	In string `schema:"IN"`
+}
+
+// An embedded struct and a field, promoted from the same depth, can have names
+// that differ only in case. No spelling then names either of them, and the
+// struct's fields are reached as before.
+func TestPromotedEmbeddedNameInAnotherCaseThanAField(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		TwinHolder
+		TwinIn
+	}
+	for _, key := range []string{"in", "IN", "In", "in.name", "IN.name"} {
+		var got S
+		err := NewDecoder().DecodeValues(&got, []string{key}, []string{"v"})
+		var errs MultiError
+		if !errors.As(err, &errs) || !errors.As(errs[key], new(UnknownKeyError)) || got != (S{}) {
+			t.Errorf("%s: got %+v and %v, want an unknown key", key, got, err)
+		}
+	}
+	for _, key := range []string{"name", "TwinHolder.in.name"} {
+		var got S
+		if err := NewDecoder().DecodeValues(&got, []string{key}, []string{"v"}); err != nil || got.Name != "v" {
+			t.Errorf("%s: got %+v and %v, want Name set", key, got, err)
+		}
+	}
+}
+
+// Of two fields with the same tag, a key names the first. That holds as well
+// when a third field's tag differs from theirs only in case.
+func TestSameTagBesideATwin(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		Low    string `schema:"x"`
+		Up     string `schema:"X"`
+		Hidden string `schema:"X"`
+	}
+	keys, values := splitPairs("x=a&X=b")
+	want := S{Low: "a", Up: "b"}
+	var got S
+	if err := NewDecoder().DecodeValues(&got, keys, values); err != nil || got != want {
+		t.Errorf("got %+v and %v, want %+v", got, err, want)
+	}
+}
+
+type TwinLeft struct {
+	Low string `schema:"x,required"`
+	Up  string `schema:"X,required"`
+}
+
+type TwinRight struct {
+	Low string `schema:"x"`
+	Up  string `schema:"X"`
+}
+
+// Two embedded structs with the same names promote none of them. The names of
+// the structs then lead to the fields, behind a pointer as well.
+func TestRequiredNamesThatDifferInCaseBehindEmbeddedPointers(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		*TwinLeft
+		*TwinRight
+	}
+	for _, tc := range []struct {
+		pairs, missing string
+	}{
+		{"TwinLeft.x=v", "TwinLeft.X"},
+		{"twinleft.x=v", "TwinLeft.X"},
+		{"twinleft.X=v", "TwinLeft.x"},
+		{"twinleft.x=v&TWINLEFT.X=v", ""},
+	} {
+		for _, zeroEmpty := range []bool{false, true} {
+			d := NewDecoder()
+			d.ZeroEmpty(zeroEmpty)
+			keys, values := splitPairs(tc.pairs)
+			var s S
+			err := d.DecodeValues(&s, keys, values)
+			if tc.missing != "" {
+				requireMissing(t, err, tc.missing)
+			} else if err != nil {
+				t.Errorf("%s: %v", tc.pairs, err)
+			}
+		}
+	}
+}
+
+type TwinDeep struct {
+	TwinDeepLow
+	TwinDeepUp
+}
+
+type TwinDeepLow struct {
+	Low string `schema:"ab"`
+}
+
+type TwinDeepUp struct {
+	Up string `schema:"Ab"`
+}
+
+type TwinFlat struct {
+	Flat string `schema:"Ab"`
+}
+
+type TwinPair struct {
+	First  string `schema:"AB"`
+	Second string `schema:"Ab"`
+}
+
+type TwinCaps struct {
+	Caps string `schema:"AB"`
+}
+
+type TwinMixed struct {
+	TwinDeep
+	Low string `schema:"n"`
+}
+
+type TwinUpper struct {
+	Up string `schema:"N"`
+}
+
+// Fields at different embedding depths are not told apart by the case of their
+// names. Here the two deeper ones already clash with each other, so the third
+// takes every spelling.
+func TestShadowedNamesTakeNoSpelling(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		TwinDeep
+		TwinFlat
+	}
+	for _, key := range []string{"Ab", "aB", "ab"} {
+		var got S
+		want := S{TwinFlat: TwinFlat{"v"}}
+		if err := NewDecoder().DecodeValues(&got, []string{key}, []string{"v"}); err != nil || got != want {
+			t.Errorf("%s: got %+v and %v, want %+v", key, got, err, want)
+		}
+	}
+}
+
+type TwinHalfDeep struct {
+	TwinDeepLow
+}
+
+// Where two embedded structs hold such names at different depths, neither field
+// is promoted, whichever way the key is spelled. That is so as well when one of
+// the structs holds two spellings of the name itself, or when two of three
+// structs hold it at one depth.
+func TestNamesAtTwoDepthsArePromotedInNoSpelling(t *testing.T) {
+	t.Parallel()
+
+	type one struct {
+		TwinHalfDeep
+		TwinFlat
+	}
+	type two struct {
+		TwinHalfDeep
+		TwinPair
+	}
+	type three struct {
+		TwinDeep
+		TwinFlat
+		TwinCaps
+	}
+	for _, key := range []string{"ab", "Ab", "aB", "AB"} {
+		for _, dst := range []any{&one{}, &two{}, &three{}} {
+			err := NewDecoder().DecodeValues(dst, []string{key}, []string{"v"})
+			var errs MultiError
+			if !errors.As(err, &errs) || !errors.As(errs[key], new(UnknownKeyError)) {
+				t.Errorf("%T, %s: got %+v and %v, want an unknown key", dst, key, dst, err)
+			}
+		}
+	}
+}
+
+// Two embedded structs hold n and N at one depth, so a key spelled exactly like
+// one of them reaches it. That one of the structs has other such names deeper
+// down does not matter.
+func TestPromotedNamesBesideDeeperTwins(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		TwinMixed
+		TwinUpper
+	}
+	keys, values := splitPairs("n=a&N=b&ab=c&Ab=d")
+	want := S{
+		TwinMixed: TwinMixed{TwinDeep: TwinDeep{TwinDeepLow{"c"}, TwinDeepUp{"d"}}, Low: "a"},
+		TwinUpper: TwinUpper{"b"},
+	}
+	var got S
+	if err := NewDecoder().DecodeValues(&got, keys, values); err != nil || got != want {
+		t.Errorf("got %+v and %v, want %+v", got, err, want)
+	}
+}
+
+type TwinShadowed struct {
+	X string `schema:"name"`
+}
+
+type TwinShadowedDeep struct {
+	TwinShadowed
+}
+
+// A field of a struct shadows the promoted fields whose names differ from its
+// own only in case. A key spelled exactly like the promoted one still goes to
+// the outer field, and the embedded struct's name leads to the promoted one.
+func TestOuterFieldShadowsInAnyCase(t *testing.T) {
+	t.Parallel()
+
+	type untagged struct {
+		TwinShadowed
+		Name string
+	}
+	type tagged struct {
+		TwinShadowed
+		Name string `schema:"Name,required"`
+	}
+	type deep struct {
+		TwinShadowedDeep
+		Name string `schema:"NAME"`
+	}
+	type pointer struct {
+		*TwinShadowed
+		Name string `schema:"naMe,default:d"`
+	}
+	for _, key := range []string{"name", "Name", "NAME"} {
+		var u untagged
+		var g tagged
+		var p deep
+		var r pointer
+		for _, tc := range []struct {
+			dst  any
+			name *string
+		}{{&u, &u.Name}, {&g, &g.Name}, {&p, &p.Name}, {&r, &r.Name}} {
+			if err := NewDecoder().DecodeValues(tc.dst, []string{key}, []string{"v"}); err != nil || *tc.name != "v" {
+				t.Errorf("%T, %s: got %+v and %v, want Name set", tc.dst, key, tc.dst, err)
+			}
+		}
+		if u.X != "" || g.X != "" || p.X != "" || r.X != "" {
+			t.Errorf("%s: the shadowed field got %q, %q, %q and %q", key, u.X, g.X, p.X, r.X)
+		}
+
+		// ExactNames takes an untagged field's name in any case as well.
+		d := NewDecoder()
+		d.ExactNames(true)
+		var e untagged
+		if err := d.DecodeValues(&e, []string{key}, []string{"v"}); err != nil || e.Name != "v" || e.X != "" {
+			t.Errorf("ExactNames, %s: got %+v and %v, want Name set", key, e, err)
+		}
+	}
+	var u untagged
+	if err := NewDecoder().DecodeValues(&u, []string{"TwinShadowed.name", "name"}, []string{"x", "v"}); err != nil || u.X != "x" || u.Name != "v" {
+		t.Errorf("got %+v and %v, want both set", u, err)
+	}
+}
+
+type stampTime struct{ *time.Time }
+
+type stampOuter struct{ *StampInner }
+
+type StampInner struct{ *time.Time }
+
+// ownText unmarshals itself and embeds a pointer to its own type.
+type ownText struct {
+	*OwnText
+	text *string
+}
+
+type OwnText = ownText
+
+func (o ownText) UnmarshalText(text []byte) error {
+	if o.text != nil {
+		*o.text = string(text)
+	}
+	return nil
+}
+
+// A struct can have its UnmarshalText from a pointer it embeds, which is nil until a key names the struct.
+func TestDecodeTextUnmarshalerOfEmbeddedPointer(t *testing.T) {
+	const at = "2026-12-22T10:00:00Z"
+	want, err := time.Parse(time.RFC3339, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type line struct {
+		At    stampTime
+		Outer stampOuter
+		Name  string
+	}
+	type form struct {
+		Line  line
+		Ptr   *stampTime
+		Map   map[string]stampTime
+		Lines []line
+	}
+	var f form
+	// The second call finds what the first one left.
+	for _, src := range []map[string][]string{
+		{"line.name": {"a"}, "lines.0.name": {"b"}},
+		{
+			"line.at": {at}, "line.outer": {at}, "ptr": {at}, "map.x": {at},
+			"lines.0.at": {at}, "lines.0.outer": {at}, "lines.1.at": {at},
+		},
+	} {
+		if err := NewDecoder().Decode(&f, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, got := range map[string]*time.Time{
+		"line.at": f.Line.At.Time, "line.outer": f.Line.Outer.Time, "ptr": f.Ptr.Time, "map.x": f.Map["x"].Time,
+		"lines.0.at": f.Lines[0].At.Time, "lines.0.outer": f.Lines[0].Outer.Time, "lines.1.at": f.Lines[1].At.Time,
+	} {
+		if got == nil || !got.Equal(want) {
+			t.Errorf("%s: got %v, want %v", name, got, want)
+		}
+	}
+	if f.Lines[1].Outer.StampInner != nil {
+		t.Error("lines.1.outer: allocated without a key")
+	}
+
+	var failed form
+	if err := NewDecoder().Decode(&failed, map[string][]string{"line.at": {"no time"}}); err == nil || failed.Line.At.Time != nil {
+		t.Errorf("a failed call: got %v and error %v, want nil and an error", failed.Line.At.Time, err)
+	}
+	var own struct{ Own ownText }
+	if err := NewDecoder().Decode(&own, map[string][]string{"own": {"x"}}); err != nil {
+		t.Error(err)
+	}
+}
+
+// HugeText is larger than all that one call may allocate.
+type HugeText struct{ _ [9 << 20]byte }
+
+func (*HugeText) UnmarshalText([]byte) error { return nil }
+
+type hugeStamp struct{ *HugeText }
+
+type hugeOuter struct{ HugeInner }
+
+type HugeInner struct{ *HugeText }
+
+var errNilText = errors.New("nil receiver")
+
+type nilText struct{}
+
+func (n *nilText) UnmarshalText([]byte) error {
+	if n == nil {
+		return errNilText
+	}
+	return nil
+}
+
+type hiddenStamp struct{ *nilText }
+
+// An embedded pointer that a struct has its UnmarshalText from stays nil if the
+// call may not allocate that much, or if its type is unexported, so that the
+// decoder cannot set it.
+func TestDecodeTextUnmarshalerOfEmbeddedPointerLeftNil(t *testing.T) {
+	t.Parallel()
+
+	var s struct {
+		Stamp  hugeStamp
+		Outer  hugeOuter
+		Hidden hiddenStamp
+	}
+	for key, want := range map[string]error{"stamp": errAllocLimit, "outer": errAllocLimit, "hidden": errNilText} {
+		err := NewDecoder().DecodeValues(&s, []string{key}, []string{"x"})
+		var errs MultiError
+		if !errors.As(err, &errs) || !errors.Is(errs[key], want) {
+			t.Errorf("%s: got %v, want %v", key, err, want)
+		}
+	}
+	if s.Stamp.HugeText != nil || s.Outer.HugeText != nil || s.Hidden.nilText != nil {
+		t.Error("an embedded pointer was allocated")
+	}
+}
+
+type upperTwin struct{ ID string }
+
+type mixedTwin struct{ Id string }
+
+type twinPair struct {
+	upperTwin
+	mixedTwin
+}
+
+type hiddenPart struct{ X string }
+
+// Keys that name no field, in cases another check could let through.
+func TestDecodeKeyNamesNoField(t *testing.T) {
+	type outer struct{ twinPair }
+	type inner struct {
+		hiddenPart `schema:"part,required"`
+	}
+	exact, converts := NewDecoder(), NewDecoder()
+	exact.ExactNames(true)
+	converts.RegisterConverter(hiddenPart{}, func(s string) reflect.Value { return reflect.ValueOf(hiddenPart{s}) })
+	for _, tc := range []struct {
+		name string
+		d    *Decoder
+		dst  any
+		src  map[string][]string
+	}{
+		{"twins promoted two levels up", NewDecoder(), &outer{}, map[string][]string{"id": {"1"}}},
+		{"twins under ExactNames", exact, &twinPair{}, map[string][]string{"id": {"1"}}},
+		{"below an unexported field", NewDecoder(), &struct{ sec inner }{}, map[string][]string{"sec.part.X": {"1"}}},
+		{"an unexported embedded struct decoded as a whole", converts, &struct{ L []inner }{}, map[string][]string{"L.0.part": {"1"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.d.Decode(tc.dst, tc.src); err == nil {
+				t.Errorf("no error, got %+v", tc.dst)
+			}
+		})
 	}
 }

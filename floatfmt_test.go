@@ -19,7 +19,7 @@ func checkFloatFixed(t *testing.T, f float64, bitSize int) {
 }
 
 // The formatter hard-codes the scale and buffer sizes that go with the
-// precision; pin them to encFloatPrec.
+// precision. Pin them to encFloatPrec.
 func TestFormatFloatFixedConstants(t *testing.T) {
 	t.Parallel()
 
@@ -63,8 +63,8 @@ func TestFormatFloatFixedEdgeCases(t *testing.T) {
 }
 
 // A float's exact expansion terminates at its last significand bit, so every
-// tie at six decimals is a dyadic rational m/2^k with small k — the only
-// inputs where round-half-to-even can disagree with round-half-up.
+// tie at six decimals is a dyadic rational m/2^k with small k. Those are the
+// only inputs where round-half-to-even can disagree with round-half-up.
 func TestFormatFloatFixedTies(t *testing.T) {
 	for k := 1; k <= 12; k++ {
 		unit := math.Ldexp(1, -k)

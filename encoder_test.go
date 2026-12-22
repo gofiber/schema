@@ -136,8 +136,8 @@ func TestCompat(t *testing.T) {
 	}
 }
 
-// Integer fields are routed to width-specific utils formatters; check each
-// against strconv over its full, or boundary, range.
+// Integer fields are routed to width-specific utils formatters. Check each
+// against strconv over its full range, or over the boundaries of it.
 func TestEncodeIntegerWidths(t *testing.T) {
 	t.Parallel()
 
@@ -203,9 +203,9 @@ func TestEncodeIntegerWidths(t *testing.T) {
 	}
 }
 
-// encode skips reading a key back before writing it when the plan writes
-// every key once. The shapes that break that — duplicate aliases, and nested
-// structs whose keys land in the same map — must still accumulate values.
+// encode skips reading a key back before writing it when the plan writes every
+// key once. Two shapes break that: duplicate aliases, and nested structs whose
+// keys land in the same map. Both must still accumulate values.
 func TestEncodeRepeatedKeys(t *testing.T) {
 	t.Parallel()
 
@@ -239,8 +239,8 @@ func TestEncodeRepeatedKeys(t *testing.T) {
 		t.Fatalf("nested struct key collision lost values: %v", got)
 	}
 
-	// Same through a pointer to a struct, which recurses when non-nil and
-	// writes its own key when nil.
+	// The same through a pointer to a struct, which is recursed into when
+	// non-nil and writes its own key when nil.
 	type outerPtr struct {
 		Inner *inner `schema:"shared"`
 		V     string `schema:"shared"`
@@ -260,8 +260,8 @@ func TestEncodeRepeatedKeys(t *testing.T) {
 		t.Fatalf("nil pointer struct key collision lost values: %v", got)
 	}
 
-	// The flag itself: a flat struct with distinct names is the only shape
-	// the fast path may claim.
+	// The flag itself. Only a flat struct with distinct names may take the fast
+	// path.
 	type flat struct {
 		A string `schema:"a"`
 		B int    `schema:"b"`
@@ -282,8 +282,9 @@ func TestEncodeRepeatedKeys(t *testing.T) {
 	}
 }
 
-// Now that the plan settles which applies, omitempty on a struct field must
-// still honour an IsZero method, and still fall back to comparing fields.
+// The plan settles how omitempty applies to a struct field. It must still
+// honour an IsZero method, and still compare the fields of a struct that has
+// none.
 func TestOmitEmptyStructFields(t *testing.T) {
 	t.Parallel()
 
@@ -1077,9 +1078,9 @@ func BenchmarkTimeDurationEncoding(b *testing.B) {
 	}
 }
 
-// A plan build racing SetAliasTag/RegisterEncoder must not re-insert a
-// stale plan after the invalidation; once the reconfiguration call returns,
-// every subsequent Encode must observe it.
+// A plan build racing SetAliasTag or RegisterEncoder must not re-insert a stale
+// plan after the invalidation. Once the reconfiguration call returns, every
+// later Encode must observe it.
 func TestEncoderReconfigureDuringEncode(t *testing.T) {
 	type T1 struct {
 		A string `schema:"schemaname" url:"urlname"`
@@ -1126,9 +1127,9 @@ func TestEncoderNestedErrors(t *testing.T) {
 	}
 }
 
-// An encoding plan stored by a build that raced a reconfiguration carries
-// the old generation and must never be served after the reconfiguration
-// returned, even if it lands in the cache.
+// An encoding plan stored by a build that raced a reconfiguration carries the
+// old generation. It must never be served after the reconfiguration returned,
+// even if it lands in the cache.
 func TestEncoderStaleCacheEntryIgnored(t *testing.T) {
 	type T1 struct {
 		A string `schema:"schemaname" url:"urlname"`
@@ -1158,11 +1159,10 @@ func TestEncoderStaleCacheEntryIgnored(t *testing.T) {
 	}
 }
 
-// Pins the four cases the removed isValidStructPointer helper used to
-// classify, now decided by the cached plan's recurseStructPtr flag plus a
-// runtime nil check: valid struct pointers recurse, nil struct pointers
-// encode as "null", struct values recurse, and pointers to non-structs
-// encode their element (or "null" when nil).
+// Pins the four cases that the cached plan's recurseStructPtr flag and a nil
+// check at run time decide between. Valid struct pointers recurse, nil struct
+// pointers encode as "null", struct values recurse, and pointers to non-structs
+// encode their element, or "null" when nil.
 func TestEncodeStructPointerClassification(t *testing.T) {
 	type Inner struct {
 		X string `schema:"x"`
@@ -1217,8 +1217,8 @@ func TestEncodeNilDstReturnsError(t *testing.T) {
 }
 
 // Non-nil pointers to unsupported element types used to invoke a nil inner
-// encoder and panic, crashing the caller; they must error instead, while
-// nil pointers keep encoding as "null".
+// encoder and panic, crashing the caller. They must return an error instead,
+// while nil pointers keep encoding as "null".
 func TestEncodePointerToUnsupported(t *testing.T) {
 	type S struct {
 		M *map[string]string `schema:"m"`
@@ -1262,8 +1262,8 @@ func TestEncodePointerToUnsupported(t *testing.T) {
 	}
 }
 
-// Panics from user-registered encoders (or reflection) must surface as
-// errors, mirroring Decode's recovery, instead of crashing the caller.
+// Panics from user-registered encoders, or from reflection, must surface as
+// errors instead of crashing the caller, as Decode's do.
 func TestEncodeRecoversEncoderPanic(t *testing.T) {
 	type PT struct{ V int }
 	type S struct {
@@ -1278,8 +1278,9 @@ func TestEncodeRecoversEncoderPanic(t *testing.T) {
 }
 
 // An empty slice whose element type has no encoder (e.g. []*Struct) must be
-// skipped under omitempty and emitted empty otherwise, not spuriously error;
-// only a non-empty such slice errors. Non-slice unencodable fields still error.
+// skipped under omitempty and emitted empty otherwise, without an error. Only a
+// non-empty one is an error. Unencodable fields that are not slices still
+// return an error.
 func TestEncodeEmptySliceUnencodableElem(t *testing.T) {
 	type Inner struct {
 		A string `schema:"a"`
@@ -1393,9 +1394,9 @@ func BenchmarkEncodeMostlyStringsFreshDst(b *testing.B) {
 	}
 }
 
-// Types sharing a slot each get their own plan: a type takes the first of its
-// two slots that no other type's live plan holds, and a slot stays with the
-// plan that took it rather than changing hands on every call.
+// Types sharing a slot each get their own plan. A type takes the first of its
+// two slots that no other type's live plan holds. A slot stays with the plan
+// that took it and does not change hands on every call.
 func TestEncoderPlanSlotsShared(t *testing.T) {
 	t.Parallel()
 
@@ -1444,7 +1445,8 @@ func TestEncoderPlanSlotsShared(t *testing.T) {
 	}
 }
 
-// A reconfiguration turns the slots' plans away; a plan from an older one yields its slot.
+// A reconfiguration empties the slots, and a plan left from an older
+// configuration gives its slot up to the current one.
 func TestEncoderPlanSlotsReset(t *testing.T) {
 	t.Parallel()
 
@@ -1556,6 +1558,83 @@ func TestEncoderPlanScratchValues(t *testing.T) {
 	for key, want := range map[string]string{"age": "1", "ok": "null", "score": "2.500000", "next": "null", "counter": "4", "custom": "custom", "name": "n"} {
 		if got := dst[key]; len(got) != 1 || got[0] != want {
 			t.Errorf("%s = %v, want [%s]", key, got, want)
+		}
+	}
+}
+
+// An encoder registered for a struct type also encodes a set pointer to the
+// struct, as it does each element of a slice of such pointers. The struct's own
+// fields used to be written instead, so a *time.Time gave the keys wall, ext
+// and loc.
+func TestRegisteredStructEncoderEncodesPointers(t *testing.T) {
+	t.Parallel()
+
+	type S struct {
+		Value   time.Time    `schema:"value"`
+		Pointer *time.Time   `schema:"pointer"`
+		Nil     *time.Time   `schema:"nil"`
+		Omitted *time.Time   `schema:"omitted,omitempty"`
+		Kept    *time.Time   `schema:"kept,omitempty"`
+		Slice   []*time.Time `schema:"slice"`
+	}
+	e := NewEncoder()
+	e.RegisterEncoder(time.Time{}, func(v reflect.Value) string {
+		return v.Interface().(time.Time).Format(time.DateOnly)
+	})
+	day := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	dst := map[string][]string{}
+	if err := e.Encode(S{Value: day, Pointer: &day, Kept: &day, Slice: []*time.Time{&day, nil}}, dst); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		"value": {"2026-01-02"}, "pointer": {"2026-01-02"}, "nil": {"null"},
+		"kept": {"2026-01-02"}, "slice": {"2026-01-02", "null"},
+	}
+	if !reflect.DeepEqual(dst, want) {
+		t.Errorf("got %v, want %v", dst, want)
+	}
+
+	// One registered for the pointer type itself comes first.
+	e.RegisterEncoder(&time.Time{}, func(reflect.Value) string { return "pointer" })
+	dst = map[string][]string{}
+	if err := e.Encode(S{Pointer: &day}, dst); err != nil || dst["pointer"][0] != "pointer" || dst["value"][0] != "0001-01-01" {
+		t.Errorf("got %v and %v, want each type's own encoder", err, dst)
+	}
+}
+
+// An encoder registered for a struct type is not called for a pointer to the
+// struct that is unexported or lies in an unexported field. One that calls
+// Interface on its value would panic, and Encode would drop the fields after it.
+func TestRegisteredStructEncoderSkipsUnexportedPointers(t *testing.T) {
+	t.Parallel()
+
+	type money struct {
+		Units int `schema:"units"`
+	}
+	type inner struct {
+		Price *money `schema:"price"`
+	}
+	type S struct {
+		ID     int    `schema:"id"`
+		cached *money `schema:"cached"`
+		inner  inner
+		Last   string `schema:"last"`
+	}
+	e := NewEncoder()
+	e.RegisterEncoder(money{}, func(v reflect.Value) string {
+		return strconv.Itoa(v.Interface().(money).Units)
+	})
+	for _, tc := range []struct {
+		src  S
+		want map[string][]string
+	}{
+		{S{ID: 1, cached: &money{Units: 5}, Last: "z"}, map[string][]string{"id": {"1"}, "units": {"5"}, "price": {"null"}, "last": {"z"}}},
+		{S{ID: 1, inner: inner{Price: &money{Units: 5}}, Last: "z"}, map[string][]string{"id": {"1"}, "cached": {"null"}, "units": {"5"}, "last": {"z"}}},
+		{S{ID: 1, Last: "z"}, map[string][]string{"id": {"1"}, "cached": {"null"}, "price": {"null"}, "last": {"z"}}},
+	} {
+		dst := map[string][]string{}
+		if err := e.Encode(tc.src, dst); err != nil || !reflect.DeepEqual(dst, tc.want) {
+			t.Errorf("got %v and %v, want %v", dst, err, tc.want)
 		}
 	}
 }
