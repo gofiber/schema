@@ -10733,6 +10733,53 @@ func TestDecodeTextUnmarshalerOfEmbeddedPointer(t *testing.T) {
 	}
 }
 
+// HugeText is larger than all that one call may allocate.
+type HugeText struct{ _ [9 << 20]byte }
+
+func (*HugeText) UnmarshalText([]byte) error { return nil }
+
+type hugeStamp struct{ *HugeText }
+
+type hugeOuter struct{ HugeInner }
+
+type HugeInner struct{ *HugeText }
+
+var errNilText = errors.New("nil receiver")
+
+type nilText struct{}
+
+func (n *nilText) UnmarshalText([]byte) error {
+	if n == nil {
+		return errNilText
+	}
+	return nil
+}
+
+type hiddenStamp struct{ *nilText }
+
+// An embedded pointer that a struct has its UnmarshalText from stays nil if the
+// call may not allocate that much, or if its type is unexported, so that the
+// decoder cannot set it.
+func TestDecodeTextUnmarshalerOfEmbeddedPointerLeftNil(t *testing.T) {
+	t.Parallel()
+
+	var s struct {
+		Stamp  hugeStamp
+		Outer  hugeOuter
+		Hidden hiddenStamp
+	}
+	for key, want := range map[string]error{"stamp": errAllocLimit, "outer": errAllocLimit, "hidden": errNilText} {
+		err := NewDecoder().DecodeValues(&s, []string{key}, []string{"x"})
+		var errs MultiError
+		if !errors.As(err, &errs) || !errors.Is(errs[key], want) {
+			t.Errorf("%s: got %v, want %v", key, err, want)
+		}
+	}
+	if s.Stamp.HugeText != nil || s.Outer.HugeText != nil || s.Hidden.nilText != nil {
+		t.Error("an embedded pointer was allocated")
+	}
+}
+
 type upperTwin struct{ ID string }
 
 type mixedTwin struct{ Id string }
