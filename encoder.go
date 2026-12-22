@@ -75,10 +75,9 @@ type encField struct {
 	elemEnc   encoderFunc // slice element encoder, when the field is a slice
 	idx       int
 	omitEmpty bool
-	// recurseStructPtr marks pointer-to-struct fields where neither the pointer
-	// nor the struct has a custom encoder. An unexported field is marked even if
-	// the struct has one. Non-nil values are encoded by recursing into the
-	// element.
+	// recurseStructPtr marks pointer-to-struct fields whose pointer type has no
+	// custom encoder. Non-nil values are encoded by recursing into the element,
+	// unless enc, the encoder of the struct type, can take the value.
 	recurseStructPtr bool
 	// scratchSafe marks fields whose encoder output is allocated by this
 	// package's numeric, bool and float formatters. Such output can never alias
@@ -196,18 +195,14 @@ func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 			continue
 		}
 		ft := sf.Type
-		enc := typeEncoder(ft, e.regenc)
 		f := encField{
 			idx:       i,
 			name:      name,
 			omitEmpty: opts.Contains("omitempty"),
-			// enc is set where the struct type has an encoder of its own. An
-			// unexported field is recursed into anyway, because the encoder would
-			// get a value whose Interface method panics, which ends Encode.
-			recurseStructPtr: (enc == nil || !sf.IsExported()) && ft.Kind() == reflect.Pointer &&
+			recurseStructPtr: ft.Kind() == reflect.Pointer &&
 				ft.Elem().Kind() == reflect.Struct &&
 				!e.hasCustomEncoder(ft),
-			enc:         enc,
+			enc:         typeEncoder(ft, e.regenc),
 			scratchSafe: scratchSafeEncoder(ft, e.regenc),
 			hasIsZero:   ft.Kind() == reflect.Struct && ft.Implements(zeroerType),
 		}
@@ -437,7 +432,9 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string, st *encodeSta
 		fieldValue := v.Field(f.idx)
 
 		// Encode struct pointer types if the field is a valid pointer and a struct.
-		if f.recurseStructPtr && !fieldValue.IsNil() {
+		// A value read through an unexported field, at any level above, panics when
+		// the struct's own encoder calls Interface on it, so it is recursed into.
+		if f.recurseStructPtr && !fieldValue.IsNil() && (f.enc == nil || !fieldValue.CanInterface()) {
 			var entered seenPtr // the field can change while encode is below it
 			if st.depth++; st.depth > startDetectingCyclesAfter {
 				entered = st.enter(fieldValue)

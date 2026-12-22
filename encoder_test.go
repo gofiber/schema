@@ -1602,18 +1602,22 @@ func TestRegisteredStructEncoderEncodesPointers(t *testing.T) {
 	}
 }
 
-// An encoder registered for a struct type is not called for an unexported
-// pointer to the struct. One that calls Interface on its value would panic, and
-// Encode would drop the fields after it.
+// An encoder registered for a struct type is not called for a pointer to the
+// struct that is unexported or lies in an unexported field. One that calls
+// Interface on its value would panic, and Encode would drop the fields after it.
 func TestRegisteredStructEncoderSkipsUnexportedPointers(t *testing.T) {
 	t.Parallel()
 
 	type money struct {
 		Units int `schema:"units"`
 	}
+	type inner struct {
+		Price *money `schema:"price"`
+	}
 	type S struct {
 		ID     int    `schema:"id"`
 		cached *money `schema:"cached"`
+		inner  inner
 		Last   string `schema:"last"`
 	}
 	e := NewEncoder()
@@ -1624,8 +1628,9 @@ func TestRegisteredStructEncoderSkipsUnexportedPointers(t *testing.T) {
 		src  S
 		want map[string][]string
 	}{
-		{S{ID: 1, cached: &money{Units: 5}, Last: "z"}, map[string][]string{"id": {"1"}, "units": {"5"}, "last": {"z"}}},
-		{S{ID: 1, Last: "z"}, map[string][]string{"id": {"1"}, "cached": {"null"}, "last": {"z"}}},
+		{S{ID: 1, cached: &money{Units: 5}, Last: "z"}, map[string][]string{"id": {"1"}, "units": {"5"}, "price": {"null"}, "last": {"z"}}},
+		{S{ID: 1, inner: inner{Price: &money{Units: 5}}, Last: "z"}, map[string][]string{"id": {"1"}, "cached": {"null"}, "units": {"5"}, "last": {"z"}}},
+		{S{ID: 1, Last: "z"}, map[string][]string{"id": {"1"}, "cached": {"null"}, "price": {"null"}, "last": {"z"}}},
 	} {
 		dst := map[string][]string{}
 		if err := e.Encode(tc.src, dst); err != nil || !reflect.DeepEqual(dst, tc.want) {
