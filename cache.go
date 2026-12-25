@@ -5,6 +5,8 @@
 package schema
 
 import (
+	"encoding"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -26,12 +28,6 @@ const maxParserIndex = 1000
 // assembled in for a map probe. Longer keys take a path that allocates.
 const maxDirectKeyLen = 64
 
-// maxDirectPaths caps the nested entries precomputed per struct type. Structs
-// that hold many others at several levels multiply the dotted chains, and
-// without a cap build time and retained memory grow exponentially. Excess keys
-// use the generic parser.
-const maxDirectPaths = 512
-
 // maxPathReserve caps the hop and part slices the parser reserves from a path's
 // separator count. That count comes from a key nothing has validated yet, so
 // without a cap a key of mostly separators could claim megabytes before its
@@ -52,7 +48,8 @@ var (
 // newCache returns a new cache.
 func newCache() *cache {
 	c := cache{
-		tag: "schema",
+		tag:   "schema",
+		store: &sharedMeta,
 	}
 	return &c
 }
@@ -67,6 +64,9 @@ type cache struct {
 	regconv atomic.Pointer[converterRegistry]
 	tag     string
 	exact   bool // ExactNames, written under l like tag
+	// stored is set before an entry goes in m. Clearing m allocates, which a new
+	// decoder that is being configured has no need for.
+	stored atomic.Bool
 	// gen is incremented (under l) before a configuration change clears m.
 	// Cached entries are tagged with the generation they were built under and
 	// ignored on a mismatch. Any call that starts after a reconfiguration
@@ -80,6 +80,90 @@ type cache struct {
 	// Entries are m's own, generation included, so a stale entry only falls
 	// through to m, and so does a type whose two slots other types hold.
 	slots [typeCacheSlots]atomic.Pointer[cacheEntry]
+	// roots finds what is known of the structs decoded into by the type that
+	// points to them, which is all that Decode is given. It is written under l,
+	// and holds only what was built under the current configuration.
+	roots typeTable[rootInfo]
+	// store is where a decoder's cache looks for metadata before it builds any.
+	// It is nil for a cache that a store holds, whose configuration never
+	// changes. That one counts its types in kept.
+	store *metaStore
+	kept  *atomic.Int32
+}
+
+// metaStore holds the metadata that decoders share, in a cache for each
+// configuration. Metadata takes many times as long to build as a decode does,
+// and more memory than all that a decoder needs besides, and a program can have
+// many decoders. Fiber keeps them in a sync.Pool, which has one for each
+// processor and drops them when the garbage collector runs.
+type metaStore struct {
+	mu     sync.RWMutex
+	caches map[metaConfig]*cache
+	// types is how many types the caches hold, and max the number from which on
+	// no more go in.
+	types atomic.Int32
+	max   int32
+}
+
+// metaConfig is all of a decoder's configuration that metadata depends on.
+type metaConfig struct {
+	tag string
+	// converted tells which types have a converter, as converterRegistry has it.
+	// What the converters do makes no difference.
+	converted string
+	exact     bool
+}
+
+// sharedMeta is the metaStore of all decoders. What it holds stays for the life
+// of the process. The types and tags of a program are few, but one that makes
+// them at run time can have any number. Past the bound, a decoder builds what it
+// needs for itself.
+var sharedMeta = metaStore{max: 4096}
+
+// meta returns the metadata of the struct type t for decoders configured as c
+// is. It returns nil if the store does not hold it and has no room for it.
+func (m *metaStore) meta(c *cache, t reflect.Type) *structMeta {
+	var config metaConfig
+	config.tag, config.exact = c.config()
+	reg := c.regconv.Load()
+	if reg != nil {
+		config.converted = reg.converted
+	}
+	m.mu.RLock()
+	shared := m.caches[config]
+	m.mu.RUnlock()
+	if m.types.Load() >= m.max {
+		if shared == nil {
+			return nil
+		}
+		if _, ok := shared.m.Load(t); !ok {
+			return nil
+		}
+	}
+	if shared == nil {
+		shared = m.add(config, reg)
+	}
+	return shared.get(t).structMeta
+}
+
+// add returns the cache for config, which it makes if there is none. reg is the
+// registry that config.converted is from.
+func (m *metaStore) add(config metaConfig, reg *converterRegistry) *cache {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c := m.caches[config]; c != nil {
+		return c
+	}
+	config.tag = strings.Clone(config.tag) // the caller's can lie in a buffer that it reuses
+	c := &cache{tag: config.tag, exact: config.exact, kept: &m.types}
+	if config.converted != "" {
+		c.regconv.Store(reg.withoutFuncs())
+	}
+	if m.caches == nil {
+		m.caches = make(map[metaConfig]*cache)
+	}
+	m.caches[config] = c
+	return c
 }
 
 // typeCacheSlots is the size of cache.slots, a power of two so that a mask
@@ -144,11 +228,50 @@ type cacheEntry struct {
 	gen  uint64
 }
 
+// rootInfo is what cache.roots knows of a type that points to a struct.
+type rootInfo struct {
+	info *structInfo
+	meta *structMeta // info's, which is thus found with one load less
+}
+
 type converterRegistry struct {
-	m map[reflect.Type]*valueConverter
+	// m holds the converters by the typeAddr of their type, which makes a cheaper
+	// key than the type.
+	m map[uintptr]*valueConverter
 	// slots has bit typeSlot(t) set for every registered t. A clear bit skips
 	// the lookup in m.
 	slots uint64
+	// converted holds the addresses of the types that have a converter, sorted,
+	// as a key for metaConfig.
+	converted string
+}
+
+// setConverted sets r.converted by what r.m holds.
+func (r *converterRegistry) setConverted() {
+	var addrs []uintptr
+	for addr, vc := range r.m {
+		if vc != nil {
+			addrs = append(addrs, addr)
+		}
+	}
+	slices.Sort(addrs)
+	var key []byte
+	for _, addr := range addrs {
+		key = binary.NativeEndian.AppendUint64(key, uint64(addr))
+	}
+	r.converted = string(key)
+}
+
+// withoutFuncs returns a registry that has a converter for the same types as r,
+// for metadata to be built by. Those convert nothing.
+func (r *converterRegistry) withoutFuncs() *converterRegistry {
+	marked := &converterRegistry{m: make(map[uintptr]*valueConverter), slots: r.slots, converted: r.converted}
+	for addr, vc := range r.m {
+		if vc != nil {
+			marked.m[addr] = new(valueConverter)
+		}
+	}
+	return marked
 }
 
 // slots must hold a bit for each of typeCacheSlots.
@@ -179,13 +302,14 @@ func (c *cache) registerConverterE(value any, converterFunc ConverterE) {
 func (c *cache) storeConverter(value any, vc *valueConverter) {
 	c.l.Lock()
 	t := reflect.TypeOf(value)
-	next := &converterRegistry{m: make(map[reflect.Type]*valueConverter)}
+	next := &converterRegistry{m: make(map[uintptr]*valueConverter)}
 	if prev := c.regconv.Load(); prev != nil {
 		maps.Copy(next.m, prev.m)
 		next.slots = prev.slots
 	}
-	next.m[t] = vc
+	next.m[typeAddr(t)] = vc
 	next.slots |= 1 << typeSlot(t)
+	next.setConverted()
 	c.regconv.Store(next)
 	c.reset()
 	c.l.Unlock()
@@ -209,34 +333,29 @@ func (c *cache) parsePath(p string, t reflect.Type) ([]pathPart, error) {
 // cache lives on that structInfo, keyed by the plain path string, which hashes
 // much cheaper than a composite key.
 func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error) {
-	// Fast path: probe the precomputed direct paths, whose index matches the
-	// key case-insensitively in one probe, as the fields do.
-	if rootInfo.directIndex.len > 0 {
-		if parts, ok := rootInfo.directIndex.lookup(p); ok {
-			return parts, nil
-		}
-		// Every field a bare alias can reach is in the direct paths
-		// (buildDirectPaths adds the flat aliases before the cap can
-		// truncate anything), and the probe matched the key folded, so a
-		// dotless miss names no field.
-		if strings.IndexByte(p, '.') < 0 {
-			return nil, errInvalidPath
+	// Fast path: the precomputed direct paths, whose index matches the key
+	// case-insensitively, as the fields do.
+	if i := rootInfo.directIndex.lookup(rootInfo.direct, p); i >= 0 {
+		return rootInfo.direct[i].parts(), nil
+	}
+	return c.parseIndirect(p, rootInfo)
+}
+
+// parseIndirect is parsePathInfo for a key without a direct path.
+func (c *cache) parseIndirect(p string, rootInfo *structInfo) ([]pathPart, error) {
+	if rootInfo.maps != 0 {
+		if root := rootInfo.entryOf(p); root != nil {
+			return root, nil
 		}
 	}
-
 	if cached, ok := rootInfo.paths.load(p); ok {
 		return cached, nil
 	}
-
-	if rootInfo.hasMapFields {
-		if i := strings.IndexByte(p, '.'); i > 0 && i+1 < len(p) {
-			if f := rootInfo.get(p[:i]); f != nil && f.mapRoot != nil {
-				return f.mapRoot, nil
-			}
-		}
+	if rootInfo.missed(p) == keyUnknown {
+		return nil, errInvalidPath
 	}
 
-	struc := rootInfo
+	struc := rootInfo.structMeta
 	var t reflect.Type
 	var field *fieldInfo
 	var index64 int64
@@ -246,6 +365,7 @@ func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error
 	var parts []pathPart
 	var hopBuf []pathHop
 	hopStart := 0
+	at := startPlace // where field lies in the struct that its part starts in
 	// Only paths spelled as declared (alias or its lower case, plain indexes) are cached.
 	canonical := true
 	for keyStart, depth := 0, 0; ; depth++ {
@@ -270,7 +390,8 @@ func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error
 		// Valid field. Append the hop; the field's index chain was resolved
 		// when the structInfo was built, so the decoder walks plain indices
 		// instead of repeating FieldByName lookups on every Decode call.
-		hopBuf = append(hopBuf, pathHop{index: field.index, ensure: struc.anonymousPtrFields})
+		hopBuf = append(hopBuf, struc.hopTo(field))
+		at = at.to(struc, field)
 		if field.mapValue != nil {
 			// The rest of the path is a key of this map field, kept exactly
 			// as sent. Keys are chosen by the client, so this path is not
@@ -280,14 +401,10 @@ func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error
 			if keyStart >= len(p) {
 				return nil, errInvalidPath
 			}
-			hops := hopBuf[hopStart:len(hopBuf):len(hopBuf)]
-			return append(parts, pathPart{
-				hops:      hops,
-				field:     field,
-				index:     -1,
-				soleIndex: soleHopIndex(hops),
-				keyStart:  int32(keyStart),
-			}), nil
+			part := at.part(field).over(hopBuf[hopStart:len(hopBuf):len(hopBuf)])
+			part.keyStart = int32(keyStart) //nolint:gosec // G115 - no key is that long
+			part.required = len(parts) == 0 && rootInfo.providedBelow(part.hops)
+			return append(parts, part), nil
 		}
 		if field.takesIndex() {
 			// Parse a special case: slices of structs.
@@ -315,15 +432,12 @@ func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error
 			if c := segment[0]; c == '+' || c == '-' || (c == '0' && len(segment) > 1) {
 				canonical = false
 			}
-			hops := hopBuf[hopStart:len(hopBuf):len(hopBuf)]
-			hopStart = len(hopBuf)
-			parts = append(parts, pathPart{
-				hops:      hops,
-				field:     field,
-				index:     int(index64),
-				soleIndex: soleHopIndex(hops),
-				checks:    c.elementChecksAt(field),
-			})
+			part := at.part(field).over(hopBuf[hopStart:len(hopBuf):len(hopBuf)])
+			part.index = int(index64)
+			part.checks = c.elementChecksAt(field)
+			part.required = len(parts) == 0 && rootInfo.requires(part.hops)
+			parts = append(parts, part)
+			hopStart, at = len(hopBuf), startPlace
 
 			// Get the next struct type, dropping ptrs.
 			if field.typ.Kind() == reflect.Pointer {
@@ -353,18 +467,20 @@ func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error
 		if t.Kind() != reflect.Struct || field.whole {
 			return nil, errInvalidPath
 		}
-		struc = c.get(t)
+		if hopStart < len(hopBuf) { // no index led here
+			at = at.into(field)
+		}
+		struc = c.get(t).structMeta
 	}
 	// Add the remaining. A part without hops means the path terminated at a
 	// slice index ("a.0"), so the decoder receives a slice element there.
-	hops := hopBuf[hopStart:len(hopBuf):len(hopBuf)]
-	parts = append(parts, pathPart{
-		hops:      hops,
-		field:     field,
-		index:     -1,
-		soleIndex: soleHopIndex(hops),
-		elem:      len(hops) == 0,
-	})
+	if hops := hopBuf[hopStart:len(hopBuf):len(hopBuf)]; len(hops) > 0 {
+		part := at.part(field).over(hops)
+		part.required = len(parts) == 0 && rootInfo.requires(hops)
+		parts = append(parts, part)
+	} else {
+		parts = append(parts, pathPart{field: field, index: -1, soleIndex: -1, elem: true})
+	}
 
 	if !canonical || len(p) > maxCachedPathLen || rootInfo.paths.full() {
 		return parts, nil
@@ -375,15 +491,20 @@ func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error
 	return cached, nil
 }
 
-// otherSpelling reports whether key names a field in a spelling that ExactNames
-// refuses.
-func (c *cache) otherSpelling(key string, info *structInfo) bool {
-	parts, err := c.parsePathInfo(key, info)
-	return err == nil && c.spelledOther(key, parts, info)
+// entryOf returns the path of an entry of a map field of the struct, if key names
+// one. Or else it returns nil.
+func (info *structMeta) entryOf(key string) []pathPart {
+	if i := strings.IndexByte(key, '.'); i > 0 && i+1 < len(key) && info.maps&nameBit(key[:i]) != 0 {
+		if f := info.get(key[:i]); f != nil {
+			return f.mapRoot
+		}
+	}
+	return nil
 }
 
-// spelledOther is otherSpelling for a key parsePathInfo resolved to parts.
-func (c *cache) spelledOther(key string, parts []pathPart, info *structInfo) bool {
+// spelledOther reports whether key, which parsePathInfo resolved to parts, names
+// its field in a spelling that ExactNames refuses.
+func (c *cache) spelledOther(key string, parts []pathPart, info *structMeta) bool {
 	if strings.IndexByte(key, '.') < 0 { // the field parsePathInfo found is the only segment
 		f := parts[len(parts)-1].field
 		return f.promotes() || f.tagged && key != f.alias
@@ -394,7 +515,7 @@ func (c *cache) spelledOther(key string, parts []pathPart, info *structInfo) boo
 // spelledExactly reports whether p, a path parsePathInfo resolves, names each
 // field as ExactNames wants. That is by its tag as written, never by the name
 // of an embedded struct, and with each index in plain digits.
-func (c *cache) spelledExactly(p string, info *structInfo) bool {
+func (c *cache) spelledExactly(p string, info *structMeta) bool {
 	for keyStart := 0; ; {
 		keyEnd, segment, _ := nextPathSegment(p, keyStart) //nolint:errcheck // p parsed already
 		f := info.get(segment)
@@ -415,7 +536,7 @@ func (c *cache) spelledExactly(p string, info *structInfo) bool {
 		if keyEnd == len(p) {
 			return true
 		}
-		keyStart, info = keyEnd+1, c.get(t)
+		keyStart, info = keyEnd+1, c.get(t).structMeta
 	}
 }
 
@@ -657,6 +778,22 @@ func nextPathSegment(path string, start int) (int, string, error) {
 	return end, path[start:end], nil
 }
 
+// getRoot returns the structInfo of the struct type that t points to, creating
+// it if necessary, and puts it in c.roots. It leaves out a type of which an
+// interface holds pointers in another way than others (see heldAsItself).
+func (c *cache) getRoot(t reflect.Type) *structInfo {
+	gen := c.gen.Load()
+	info := c.get(t.Elem())
+	if heldAsItself(t) {
+		c.l.Lock()
+		if c.gen.Load() == gen {
+			c.roots.add(typeAddr(t), rootInfo{info: info, meta: info.structMeta})
+		}
+		c.l.Unlock()
+	}
+	return info
+}
+
 // get returns a cached structInfo, creating it if necessary.
 func (c *cache) get(t reflect.Type) *structInfo {
 	gen := c.gen.Load()
@@ -683,7 +820,7 @@ func (c *cache) get(t reflect.Type) *structInfo {
 			return e.info
 		}
 	}
-	info := c.create(t, "")
+	info := c.build(t)
 	if c.gen.Load() == gen {
 		e := c.publish(&cacheEntry{info: info, typ: t, addr: addr, gen: gen})
 		claimSlot(slot, cur, slot2, cur2, e)
@@ -702,9 +839,13 @@ func (c *cache) get(t reflect.Type) *structInfo {
 // generation, which a build racing a reconfiguration stored after the clear, is
 // replaced.
 func (c *cache) publish(e *cacheEntry) *cacheEntry {
+	c.stored.Store(true)
 	for {
 		v, loaded := c.m.LoadOrStore(e.typ, e)
 		if !loaded {
+			if c.kept != nil {
+				c.kept.Add(1)
+			}
 			return e
 		}
 		if won := v.(*cacheEntry); won.gen >= e.gen {
@@ -737,12 +878,15 @@ func claimSlot(slot *atomic.Pointer[cacheEntry], cur *cacheEntry, slot2 *atomic.
 // caches live on the structInfos, so dropping them drops those too.
 func (c *cache) reset() {
 	c.gen.Add(1)
-	c.m.Clear()
+	if c.stored.Load() {
+		c.m.Clear()
+	}
 	// The generation already turns the slots' entries away; dropping them
 	// lets their metadata go.
 	for i := range c.slots {
 		c.slots[i].Store(nil)
 	}
+	c.roots.clear()
 }
 
 // config returns the configured tag name and ExactNames under the
@@ -755,20 +899,31 @@ func (c *cache) config() (string, bool) {
 	return tag, exact
 }
 
-// create creates a structInfo with meta-data about a struct.
-func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
+// build returns a new structInfo of the struct type t, with metadata that other
+// decoders share if it can be.
+func (c *cache) build(t reflect.Type) *structInfo {
+	if c.store != nil {
+		if meta := c.store.meta(c, t); meta != nil {
+			return &structInfo{structMeta: meta}
+		}
+	}
+	return &structInfo{structMeta: c.create(t, "")}
+}
+
+// create creates the metadata of a struct.
+func (c *cache) create(t reflect.Type, parentAlias string) *structMeta {
 	// Snapshot the alias tag once so every field of this type is analyzed
 	// under a consistent configuration and we don't churn the config lock
 	// per field.
 	tag, exact := c.config()
-	info := &structInfo{typ: t, tag: tag, exact: exact}
+	info := &structMeta{typ: t, tag: tag, exact: exact, by: c}
 	// The setDefaults walk also allocates nil anonymous embedded pointers,
 	// so it can only be skipped when neither defaults nor such pointers
 	// exist anywhere in the tree. Settled first: what the defaults plan
 	// descends into decides which embedded pointers lead back (see leadsBack).
 	info.needsDefaultsWalk = c.needsDefaultsWalk(t, tag, map[reflect.Type]bool{})
-	var anonymousInfos []*structInfo
-	var anonymousIdx [][]int
+	var anonymousInfos []*structMeta
+	var anonymousFields []*fieldInfo
 	for i := 0; i < t.NumField(); i++ {
 		structField := t.Field(i)
 		f := c.createField(structField, parentAlias, tag)
@@ -793,7 +948,7 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 			info.fields = append(info.fields, f)
 			if f.promotes() {
 				anonymousInfos = append(anonymousInfos, c.create(indirectType(f.typ), f.canonicalAlias))
-				anonymousIdx = append(anonymousIdx, structField.Index)
+				anonymousFields = append(anonymousFields, f)
 			}
 		}
 	}
@@ -805,7 +960,7 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 	info.addNamesakes()
 	own := len(info.fields)
 	for i, a := range anonymousInfos {
-		others := []*structInfo{info}
+		others := []*structMeta{info}
 		others = append(others, anonymousInfos[:i]...)
 		others = append(others, anonymousInfos[i+1:]...)
 		for _, f := range a.fields {
@@ -816,10 +971,11 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 			if !shadowed || a.get(f.alias) == f && !containsSpelling(others, f) {
 				// Copy the promoted field so its index chain can be prefixed
 				// with the embedded field's index; the original stays valid
-				// for the embedded type's own structInfo.
-				pf := *f
+				// for the embedded type's own metadata.
+				in, pf := anonymousFields[i], *f
 				pf.spelledOnly = shadowed
-				pf.index = append(append(make([]int, 0, len(anonymousIdx[i])+len(f.index)), anonymousIdx[i]...), f.index...)
+				pf.index = slices.Concat(in.index, f.index)
+				pf.offset, pf.placed = in.offset+f.offset, f.placed && in.typ.Kind() == reflect.Struct
 				info.fields = append(info.fields, &pf)
 			}
 		}
@@ -838,27 +994,37 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 	// of one can take the name of a field that was a namesake before.
 	info.namesakes = nil
 	info.addNamesakes()
-	for _, f := range info.fields {
-		if f.mapValue != nil {
-			// Per field, not per type: a promoted copy's path is its own.
-			hops := []pathHop{{index: f.index, ensure: info.anonymousPtrFields}}
-			f.mapRoot = []pathPart{{hops: hops, field: f, index: -1, soleIndex: soleHopIndex(hops)}}
-			info.hasMapFields = true
-		}
-	}
 	info.requiredGroups = c.buildRequiredFields(info)
 	info.requiredUnexported = slices.ContainsFunc(info.requiredGroups, func(g requiredGroup) bool {
-		return mayBeUnreachable(t, g.index, g.fields[0].whole)
+		return mayBeUnreachable(t, g.index, g.field.whole)
 	})
-	buildRequiredIndex(info)
-	info.direct = c.buildDirectPaths(info)
-	// Only the segment walk tells which of two such twins a key reaches.
-	if info.caseTwins = c.hasCaseTwins(info); !info.caseTwins {
-		info.directIndex = newFoldIndex(info.direct)
+	for _, f := range info.fields {
+		f.group = 0
+		if h, ok := info.hit([]pathHop{info.hopTo(f)}, 0, false); ok {
+			f.group = h.group + 1
+		}
+		if f.mapValue != nil {
+			// Per field, not per type: a promoted copy's path is its own.
+			root := startPlace.to(info, f).part(f).over([]pathHop{info.hopTo(f)})
+			root.required = info.providedBelow(root.hops)
+			f.mapRoot = []pathPart{root}
+			info.maps |= nameBit(f.alias)
+		}
+	}
+	info.caseTwins = c.hasCaseTwins(info)
+	c.buildDirectPaths(info)
+	if n := len(info.requiredGroups); n > 0 {
+		info.allRequired = ^uint64(0) >> max(64-n, 0)
 	}
 	if info.needsDefaultsWalk && parentAlias == "" { // promotion-only builds never walk
 		info.defaults = c.buildDefaults(info, t)
+		info.defaults.placed = info.defaults.place(c, t, tag)
 	}
+	enough := info.finishDirect()
+	info.plain = enough && (!info.needsDefaultsWalk || info.defaults.placed.ok) && !info.requiredUnexported && len(info.requiredGroups) <= 64
+	info.allSettable = info.plain && info.leads == 0 && !slices.ContainsFunc(info.direct, func(p directPath) bool {
+		return !p.settable && (p.defaulted || !p.part.field.holdsFields())
+	})
 	return info
 }
 
@@ -866,7 +1032,7 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 // through the structs it holds by value and behind embedded pointers, so that
 // the walk starts anew only at named pointers. It plans no key: the decoder
 // tells which fields the keys of a call name, see providedFields.
-func (c *cache) buildDefaults(info *structInfo, t reflect.Type) defaultsPlan {
+func (c *cache) buildDefaults(info *structMeta, t reflect.Type) defaultsPlan {
 	var p defaultsPlan
 	at := map[string]bool{} // index chains planned, merging the paths to one field
 	add := func(f *fieldInfo, index []int) {
@@ -953,64 +1119,6 @@ func (p *defaultsPlan) locateSteps(t reflect.Type) {
 		p.aliases = p.aliases || ok && (other || byPointer[i])
 		seen[s.typ] = other || byPointer[i]
 	}
-}
-
-// buildDirectPaths precomputes, keyed by path (see key), the parsed paths for
-// every key resolvable without runtime state. Those are the flat aliases and
-// the dotted chains through non-pointer nested struct fields.
-func (c *cache) buildDirectPaths(info *structInfo) map[string][]pathPart {
-	direct := make(map[string][]pathPart, len(info.fieldsByName))
-	// Flat aliases first (linear in field count) so the cap below can never
-	// crowd them out; iterate fields in declaration order, honoring
-	// fieldsByName's first-wins rule.
-	for _, f := range info.fields {
-		if !directEligible(info, f) {
-			continue
-		}
-		hops := []pathHop{{index: f.index, ensure: info.anonymousPtrFields}}
-		direct[info.key(f)] = []pathPart{{
-			hops:      hops,
-			field:     f,
-			index:     -1,
-			soleIndex: soleHopIndex(hops),
-		}}
-	}
-	for _, f := range info.fields {
-		if len(direct) >= maxDirectPaths {
-			break
-		}
-		if !directEligible(info, f) || f.typ.Kind() != reflect.Struct || f.whole {
-			continue
-		}
-		// Non-pointer struct nesting cannot recurse (the type would be
-		// illegal), so the child's info is always buildable here.
-		hop := pathHop{index: f.index, ensure: info.anonymousPtrFields}
-		for childKey, childParts := range c.get(f.typ).direct {
-			if len(direct) >= maxDirectPaths {
-				break
-			}
-			cp := childParts[0]
-			hops := make([]pathHop, 0, len(cp.hops)+1)
-			hops = append(hops, hop)
-			hops = append(hops, cp.hops...)
-			direct[info.key(f)+"."+childKey] = []pathPart{{
-				hops:      hops,
-				field:     cp.field,
-				index:     -1,
-				soleIndex: soleHopIndex(hops),
-			}}
-		}
-	}
-	return direct
-}
-
-// directEligible reports whether f can end a direct path: it is the first field
-// of its name, the name has no dot, and a path may end at f.
-func directEligible(info *structInfo, f *fieldInfo) bool {
-	if info.fieldsByName[info.key(f)] != f || strings.IndexByte(f.aliasLower, '.') >= 0 {
-		return false
-	}
-	return f.endsPath()
 }
 
 // endsPath reports whether a path may end at f. A slice of structs needs an
@@ -1275,11 +1383,26 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 		getBuiltinConverter(k) != nil && c.converter(field.Type) == nil && field.IsExported() {
 		fastKind = k
 	}
+	pointee, elems := reflect.Invalid, reflect.Invalid
+	native := c.decodesNatively(derefT, derefU)
+	if k := derefT.Kind(); derefT != field.Type && !derefU.IsValid &&
+		getBuiltinConverter(k) != nil && c.converter(derefT) == nil && field.IsExported() {
+		pointee = k
+	} else if native && field.IsExported() {
+		elems = derefT.Elem().Kind()
+		if derefT != field.Type {
+			pointee = reflect.Slice
+		}
+	}
 
 	f := &fieldInfo{
 		typ:              field.Type,
 		fastKind:         fastKind,
+		pointee:          pointee,
+		elems:            elems,
 		offset:           field.Offset,
+		placed:           true,
+		passable:         field.IsExported() || field.Anonymous,
 		name:             field.Name,
 		alias:            alias,
 		aliasLower:       utilstrings.ToLower(alias),
@@ -1289,7 +1412,7 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 		derefUnmarshaler: derefU,
 		elemUnmarshaler:  elemU,
 		isMultipart:      isMultipartField(field.Type),
-		nativeSlice:      c.decodesNatively(derefT, derefU),
+		nativeSlice:      native,
 		// A slice type with a converter of its own is decoded as a whole from
 		// the field's own key, as one that unmarshals itself is, so no key
 		// names an index below it.
@@ -1306,6 +1429,26 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 			if derefT.Elem().Kind() == reflect.Pointer {
 				f.elemDefaults = elemDefaultsByPointer
 			}
+		}
+	}
+	if derefU.IsValid {
+		self := derefT
+		if derefU.IsSliceElement {
+			self = elemT
+		}
+		f.text, _ = reflect.TypeAssert[encoding.TextUnmarshaler](reflect.Zero(reflect.PointerTo(self)))
+	}
+	if field.IsExported() && !f.takesIndex() && !f.isMultipart {
+		switch {
+		case c.converter(derefT) != nil:
+			f.way = wayCustom
+		case derefU.IsPtr:
+			f.way = wayText
+		case derefU.IsValid || isSlice && c.converter(elemT) != nil:
+			f.way = wayCustom
+		}
+		if f.way != 0 {
+			f.ptr = reflect.Zero(reflect.PointerTo(derefT)).Interface()
 		}
 	}
 	f.resolveDefault()
@@ -1339,6 +1482,8 @@ func (c *cache) createMapField(field reflect.StructField, alias, canonicalAlias 
 	f := &fieldInfo{
 		typ:            t,
 		fastKind:       reflect.Invalid,
+		offset:         field.Offset,
+		placed:         true,
 		name:           field.Name,
 		alias:          alias,
 		aliasLower:     utilstrings.ToLower(alias),
@@ -1347,7 +1492,7 @@ func (c *cache) createMapField(field reflect.StructField, alias, canonicalAlias 
 		isAnonymous:    field.Anonymous,
 		isRequired:     options.Contains("required"),
 		defaultValue:   options.getDefaultOptionValue(),
-		mapValue:       []pathPart{{field: value, index: -1, soleIndex: -1}},
+		mapValue:       []pathPart{startPlace.part(value)},
 		entries:        newMapEntryPool(t),
 	}
 	f.resolveDefault()
@@ -1377,13 +1522,13 @@ func (c *cache) decodesFromText(f *fieldInfo) bool {
 
 // decodesNatively reports whether decode hands a value of t, whose
 // encoding.TextUnmarshaler facts are u, to decodeBuiltinSlice. It does for a
-// slice whose elements are of a builtin kind, if neither the slice nor its
-// elements unmarshal themselves or have a converter. Registering a converter
-// resets the cache, so the answer for a field holds for as long as its
+// slice whose elements are of a builtin kind, or point to such, if neither the
+// slice nor its elements unmarshal themselves or have a converter. Registering a
+// converter resets the cache, so the answer for a field holds for as long as its
 // metadata.
 func (c *cache) decodesNatively(t reflect.Type, u unmarshaler) bool {
 	return isNativeSlice(t) && u.IsSliceElement && !u.IsValid &&
-		c.converter(t) == nil && c.converter(t.Elem()) == nil
+		c.converter(t) == nil && c.converter(indirectType(t.Elem())) == nil
 }
 
 // converter returns the converter registered for a type, or nil.
@@ -1392,48 +1537,67 @@ func (c *cache) converter(t reflect.Type) *valueConverter {
 	if reg == nil || reg.slots&(1<<typeSlot(t)) == 0 {
 		return nil
 	}
-	return reg.m[t]
+	return reg.m[typeAddr(t)]
 }
 
 // ----------------------------------------------------------------------------
 
+// structInfo is what a decoder knows of a struct type.
 type structInfo struct {
-	typ          reflect.Type // the struct described
-	tag          string       // the alias tag it was built with
+	*structMeta
+	// paths caches the parsed paths rooted at this struct type. Its keys are
+	// cloned, so they never alias reused request buffers.
+	paths pathCache
+}
+
+// structMeta is the metadata of a struct type under one configuration. It does
+// not change once it is built, other than to take what is worked out when first
+// asked for, so decoders can share it (see metaStore).
+type structMeta struct {
+	typ reflect.Type // the struct described
+	tag string       // the alias tag it was built with
+	// by is the cache that built it. What is worked out later is worked out from
+	// the metadata of that cache: the one that asks can belong to a decoder that
+	// has been reconfigured since, and other decoders would get what it finds.
+	by           *cache
 	fields       []*fieldInfo
 	fieldsByName map[string]*fieldInfo
 	// foldedByName holds, under ExactNames, the fields by lowercase alias. It
-	// finds a tag in another case, for otherSpelling to refuse.
+	// finds a tag in another case, for spelledOther to refuse.
 	foldedByName map[string]*fieldInfo
 	// namesakes holds, by alias as written, the fields that a key names only if
 	// it is spelled exactly so. In any other case the key names another field
 	// or none. It is nil if there are no such fields, see addNamesakes.
 	namesakes          map[string]*fieldInfo
 	anonymousPtrFields []int
-	// requiredGroups lists the required keys in a stable order, so that each
-	// has an index the satisfied-group bitset can address. requiredPrefixes
-	// maps a nested-key prefix to the groups a key under it can satisfy.
-	requiredGroups       []requiredGroup
-	requiredPrefixes     map[string][]requiredPrefix
-	maxRequiredPrefixLen int
-	// requiredUnexported is set if dropUnreachable can drop a required group,
-	// see mayBeUnreachable.
+	// requiredGroups lists the required fields in the order that hit searches
+	// them in. The index of each is the one a requiredSet has it under.
+	requiredGroups []requiredGroup
+	// requiredUnexported is set if the decoder cannot set the field of a required
+	// group in some destination, see mayBeUnreachable.
 	requiredUnexported bool
-	// foldedRequiredPaths and foldedRequiredPrefixes hold the required paths
-	// and prefixes lowercased, for keys in another case.
-	foldedRequiredPaths    map[string][]requiredPrefix
-	foldedRequiredPrefixes map[string][]requiredPrefix
-	// direct maps the lowercase keys that resolve statically to their
-	// precomputed parsed paths. It is built once and immutable, see
-	// buildDirectPaths.
-	direct map[string][]pathPart
-	// directIndex is direct, indexed for the case-insensitive lookups of
-	// parsePathInfo.
+	// direct holds the paths that resolve statically, and directIndex finds
+	// them by key. Both are built once and immutable, see buildDirectPaths.
+	direct      []directPath
 	directIndex foldIndex
-	// paths caches the parsed paths rooted at this struct type. Its keys are
-	// cloned, so they never alias reused request buffers.
-	paths        pathCache
-	hasMapFields bool
+	// segments is the most fields a direct path can name, whether or not the cap
+	// left the path out.
+	segments int
+	// leads has the bits, see firstBit, of the names that keys without a direct path
+	// can start with and still name a field. Such keys lead on to an index, a map key
+	// or a field that the cap left out. With caseTwins set, it has all bits.
+	leads uint64
+	// plain is set if a tally can keep what a call has to know of the struct, so
+	// that decodeDirect can decode its keys. allSettable is set if every key also
+	// leads to a field that setDirect sets, or to a struct held by value.
+	plain, allSettable bool
+	// custom is set if setCustom sets one of the fields that direct leads to. What
+	// it calls can panic, so decodeGuarded has to decode the keys then.
+	custom bool
+	// allRequired has a bit set for each of the first 64 required groups.
+	allRequired uint64
+	// maps has bit nameBit(alias) set for each map field decoded entry by entry.
+	maps uint64
 	// defaults is the setDefaults walk of this struct tree, see buildDefaults.
 	defaults defaultsPlan
 	// pointed caches pointedTypes for a walk that starts at this struct.
@@ -1451,18 +1615,16 @@ type structInfo struct {
 	// anonymous embedded pointer field for the walk to allocate, exists
 	// anywhere in the tree. The decoder skips the walk otherwise.
 	needsDefaultsWalk bool
-	// requiredMixedCase is set if a required path or prefix is not lowercase.
-	requiredMixedCase bool
 	// exact is set when the info was built for ExactNames.
 	exact bool
-	// caseTwins is what hasCaseTwins reports. If it is set, the fold index is
-	// left empty.
+	// caseTwins is what hasCaseTwins reports. If it is set, there are no direct
+	// paths.
 	caseTwins bool
 }
 
 // addByName indexes fields by name (see key), and the first field of a name
 // wins. It leaves out the embedded structs if skipEmbedded is set.
-func (i *structInfo) addByName(fields []*fieldInfo, skipEmbedded bool) {
+func (i *structMeta) addByName(fields []*fieldInfo, skipEmbedded bool) {
 	for _, field := range fields {
 		if field.spelledOnly || skipEmbedded && field.promotes() {
 			continue
@@ -1478,7 +1640,7 @@ func (i *structInfo) addByName(fields []*fieldInfo, skipEmbedded bool) {
 // other spelling names the same field as without them. An embedded struct
 // neither is nor has such a namesake, because its name leads to its fields in
 // any case.
-func (i *structInfo) addNamesakes() {
+func (i *structMeta) addNamesakes() {
 	for _, f := range i.fields {
 		first := i.fieldsByName[i.key(f)]
 		if f.promotes() || !f.spelledOnly && (first.alias == f.alias || first.promotes()) {
@@ -1499,64 +1661,14 @@ func (i *structInfo) addNamesakes() {
 
 // key is the name f is indexed by. That is its alias in lower case or, for a
 // tagged field under ExactNames, its tag as written.
-func (i *structInfo) key(f *fieldInfo) string {
+func (i *structMeta) key(f *fieldInfo) string {
 	if i.exact && f.tagged {
 		return f.alias
 	}
 	return f.aliasLower
 }
 
-// names returns the names by which a key reaches f in i. That is its alias,
-// unless another field takes it. Under ExactNames it is the one name that
-// reaches f, and there is none for an embedded struct. A name with a dot
-// reaches nothing, as keys split there. A path through an embedded struct is
-// joined from that struct's own names.
-func (i *structInfo) names(f *fieldInfo) []string {
-	if strings.IndexByte(f.alias, '.') >= 0 {
-		return nil
-	}
-	if !i.exact {
-		if i.get(f.alias) == f {
-			return []string{f.alias}
-		}
-		return nil
-	}
-	if name, ok := i.exactName(f); ok {
-		return []string{name}
-	}
-	return nil
-}
-
-// exactName returns a name by which ExactNames reaches f in i. That is its
-// alias or, for an untagged field whose alias a tagged twin takes, a spelling
-// that no twin has.
-func (i *structInfo) exactName(f *fieldInfo) (string, bool) {
-	if f.promotes() {
-		return "", false
-	}
-	if i.get(f.alias) == f {
-		return f.alias, true
-	}
-	if f.tagged || i.fieldsByName[f.aliasLower] != f {
-		return "", false
-	}
-	// Twins take only so many spellings: the lower case, then the first ones
-	// with letters of it in upper case.
-	for upper := range 1 << min(len(f.aliasLower), 8) {
-		name := []byte(f.aliasLower)
-		for n := range min(len(name), 8) {
-			if upper>>n&1 != 0 && 'a' <= name[n] && name[n] <= 'z' {
-				name[n] -= 'a' - 'A'
-			}
-		}
-		if i.get(string(name)) == f {
-			return string(name), true
-		}
-	}
-	return "", false
-}
-
-func (i *structInfo) get(alias string) *fieldInfo {
+func (i *structMeta) get(alias string) *fieldInfo {
 	if i.namesakes != nil {
 		if field, ok := i.namesakes[alias]; ok {
 			return field
@@ -1590,126 +1702,35 @@ func (i *structInfo) get(alias string) *fieldInfo {
 	return i.foldedByName[lower]
 }
 
-func (c *cache) buildRequiredFields(info *structInfo) []requiredGroup {
+// buildRequiredFields lists the required fields of info's struct and of the
+// structs it holds by value or embeds, also through a pointer. A group is one
+// field, told by its index chain and not by its key: the field of an embedded
+// struct and that of a named struct tagged with the embedded one's name share a
+// key, and each stays required. So does a field that no key reaches.
+//
+// The groups are in the order that compareWay gives them.
+func (c *cache) buildRequiredFields(info *structMeta) []requiredGroup {
 	var groups []requiredGroup
-	// A group is one field, told by its index chain and not by its key: the
-	// field of an embedded struct and that of a named struct tagged with the
-	// embedded one's name share a key, and each stays required.
-	var byIndex map[string]int
-	add := func(key string, index []int, f fieldWithPrefix) {
-		chain := fmt.Sprint(index)
-		if i, ok := byIndex[chain]; ok {
-			groups[i].fields = append(groups[i].fields, f)
-			return
-		}
-		if byIndex == nil {
-			byIndex = make(map[string]int)
-		}
-		byIndex[chain] = len(groups)
-		groups = append(groups, requiredGroup{key: key, index: index, fields: []fieldWithPrefix{f}})
-	}
 	for _, field := range info.fields {
-		// Fields promoted through an embedded pointer are required as through a value.
+		if len(field.index) > 1 {
+			continue // the embedded struct that a promoted field is from gives it
+		}
 		if ft := indirectType(field.typ); ft.Kind() == reflect.Struct && (ft == field.typ || field.isAnonymous) && !field.whole {
-			nested := c.get(ft)
-			prefixes := info.names(field)
-			for _, prefix := range prefixes {
-				nestedPrefix := prefix + "."
-				for _, group := range nested.requiredGroups {
-					requiredKey := field.canonicalAlias + "." + group.key
-					index := slices.Concat(field.index, group.index)
-					for _, nestedField := range group.fields {
-						add(requiredKey, index, nestedField.below(nestedPrefix))
-					}
-				}
-			}
-			if len(prefixes) == 0 { // no key reaches the struct, yet its fields stay required
-				for _, group := range nested.requiredGroups {
-					index := slices.Concat(field.index, group.index)
-					for _, nestedField := range group.fields {
-						add(field.canonicalAlias+"."+group.key, index, newFieldWithPaths(nestedField.fieldInfo, "", nil))
-					}
-				}
+			nested := c.get(ft).requiredGroups
+			for i := range nested {
+				groups = append(groups, newRequiredGroup(field.canonicalAlias+"."+nested[i].key, slices.Concat(field.index, nested[i].index), nested[i].field))
 			}
 		}
 		if field.isRequired {
-			add(field.canonicalAlias, field.index, newFieldWithPaths(field, "", info.names(field)))
+			groups = append(groups, newRequiredGroup(field.canonicalAlias, field.index, field))
 		}
 	}
 	return groups
 }
 
-// buildRequiredIndex indexes info's required groups by the nested-key prefix
-// that can satisfy them ("d." for required key "d"), so that a source key can
-// be resolved against all of them at once. For keys in another case, it also
-// indexes them by their paths and prefixes lowercased.
-func buildRequiredIndex(info *structInfo) {
-	groups := info.requiredGroups
-	if len(groups) == 0 {
-		return
-	}
-	info.requiredPrefixes = make(map[string][]requiredPrefix)
-	info.foldedRequiredPaths = make(map[string][]requiredPrefix)
-	info.foldedRequiredPrefixes = make(map[string][]requiredPrefix)
-	for gi := range groups {
-		for _, f := range groups[gi].fields {
-			for _, path := range f.searchPaths {
-				lower := utilstrings.ToLower(path)
-				info.requiredMixedCase = info.requiredMixedCase || lower != path
-				addRequiredOwner(info.foldedRequiredPaths, lower, path, gi, f.typ)
-			}
-			typ := f.typ
-			if f.mapValue != nil {
-				// A key under a map field gives one entry, so it is empty
-				// when a value of the map's value type would be.
-				typ = typ.Elem()
-			}
-			for _, dot := range f.searchPathDots {
-				addRequiredOwner(info.requiredPrefixes, dot, dot, gi, typ)
-				lower := utilstrings.ToLower(dot)
-				info.requiredMixedCase = info.requiredMixedCase || lower != dot
-				addRequiredOwner(info.foldedRequiredPrefixes, lower, dot, gi, typ)
-				info.maxRequiredPrefixLen = max(info.maxRequiredPrefixLen, len(dot))
-			}
-		}
-	}
-}
-
-// addRequiredOwner adds group gi, reached by path, to index[key]. It adds it
-// once per field type and path, since several fields of a group can reach the
-// same key.
-func addRequiredOwner(index map[string][]requiredPrefix, key, path string, gi int, typ reflect.Type) {
-	owner := requiredPrefix{group: gi, typ: typ, path: path}
-	if owners := index[key]; !slices.Contains(owners, owner) {
-		index[key] = append(owners, owner)
-	}
-}
-
-// keyReaches reports whether key reaches what path leads to, where path equals
-// the start of key but for case. It may not, because key can name a twin, a
-// field whose name differs only in case.
-func (c *cache) keyReaches(info *structInfo, key, path string) bool {
-	if strings.HasPrefix(key, path) {
-		return true
-	}
-	a, errA := c.parsePathInfo(key, info)
-	b, errB := c.parsePathInfo(path+key[len(path):], info)
-	return errA == nil && errB == nil && slices.EqualFunc(a, b, samePart)
-}
-
-// samePart reports whether a and b, parts at the same place of two paths from
-// one struct, lead to the same field or element. It compares the index chains
-// of their hops, because the fieldInfos cannot tell. A cached path keeps the
-// ones it was parsed with, which can be of another build of a type's metadata
-// than the one the cache now serves.
-func samePart(a, b pathPart) bool {
-	return a.index == b.index &&
-		slices.EqualFunc(a.hops, b.hops, func(g, h pathHop) bool { return slices.Equal(g.index, h.index) })
-}
-
 // hasCaseTwins reports whether two field names differ only in case, either in
 // info or in a struct that its direct paths or its required keys reach into.
-func (c *cache) hasCaseTwins(info *structInfo) bool {
+func (c *cache) hasCaseTwins(info *structMeta) bool {
 	if info.namesakes != nil {
 		return true
 	}
@@ -1734,7 +1755,7 @@ func (c *cache) hasCaseTwins(info *structInfo) bool {
 
 // containsAlias reports whether a field of infos takes the name of f (see key).
 // Under ExactNames an embedded struct takes none.
-func containsAlias(infos []*structInfo, f *fieldInfo) bool {
+func containsAlias(infos []*structMeta, f *fieldInfo) bool {
 	for _, info := range infos {
 		if g, ok := info.fieldsByName[info.key(f)]; ok && (!info.exact || !g.promotes()) {
 			return true
@@ -1747,7 +1768,7 @@ func containsAlias(infos []*structInfo, f *fieldInfo) bool {
 // the fields of infos. It cannot if one of them has its name in the same case,
 // or in any case at another embedding depth, or if f or the field that takes its
 // name in any case is an embedded struct.
-func containsSpelling(infos []*structInfo, f *fieldInfo) bool {
+func containsSpelling(infos []*structMeta, f *fieldInfo) bool {
 	if f.promotes() {
 		return true
 	}
@@ -1771,12 +1792,20 @@ type fieldInfo struct {
 	// no pointer and has no unmarshaler or custom converter. Decode sets no
 	// unexported field, and never asks an unexported field's kind.
 	fastKind reflect.Kind
-	// offset is the field's place in its struct. Decode uses it to set a field
-	// with a fastKind in place, when the field is one of the struct's own and
-	// not promoted from an embedded struct.
+	// pointee is the like for a field that points to such a scalar, and holds its
+	// kind. elems is the like for a slice of them, or of pointers to them, and holds
+	// the kind of the elements. For a pointer to such a slice, pointee is Slice.
+	pointee, elems reflect.Kind
+	// offset is where the field lies in the struct whose structMeta holds this
+	// fieldInfo, if placed is set. It is not for a field promoted through an
+	// embedded pointer.
 	offset uintptr
+	placed bool
+	// passable is set if the fields of a struct that this one holds can be set
+	// through it. They can for any but a named field that is unexported.
+	passable bool
 	// index is the field index chain relative to the struct type whose
-	// structInfo holds this fieldInfo. Promoted fields carry the full chain
+	// structMeta holds this fieldInfo. Promoted fields carry the full chain
 	// through the embedded structs, and a copy is made per promotion level.
 	index []int
 	// name is the field name in the struct.
@@ -1833,11 +1862,22 @@ type fieldInfo struct {
 	// pointers to allocate, and whether the slice holds its elements by value
 	// or by pointer (see defaultElement).
 	elemDefaults uint8
+	// way tells setDirect whether setCustom sets the field.
+	way uint8
+	// ptr is a nil pointer to the field's type, or to the one it points to, if
+	// setCustom sets the field (see valueAt).
+	ptr any
+	// text is a nil pointer to the type that unmarshals itself: the field's, the
+	// one it points to, or that of its elements (see textAt).
+	text encoding.TextUnmarshaler
 	// isAnonymous indicates whether the field is embedded in the struct and
 	// expanded as such. An embedded pointer leading back to the struct is a
 	// named field instead (see leadsBack).
-	isAnonymous  bool
-	isRequired   bool
+	isAnonymous bool
+	isRequired  bool
+	// group is one more than the place of the field in the requiredGroups of the
+	// struct, or 0 if it has none there.
+	group        int32
 	defaultValue string
 	// def is the default option resolved at build time (see resolveDefault). It
 	// is nil for the fields that have none.
@@ -1863,6 +1903,8 @@ type defaultsPlan struct {
 	// the caller filled. For that they must be of one type, and at least one of
 	// them reached through a pointer.
 	aliases bool
+	// placed is the walk by offsets, for a destination without pointers in it.
+	placed placedDefaults
 }
 
 // planStruct is a struct that a defaults plan reaches without a pointer step.
@@ -1888,6 +1930,12 @@ const (
 	elemDefaultsByPointer        // pointer elements to default as they are allocated
 )
 
+// The values of fieldInfo.way. It is 0 for a field that setCustom does not deal with.
+const (
+	wayCustom = 1 + iota // a converter fills the field, or an UnmarshalText
+	wayText              // the UnmarshalText of a pointer to it does
+)
+
 // fieldDefault is what setDefaults assigns for a field's default option. val is
 // for a scalar field, converted to the field type, or a pointer field,
 // converted to the pointee type. slice is a template that a slice field's
@@ -1897,6 +1945,7 @@ const (
 type fieldDefault struct {
 	val   reflect.Value
 	slice reflect.Value
+	value fieldValue // val or slice, for placedDefaults
 	err   error
 	// unsupported is set for a field of a kind that takes no default.
 	unsupported bool
@@ -1906,9 +1955,24 @@ type pathPart struct {
 	field *fieldInfo
 	hops  []pathHop // path to the field: walks structs using field indices.
 	index int       // struct index in slices of structs.
+	// offset is where the field lies in the struct the part starts in, if placed
+	// is set (see place).
+	offset uint32
+	// keyStart is where the key of the map entry begins in the path, for a
+	// terminal part through a map field. Such a part is never cached, so the
+	// offset always refers to the path being decoded. Zero marks a shared
+	// mapRoot part, whose key follows the first '.'.
+	keyStart int32
 	// soleIndex is the single struct field index that hops walks, or -1 (see
 	// soleHopIndex).
-	soleIndex int
+	soleIndex int32
+	way       uint8 // the field's, if placed is set
+	placed    bool
+	// kind is the field's fastKind if placed is set. The decoder then sets the
+	// field at its offset. It is Invalid for any other field. pointee and elems
+	// are the field's in the same way. Only one of the three is valid, or both of
+	// these for a pointer to a slice.
+	kind, pointee, elems uint8
 	// elem marks a terminal part whose path ended at a slice index ("a.0"). The
 	// decoder's value is then an element of the slice field and not the field
 	// itself.
@@ -1916,32 +1980,57 @@ type pathPart struct {
 	// checks tells markElements whether the element a part names holds required
 	// checks, or whether one below it can (see elementChecksAt).
 	checks uint8
-	// keyStart is where the key of the map entry begins in the path, for a
-	// terminal part through a map field. Such a part is never cached, so the
-	// offset always refers to the path being decoded. An int32 fits in elem's
-	// padding and leaves every other part the size it was. Zero marks a shared
-	// mapRoot part, whose key follows the first '.'.
-	keyStart int32
+	// required is set on the first part of a path that can settle a required group of
+	// the struct (see structMeta.requires and structMeta.providedBelow). A direct path
+	// has its hits instead.
+	required bool
+}
+
+// settable reports whether setDirect sets the field of the part, which has no
+// index.
+func (p *pathPart) settable() bool {
+	return p.kind|p.pointee|p.elems != uint8(reflect.Invalid) || p.way >= wayCustom && p.field.mapValue == nil
+}
+
+// runsCode reports whether setDirect runs the code of a converter, or of an
+// UnmarshalText, to set the field of the part.
+func (p *pathPart) runsCode() bool {
+	return p.way >= wayCustom
+}
+
+// over returns the part with the hops that lead to its field.
+func (p pathPart) over(hops []pathHop) pathPart {
+	p.hops, p.soleIndex = hops, soleHopIndex(hops)
+	return p
 }
 
 // soleHopIndex returns the single struct field index hops walks. It returns -1
 // when the walk needs decode's general loop, which is for several hops, a
 // promoted field's index chain, or embedded pointers to allocate on the way.
-func soleHopIndex(hops []pathHop) int {
-	if len(hops) != 1 || len(hops[0].ensure) != 0 || len(hops[0].index) != 1 {
+func soleHopIndex(hops []pathHop) int32 {
+	if len(hops) != 1 || hops[0].ensure != nil || len(hops[0].index) != 1 {
 		return -1
 	}
-	return hops[0].index[0]
+	return int32(hops[0].index[0]) //nolint:gosec // G115 - a type has fewer fields
 }
 
 // pathHop describes one named-field lookup along a path. index is the field
 // index chain relative to the struct at this level, with more than one element
 // when the field is promoted from embedded structs. ensure lists the anonymous
 // pointer fields of that struct that must be allocated before the walk so that
-// promoted fields stay reachable.
+// promoted fields stay reachable. It is nil if there are none.
 type pathHop struct {
 	index  []int
-	ensure []int
+	ensure *[]int
+}
+
+// hopTo returns the hop to f, a field of the struct.
+func (info *structMeta) hopTo(f *fieldInfo) pathHop {
+	hop := pathHop{index: f.index}
+	if len(info.anonymousPtrFields) > 0 {
+		hop.ensure = &info.anonymousPtrFields
+	}
+	return hop
 }
 
 // ----------------------------------------------------------------------------
@@ -2002,79 +2091,4 @@ func (o tagOptions) getDefaultOptionValue() string {
 		}
 	}
 	return ""
-}
-
-// foldIndex is a read-only open-addressing index from lowercase keys to their
-// parsed paths, probed ASCII case-insensitively. A key's slot comes from a hash
-// of its case-folded bytes and is confirmed with utils.EqualFold. A mixed-case
-// key, such as a header name, costs one probe, where a map needs one for the
-// key as given and another for it folded. A key that names no field is turned
-// away just as fast.
-type foldIndex struct {
-	// slots is a power of two long and at most half full, so every probe
-	// reaches a free slot.
-	slots []foldSlot
-	mask  uint64
-	len   int
-	// lens has bit lenBit(len(key)) set for each key held.
-	lens uint64
-}
-
-// lenBit returns the bit of foldIndex.lens for keys of length n. Lengths 64
-// apart share a bit, which only lets a key through to the probe that settles
-// it.
-func lenBit(n int) uint64 {
-	return 1 << (uint(n) & 63)
-}
-
-// unknownLengths returns the lengths no key of the index has, as the bits
-// lenBit gives them, or none for an empty index. The index holds the direct
-// paths, which name every field that a key without a dot can name. Such a key
-// of one of these lengths therefore names no field. parsePathInfo would find
-// the same, but this way the decoder does not have to hash the key.
-func (x *foldIndex) unknownLengths() uint64 {
-	if x.len == 0 {
-		return 0
-	}
-	return ^x.lens
-}
-
-type foldSlot struct {
-	key   string // "" marks a free slot, since no path is empty
-	parts []pathPart
-}
-
-// newFoldIndex indexes paths, whose keys must be non-empty and differ in more
-// than case.
-func newFoldIndex(paths map[string][]pathPart) foldIndex {
-	if len(paths) == 0 {
-		return foldIndex{}
-	}
-	size := 8
-	for size < 2*len(paths) {
-		size *= 2
-	}
-	x := foldIndex{slots: make([]foldSlot, size), mask: uint64(size - 1), len: len(paths)}
-	for key, parts := range paths {
-		i := utils.HashFold(key) & x.mask
-		for x.slots[i].key != "" {
-			i = (i + 1) & x.mask
-		}
-		x.slots[i] = foldSlot{key: key, parts: parts}
-		x.lens |= lenBit(len(key))
-	}
-	return x
-}
-
-// lookup returns the parts of the key that equals k ASCII case-insensitively.
-func (x *foldIndex) lookup(k string) ([]pathPart, bool) {
-	for i := utils.HashFold(k) & x.mask; ; i = (i + 1) & x.mask {
-		s := &x.slots[i]
-		if s.key == "" {
-			return nil, false
-		}
-		if len(s.key) == len(k) && utils.EqualFold(s.key, k) {
-			return s.parts, true
-		}
-	}
 }

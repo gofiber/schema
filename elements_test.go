@@ -133,6 +133,7 @@ func TestRequiredInSliceElementsMatchesDestination(t *testing.T) {
 		pairs   string
 		file    string
 		exact   bool
+		zero    bool     // ZeroEmpty
 		missing []string // in an element and in the destination, where "parts.1.name" is an element's too
 	}{
 		{name: "provided", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&token=t&case.color=c", file: "manual"},
@@ -144,6 +145,10 @@ func TestRequiredInSliceElementsMatchesDestination(t *testing.T) {
 		{name: "slice", pairs: "country=x&box.width=1&tags.k=v&token=t&case.color=c", file: "manual", missing: []string{"parts"}},
 		{name: "element of the slice", pairs: "country=x&box.width=1&parts.0.name=n&parts.1=&tags.k=v&token=t&case.color=c", file: "manual", missing: []string{"parts.1.name"}},
 		{name: "map", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=&token=t&case.color=c", file: "manual", missing: []string{"tags"}},
+		{name: "map after a field", pairs: "country=x&tags.k=v&box.width=1&parts.0.name=n&token=t&case.color=c", file: "manual"},
+		{name: "empty entry after a field", pairs: "country=x&tags.k=&box.width=1&parts.0.name=n&token=t&case.color=c", file: "manual", missing: []string{"tags"}},
+		{name: "empty entry with ZeroEmpty", pairs: "country=x&tags.k=&box.width=1&parts.0.name=n&token=t&case.color=c", file: "manual", zero: true, missing: []string{"tags"}},
+		{name: "one of two entries with ZeroEmpty", pairs: "country=x&tags.k=v&tags.l=&box.width=1&parts.0.name=n&token=t&case.color=c", file: "manual", zero: true},
 		{name: "file", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&token=t&case.color=c&manual=text", missing: []string{"manual"}},
 		{name: "exact names", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&token=t&case.color=c", file: "manual", exact: true},
 		{name: "exact names refuse other spellings", pairs: "country=x&box.width=1&parts.0.name=n&tags.k=v&TOKEN=t&case.color=c", file: "manual", exact: true, missing: []string{"token"}},
@@ -154,6 +159,7 @@ func TestRequiredInSliceElementsMatchesDestination(t *testing.T) {
 
 			d := NewDecoder()
 			d.ExactNames(tc.exact)
+			d.ZeroEmpty(tc.zero)
 			d.IgnoreUnknownKeys(tc.exact) // the spellings ExactNames refuses are unknown keys
 			keys, values := splitPairs(tc.pairs)
 			files := map[string][]*multipart.FileHeader{}
@@ -673,7 +679,7 @@ func TestRequiredInSliceElementsIdentity(t *testing.T) {
 		Hidden []row  `schema:"-"`
 	}
 	id := func(field, index int) string {
-		return string(appendElementID(nil, &pathPart{hops: []pathHop{{index: []int{field}}}, index: index}))
+		return string(appendElementID(nil, []pathHop{{index: []int{field}}}, index))
 	}
 	v := reflect.ValueOf(&form{Rows: make([]row, 2), Hidden: make([]row, 1)}).Elem()
 	for _, tc := range []struct {
