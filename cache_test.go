@@ -234,9 +234,9 @@ func TestDirectMapCoversEveryBareAlias(t *testing.T) {
 				continue // the shortcut only claims anything about dotless keys
 			}
 			_, err := d.cache.parsePath(key, typ)
-			_, inDirect := info.direct[utilstrings.ToLower(key)]
+			inDirect := info.directIndex.lookup(info.direct, key) >= 0
 			if (err == nil) != inDirect {
-				t.Fatalf("%s: parsePath(%q) err=%v but direct map entry=%v", typ, key, err, inDirect)
+				t.Fatalf("%s: parsePath(%q) err=%v but direct path=%v", typ, key, err, inDirect)
 			}
 		}
 	}
@@ -438,11 +438,16 @@ func TestPathCacheSpill(t *testing.T) {
 // first segment, so it must not first reserve in proportion to its length.
 func TestParserReservationDoesNotScaleWithSeparators(t *testing.T) {
 	c := newCache()
-	typ := reflect.TypeOf(struct{ A string }{})
+	// The key starts with the name of a slice of structs, because a key that starts
+	// like no name that leads on is turned away without the parser.
+	typ := reflect.TypeOf(struct {
+		A string
+		B []struct{ C string }
+	}{})
 
 	const iters = 100
 	allocated := func(dots int) uint64 {
-		key := "a" + strings.Repeat(".", dots)
+		key := "b" + strings.Repeat(".", dots)
 		if _, err := c.parsePath(key, typ); err == nil {
 			t.Fatalf("parsePath(%d separators) succeeded, want rejection", dots)
 		}
@@ -458,7 +463,7 @@ func TestParserReservationDoesNotScaleWithSeparators(t *testing.T) {
 
 	short := allocated(maxPathReserve)
 	long := allocated(maxPathReserve * 512)
-	if long > short*4 {
+	if short == 0 || long > short*4 {
 		t.Fatalf("%d separators allocate %d bytes over %d rejections against %d for %d separators: the reservation follows the key length",
 			maxPathReserve*512, long, iters, short, maxPathReserve)
 	}
@@ -686,8 +691,8 @@ func TestTypeSlotsSpreadStrides(t *testing.T) {
 	}
 }
 
-// A reconfiguration empties the slots, and an entry left from an older
-// configuration gives its slot up to the current one.
+// A reconfiguration empties the cache and its slots, and an entry left from an
+// older configuration gives its slot up to the current one.
 func TestTypeCacheSlotsReset(t *testing.T) {
 	t.Parallel()
 
@@ -698,6 +703,9 @@ func TestTypeCacheSlotsReset(t *testing.T) {
 	c.l.Lock()
 	c.reset()
 	c.l.Unlock()
+	for typ := range c.m.Range {
+		t.Fatalf("%v survived the reset", typ)
+	}
 	for i := range c.slots {
 		if c.slots[i].Load() != nil {
 			t.Fatalf("slot %d survived the reset", i)

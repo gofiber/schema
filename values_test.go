@@ -290,15 +290,15 @@ func TestPairIndexSpreadsCaseVariants(t *testing.T) {
 
 	keys := caseVariants("abcdefghij")
 	n := len(keys)
-	values := make([]string, n)
 	p := pairIndex{
-		keys: keys, values: values,
-		table: make([]int32, indexSize(n)), next: make([]int32, n), last: make([]int32, n),
+		keys:  keys,
+		table: make([]int32, indexSize(n)), next: make([]int32, n),
 	}
-	p.index()
+	slots := make([]int32, n)
+	p.index(nil, nil, slots, n)
 	longest := 0
 	for i, key := range keys {
-		if !p.first(i) || p.find(key) != i || p.findBytes([]byte(key)) != i {
+		if slots[i] != 0 || p.next[i] != 0 {
 			t.Fatalf("%q is not a key of its own", key)
 		}
 		// How far the key sits past the slot its hash names.

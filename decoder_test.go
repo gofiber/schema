@@ -4066,10 +4066,10 @@ func TestRequiredLongLowercaseKeyDoesNotAllocate(t *testing.T) {
 		t.Fatalf("key is %d bytes, must exceed %d for this test", len(long), maxDirectKeyLen)
 	}
 	decoder := NewDecoder()
-	info := decoder.cache.get(reflect.TypeFor[requiredFormStruct]())
+	decoder.IgnoreUnknownKeys(true)
 	allocs := func(key string) float64 {
-		src := map[string][]string{key: {"v"}}
-		return testing.AllocsPerRun(100, func() { _ = decoder.checkRequired(info, src) })
+		dst, src := new(requiredFormStruct), map[string][]string{key: {"v"}}
+		return testing.AllocsPerRun(100, func() { _ = decoder.Decode(dst, src) })
 	}
 	if short, got := allocs("unrelated"), allocs(long); got != short {
 		t.Fatalf("long key: %v allocs, short key: %v", got, short)
@@ -6154,60 +6154,31 @@ func BenchmarkSimpleStructDecode(b *testing.B) {
 	}
 }
 
-func BenchmarkCheckRequiredFields(b *testing.B) {
-	type S struct {
-		A string `schema:"a,required"`
-		B int    `schema:"b,required"`
-		C bool   `schema:"c,required"`
-		D struct {
-			E float64 `schema:"e,required"`
-		} `schema:"d,required"`
-	}
-	s := S{}
-	data := map[string][]string{
-		"a":   {"abc"},
-		"b":   {"123"},
-		"c":   {"true"},
-		"d.e": {"3.14"},
-	}
-	decoder := NewDecoder()
-	v := reflect.ValueOf(s)
-	// v = v.Elem()
-	info := decoder.cache.get(v.Type())
-
-	for b.Loop() {
-		_ = decoder.checkRequired(info, data)
-	}
-}
-
 // referenceCheckRequired is a plain form of the required-field check: a linear
-// scan of the whole source map per group and field path, with keys compared in
-// any case. The bitset and prefix index of the real check must agree with it on
-// every input.
+// scan of the whole source map per group and path to it, with keys compared by
+// name and in any case. The real check goes by the fields that keys resolve to,
+// and must agree with it on every input.
 func referenceCheckRequired(c *cache, info *structInfo, src map[string][]string) map[string]bool {
 	missing := map[string]bool{}
+	paths := requiredPaths(c, info)
 	for _, group := range info.requiredGroups {
 		empty := true
 	scan:
-		for _, f := range group.fields {
+		for _, path := range paths[chainKey(group.index)] {
 			for key, val := range src {
-				for _, path := range f.searchPaths {
-					if strings.EqualFold(key, path) && !isEmpty(f.typ, val) {
-						empty = false
-						break scan
-					}
-				}
-				if len(val) == 0 {
+				if isEmpty(group.field.typ, val) {
 					continue
+				}
+				if strings.EqualFold(key, path) {
+					empty = false
+					break scan
 				}
 				if _, err := c.parsePathInfo(key, info); err != nil {
 					continue
 				}
-				for _, pathDot := range f.searchPathDots {
-					if len(key) >= len(pathDot) && strings.EqualFold(key[:len(pathDot)], pathDot) && !isEmpty(f.typ, val) {
-						empty = false
-						break scan
-					}
+				if len(key) > len(path) && strings.EqualFold(key[:len(path)+1], path+".") {
+					empty = false
+					break scan
 				}
 			}
 		}
@@ -6216,6 +6187,46 @@ func referenceCheckRequired(c *cache, info *structInfo, src map[string][]string)
 		}
 	}
 	return missing
+}
+
+// requiredPaths returns the paths by which names lead to each required field of
+// the struct info describes, by the field's index chain. A field is reached by
+// its own name and, if it is promoted, through the embedded struct's too.
+func requiredPaths(c *cache, info *structInfo) map[string][]string {
+	paths := map[string][]string{}
+	for _, f := range info.fields {
+		if info.get(f.alias) != f {
+			continue // another field has the name
+		}
+		chain := chainKey(f.index)
+		if ft := indirectType(f.typ); ft.Kind() == reflect.Struct && (ft == f.typ || f.isAnonymous) && !f.whole {
+			for rest, below := range requiredPaths(c, c.get(ft)) {
+				for _, path := range below {
+					paths[chain+rest] = append(paths[chain+rest], f.alias+"."+path)
+				}
+			}
+		}
+		if f.isRequired {
+			paths[chain] = append(paths[chain], f.alias)
+		}
+	}
+	return paths
+}
+
+// chainKey returns a field index chain as a map key.
+func chainKey(index []int) string {
+	var key strings.Builder
+	for _, i := range index {
+		key.WriteString(strconv.Itoa(i) + ",")
+	}
+	return key.String()
+}
+
+// isEmpty reports whether value is empty for a field of type t. A scalar
+// decodes the last value, so that one is judged, and any other type takes an
+// empty string for a value.
+func isEmpty(t reflect.Type, value []string) bool {
+	return len(value) == 0 || getBuiltinConverter(t.Kind()) != nil && value[len(value)-1] == ""
 }
 
 func TestCheckRequiredMatchesReference(t *testing.T) {
@@ -6261,6 +6272,7 @@ func TestCheckRequiredMatchesReference(t *testing.T) {
 	values := [][]string{nil, {}, {""}, {"v"}, {"", "v"}, {"v", ""}}
 
 	d := NewDecoder()
+	d.IgnoreUnknownKeys(true)
 	r := rand.New(rand.NewPCG(11, 13))
 	for _, typ := range types {
 		info := d.cache.get(typ)
@@ -6276,8 +6288,11 @@ func TestCheckRequiredMatchesReference(t *testing.T) {
 			}
 			want := referenceCheckRequired(d.cache, info, src)
 			got := map[string]bool{}
-			for key := range d.checkRequired(info, src) {
-				got[key] = true
+			errs, _ := errors.AsType[MultiError](d.Decode(reflect.New(typ).Interface(), src))
+			for key, err := range errs {
+				if _, ok := errors.AsType[EmptyFieldError](err); ok { // there are others, as for a struct that a key names
+					got[key] = true
+				}
 			}
 			if len(got) != len(want) {
 				t.Fatalf("%s with %v: got missing %v, want %v", typ, src, got, want)
@@ -6322,35 +6337,6 @@ func wideRequiredSrc() map[string][]string {
 		src["filter"+strconv.Itoa(i)] = []string{"v" + strconv.Itoa(i)}
 	}
 	return src
-}
-
-func BenchmarkCheckRequiredFieldsWideSrc(b *testing.B) {
-	src := wideRequiredSrc()
-	decoder := NewDecoder()
-	info := decoder.cache.get(reflect.TypeFor[requiredFormStruct]())
-	b.ReportAllocs()
-	for b.Loop() {
-		if errs := decoder.checkRequired(info, src); errs != nil {
-			b.Fatal(errs)
-		}
-	}
-}
-
-// The same shape with a required key missing, so nothing short-circuits and
-// every group has to be resolved.
-func BenchmarkCheckRequiredFieldsWideSrcMissing(b *testing.B) {
-	src := wideRequiredSrc()
-	delete(src, "address.street")
-	delete(src, "address.city")
-	delete(src, "address.zip")
-	decoder := NewDecoder()
-	info := decoder.cache.get(reflect.TypeFor[requiredFormStruct]())
-	b.ReportAllocs()
-	for b.Loop() {
-		if errs := decoder.checkRequired(info, src); errs == nil {
-			b.Fatal("expected missing required fields")
-		}
-	}
 }
 
 func BenchmarkDecodeRequiredForm(b *testing.B) {
@@ -6478,20 +6464,6 @@ func TestSliceGrowthWithExtremeMaxSize(t *testing.T) {
 	}
 	if len(got.Items) != len(keys) || cap(got.Items) == len(got.Items) || cap(got.Items) != cap(want.Items) {
 		t.Fatalf("len %d, cap %d: want the room reserved one below math.MaxInt, cap %d", len(got.Items), cap(got.Items), cap(want.Items))
-	}
-}
-
-// checkRequired is also called for struct types that require nothing.
-func TestCheckRequiredWithoutRequiredFields(t *testing.T) {
-	t.Parallel()
-
-	type S struct {
-		A string `schema:"a"`
-	}
-	d := NewDecoder()
-	info := d.cache.get(reflect.TypeFor[S]())
-	if errs := d.checkRequired(info, map[string][]string{"a": {"x"}}); errs != nil {
-		t.Fatalf("expected no errors, got %v", errs)
 	}
 }
 
@@ -8511,7 +8483,7 @@ func BenchmarkUnmarshalerSliceDecode(b *testing.B) {
 	}
 }
 
-// The same values into pointer elements, which go through decodeBoxedSlice.
+// The same values into pointer elements.
 func BenchmarkUnmarshalerPointerSliceDecode(b *testing.B) {
 	type S struct {
 		Flags []*rudeBool `schema:"flags"`
@@ -8549,6 +8521,41 @@ func BenchmarkUnknownKeysDecode(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// BenchmarkIgnoredKeysDecode decodes the map of a request's headers, of which a
+// few name fields, into structs with and without a slice of structs.
+func BenchmarkIgnoredKeysDecode(b *testing.B) {
+	type flat struct {
+		UserAgent string `schema:"User-Agent"`
+		RequestID string `schema:"X-Request-Id"`
+	}
+	type nested struct {
+		UserAgent string `schema:"User-Agent"`
+		RequestID string `schema:"X-Request-Id"`
+		Lines     []flat `schema:"lines"`
+	}
+	data := make(map[string][]string)
+	for _, key := range []string{
+		"Host", "User-Agent", "Accept", "Accept-Encoding", "Accept-Language", "Connection", "Cache-Control",
+		"Cookie", "Referer", "X-Request-Id", "X-Forwarded-For", "X-Forwarded-Proto", "X-Real-Ip",
+	} {
+		data[key] = []string{"value"}
+	}
+	run := func(name string, fresh func() any) {
+		b.Run(name, func(b *testing.B) {
+			decoder := NewDecoder()
+			decoder.IgnoreUnknownKeys(true)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := decoder.Decode(fresh(), data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	run("flat", func() any { return &flat{} })
+	run("nested", func() any { return &nested{} })
 }
 
 func BenchmarkMapFieldManyEntriesDecode(b *testing.B) {
@@ -8620,9 +8627,9 @@ func BenchmarkCommaListNamedDecode(b *testing.B) {
 	}
 }
 
-// Slices whose elements round-trip through a reflect.Value: pointers, and a
-// type with a converter. ptrs and convs include a comma list, while strings are
-// never split.
+// Slices whose elements round-trip through a reflect.Value: pointers in a comma
+// list, and a type with a converter. strs holds pointers too, but has no comma,
+// so its strings are set in place.
 func BenchmarkBoxedSliceDecode(b *testing.B) {
 	type S struct {
 		Ptrs  []*int        `schema:"ptrs"`
@@ -10266,6 +10273,7 @@ func TestDecodeNamesThatDifferOnlyInCase(t *testing.T) {
 		{"in.x=a&in.X=b&IN.x=c&IN.X=d", S{In: point{"a", "b"}, IN: &point{"c", "d"}}},
 		{"In.X=b", S{In: point{Up: "b"}}},
 		{"items.0.x=a&items.0.X=b&ITEMS.1.X=c", S{Items: []point{{"a", "b"}, {Up: "c"}}}},
+		{"items.0.x=a&items.0.X=b&items.1.X=c&items.1.x=d&items.2.X=e", S{Items: []point{{"a", "b"}, {"d", "c"}, {Up: "e"}}}},
 		{"meta.k=a&META.k=b&Meta.l=c", S{Meta: map[string]string{"k": "a", "l": "c"}, META: map[string]string{"k": "b"}}},
 		{"id=a&Id=b", S{Own: "b"}},
 		{"ID=a", S{Own: "a"}}, // a field of the struct shadows a promoted one in any case
