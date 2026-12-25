@@ -19,7 +19,6 @@ import (
 	"unsafe"
 
 	utils "github.com/gofiber/utils/v2"
-	utilstrings "github.com/gofiber/utils/v2/strings"
 )
 
 const (
@@ -182,7 +181,27 @@ func (d *Decoder) Decode(dst any, src map[string][]string, files ...map[string][
 		src = merged
 	}
 
-	return d.decodeSource(dst, src, nil, multipartFiles)
+	info, meta, base, err := d.destination(dst)
+	if info == nil {
+		return err
+	}
+	if meta.allSettable && len(multipartFiles) == 0 {
+		var p pairs // none, but for what the keys of src came to
+		var errs MultiError
+		if meta.custom {
+			errs, _, err = d.decodeGuarded(meta, base, &p, src)
+			if err != nil {
+				return err
+			}
+		} else {
+			errs = d.decodeDirectMap(meta, base, src, &p.tally)
+		}
+		if errs == nil && p.complete(meta, base) {
+			return nil
+		}
+		return d.decodeSource(dst, info, base, nil, &p, nil, errs)
+	}
+	return d.decodeSource(dst, info, base, src, nil, multipartFiles, nil)
 }
 
 // DecodeValues decodes key/value pairs to a struct, as Decode decodes the map
@@ -208,61 +227,382 @@ func (d *Decoder) DecodeValues(dst any, keys, values []string, files ...map[stri
 	if len(keys) != len(values) {
 		return errValuesLength
 	}
-	var fileMap map[string][]*multipart.FileHeader
 	if len(files) > 0 && len(files[0]) > 0 {
-		fileMap = files[0]
 		// Declared here, so that a call without files does not zero them.
 		var keyBuf, valueBuf [maxInlineFilePairs]string
-		keys, values = withFileKeys(fileMap, keys, values, keyBuf[:0], valueBuf[:0])
+		keys, values = withFileKeys(files[0], keys, values, keyBuf[:0], valueBuf[:0])
+		return d.decodePairs(dst, keys, values, files[0])
 	}
-	// The index is set up field by field where it lies. Go puts a literal for
-	// a variable whose address is taken, or a call's result, together
-	// elsewhere and copies it over, and the copy reads back in wide loads the
-	// words just stored in narrow ones, which stalls each load.
-	var p pairIndex
-	var pooled *[4 * maxPooledPairs]int32
-	p.keys, p.values, p.files = keys, values, len(fileMap)
-	if n := len(keys); n <= maxScanPairs {
-		var next, last [maxScanPairs]int32
-		p.next, p.last = next[:n], last[:n]
-	} else if n <= maxInlinePairs {
-		var table [2 * maxInlinePairs]int32
-		var next, last [maxInlinePairs]int32
-		p.table, p.next, p.last = table[:indexSize(n)], next[:n], last[:n]
-	} else {
-		// One array holds all three, a pooled one for up to maxPooledPairs:
-		// the request chooses how many pairs there are.
-		size := indexSize(n)
-		var index []int32
-		if n <= maxPooledPairs {
-			pooled = acquireIndex()
-			index = pooled[:size+2*n]
-			clear(index)
-		} else {
-			index = make([]int32, size+2*n)
-		}
-		p.table, p.next, p.last = index[:size:size], index[size:size+n:size+n], index[size+n:]
-	}
-	p.index()
-	err := d.decodeSource(dst, nil, &p, fileMap)
-	if pooled != nil {
-		// decodeSource recovers from a panic itself, so it always gets here.
-		indexPool.Put(pooled)
-	}
-	return err
+	return d.decodePairs(dst, keys, values, nil)
 }
 
-// maxPooledPairs is the most pairs DecodeValues indexes in an array of
-// indexPool. For more it allocates one.
+// decodePairs is DecodeValues for the pairs with the keys of the files among
+// them, see withFileKeys.
+func (d *Decoder) decodePairs(dst any, keys, values []string, files map[string][]*multipart.FileHeader) error {
+	info, meta, base, err := d.destination(dst)
+	if info == nil {
+		return err
+	}
+	// Set up field by field where it lies. Go puts a literal for a variable
+	// whose address is taken together elsewhere and copies it over, and the copy
+	// reads back in wide loads the words just stored in narrow ones, which
+	// stalls each load.
+	var p pairs
+	p.keys, p.values, p.files = keys, values, len(files)
+	switch n := len(keys); {
+	case n <= maxScanPairs:
+		var slots [maxScanPairs]int32
+		p.slots = slots[:n]
+		return d.decodeResolved(dst, info, meta, base, &p, files)
+	case n <= maxInlinePairs:
+		var slots [maxInlinePairs]int32
+		p.slots = slots[:n]
+		return d.decodeResolved(dst, info, meta, base, &p, files)
+	case n <= maxPooledPairs:
+		pooled := acquireIndex()
+		p.slots = pooled[:n]
+		err := d.decodeResolved(dst, info, meta, base, &p, files)
+		// What can panic is recovered from below, so it always gets here.
+		indexPool.Put(pooled)
+		return err
+	default:
+		p.slots = make([]int32, n)
+		return d.decodeResolved(dst, info, meta, base, &p, files)
+	}
+}
+
+// pairs is what decodeSource knows of the pairs DecodeValues was given.
+type pairs struct {
+	keys, values []string
+	// slots holds what each key names, see cache.resolve.
+	slots []int32
+	// files is how many pairs, from the first, are the keys of multipart files.
+	// Their values are those valuesOfFileKey gives; see withFileKeys.
+	files int
+	// done is how many pairs, from the first, are decoded, for decodeDirect to go on
+	// from, and tally what they came to.
+	done int
+	tally
+	// apart is set if the pairs of a key may not all be next to each other. Of
+	// the slots, only the first resolved are filled in then.
+	apart    bool
+	resolved int
+	// next links the pairs with the same key, see pairIndex, for gather to collect
+	// the values of those that lie apart in buf.
+	next []int32
+	buf  []string
+}
+
+// decodeResolved decodes pairs into the struct at base, which dst points to and
+// info, with its meta, describes. It finds what every key names before it
+// decodes any, because only then is it known whether the pairs have to be
+// grouped by key.
+func (d *Decoder) decodeResolved(dst any, info *structInfo, meta *structMeta, base unsafe.Pointer, p *pairs, files map[string][]*multipart.FileHeader) error {
+	p.resolved, p.apart = d.cache.resolve(meta, p.keys, p.slots)
+	var errs MultiError
+	if meta.plain && !p.apart && p.files == 0 && (len(p.slots) == 0 || p.slots[0] > keyParsed) {
+		var all bool
+		if meta.custom {
+			var err error
+			errs, all, err = d.decodeGuarded(meta, base, p, nil)
+			if err != nil {
+				return err
+			}
+		} else {
+			errs, all = d.decodeDirect(meta, base, p, nil)
+		}
+		if all && errs == nil && p.complete(meta, base) {
+			return nil
+		}
+	}
+	return d.decodeSource(dst, info, base, nil, p, files, errs)
+}
+
+// decodeGuarded is decodeDirectMap for src if that is not nil, and decodeDirect
+// otherwise, for a struct with custom set. err is what the code of a converter or
+// an UnmarshalText panicked with.
+func (d *Decoder) decodeGuarded(info *structMeta, base unsafe.Pointer, p *pairs, src map[string][]string) (errs MultiError, all bool, err error) {
+	defer recoverError(&err)
+	if src != nil {
+		return d.decodeDirectMap(info, base, src, &p.tally), true, nil
+	}
+	errs, all = d.decodeDirect(info, base, p, nil)
+	return errs, all, nil
+}
+
+// tally is what the keys of a call came to that decodeDirect or decodeDirectMap
+// decoded, but for the errors. It stands in for all the state that decodeSource
+// keeps.
+type tally struct {
+	// provided has bit g set if the required group g is provided.
+	provided uint64
+	// named has the bits of the fields with a default option that keys named, see
+	// directPath.names. Those that a key left zero stay so.
+	named uint64
+	// used is what was allocated, as growTracker counts it.
+	used int
+}
+
+// complete reports whether nothing is left to do once every key is decoded
+// without an error. If so, it has set the defaults of the struct at base.
+func (t *tally) complete(info *structMeta, base unsafe.Pointer) bool {
+	return t.provided == info.allRequired &&
+		(!info.needsDefaultsWalk || info.defaults.placed.set(base, nil, t.named))
+}
+
+// decodeDirect decodes pairs, from p.done on, for as long as each names a field
+// whose path is settable, or none. Unless info has custom set, such pairs run no
+// code but the decoder's own, and cannot panic. It returns errs with the errors it
+// met added, and whether those were all the pairs. If not, decodeInOrder goes on
+// from there.
+func (d *Decoder) decodeDirect(info *structMeta, base unsafe.Pointer, p *pairs, errs MultiError) (_ MultiError, all bool) {
+	paths, slots, values := info.direct, p.slots, p.values
+	i := p.done
+	for i < len(slots) {
+		slot := slots[i]
+		if slot < 0 {
+			if slot <= keyParsed {
+				break
+			}
+			if slot == keyUnknown && !d.ignoreUnknownKeys && (i == 0 || p.keys[i] != p.keys[i-1]) {
+				errs = appendUnknown(errs, p.keys[i])
+			}
+			i++
+			continue
+		}
+		next := i + 1
+		for next < len(slots) && slots[next] == keyAgain {
+			next++
+		}
+		path := &paths[slot]
+		if path.part.setScalar(base, values[next-1]) { // a scalar takes the last value
+			p.provided |= path.provides
+		} else {
+			if !path.settable {
+				break
+			}
+			err := d.setDirect(&path.part, base, p.keys[i], values[i:next:next], &p.used)
+			errs = appendError(errs, p.keys[i], err)
+			path.settle(&p.provided, values[i:next], d.zeroEmpty)
+		}
+		p.named |= path.names
+		i = next
+	}
+	p.done = i
+	return errs, i == len(slots)
+}
+
+// decodeDirectMap is decodeDirect for the map Decode was given, for a struct
+// with allSettable set. It decodes every key.
+func (d *Decoder) decodeDirectMap(info *structMeta, base unsafe.Pointer, src map[string][]string, t *tally) (errs MultiError) {
+	lens := info.directIndex.lens
+	for key, values := range src {
+		slot := int32(-1)
+		if lens&lenBit(len(key)) != 0 { // as in resolve
+			slot = info.directIndex.lookup(info.direct, key)
+		}
+		if slot < 0 || info.exact && d.cache.refuses(info, key, slot) {
+			if !d.ignoreUnknownKeys {
+				errs = appendUnknown(errs, key)
+			}
+			continue
+		}
+		path := &info.direct[slot]
+		if path.part.setScalar(base, lastOf(values)) {
+			t.provided |= path.provides
+		} else {
+			var err error
+			if path.settable {
+				err = d.setDirect(&path.part, base, key, values, &t.used)
+			} else {
+				// The key of a struct, or of a pointer to one, which takes no value.
+				grow := growTracker{used: t.used}
+				err = d.decode(reflect.NewAt(info.typ, base).Elem(), key, path.parts(), values, nil, &grow, false)
+				t.used = grow.used
+			}
+			errs = appendError(errs, key, err)
+			path.settle(&t.provided, values, d.zeroEmpty)
+		}
+		t.named |= path.names
+	}
+	return errs
+}
+
+// settle settles in provided, which has a bit for each required group, those
+// that a key of the path settles by its values.
+func (p *directPath) settle(provided *uint64, values []string, zeroEmpty bool) {
+	for _, h := range p.hits {
+		h.settle(provided, 1<<(h.group&63), values, zeroEmpty)
+	}
+}
+
+// setScalar sets the field that p leads to in the struct at base to val, if it is a
+// scalar at a known offset, and val is not empty and one for it. It is written as the
+// compiler inlines it.
+func (p *pathPart) setScalar(base unsafe.Pointer, val string) bool {
+	return val != "" && p.kind != uint8(reflect.Invalid) && setScalar(unsafe.Add(base, p.offset), reflect.Kind(p.kind), val)
+}
+
+// lastOf returns the last of values, which is what a scalar takes, or "" if there
+// is none.
+func lastOf(values []string) string {
+	if n := len(values); n > 0 {
+		return values[n-1]
+	}
+	return ""
+}
+
+// setDirect sets the field that part leads to in the struct at base to the
+// values of key, as decode does, once part.setScalar did not set it to the last of
+// them. The part has to be settable. used is what the call has allocated, as
+// growTracker counts it.
+func (d *Decoder) setDirect(part *pathPart, base unsafe.Pointer, key string, values []string, used *int) error {
+	at, kind := unsafe.Add(base, part.offset), reflect.Kind(part.kind)
+	if part.way >= wayCustom {
+		return d.setCustom(at, part, key, values, used)
+	}
+	if elems := reflect.Kind(part.elems); elems != reflect.Invalid {
+		t := part.field.typ
+		if part.pointee != uint8(reflect.Invalid) { // to the slice
+			t = t.Elem()
+			ptr := (*unsafe.Pointer)(at)
+			if err := allocate(ptr, t, used); err != nil {
+				return err
+			}
+			at = *ptr
+		}
+		return d.setSlice(at, t, elems, key, values, used)
+	}
+	if kind == reflect.Invalid {
+		// A nil pointer gets a scalar to point to whatever the value is.
+		kind = reflect.Kind(part.pointee)
+		field := (*unsafe.Pointer)(at)
+		if *field == nil {
+			if err := charge(used, 1, builtinKindSize[kind]); err != nil {
+				return err
+			}
+			*field = newScalar(kind)
+		}
+		at = *field
+	}
+	val := lastOf(values)
+	switch {
+	case val == "":
+		if d.zeroEmpty {
+			setZero(at, kind)
+		}
+	case part.kind != uint8(reflect.Invalid), !setScalar(at, kind, val): // the first has been tried
+		return ConversionError{Key: key, Type: indirectType(part.field.typ), Index: -1}
+	}
+	return nil
+}
+
+// allocate makes ptr, if it is nil, point to a new value of type t, which counts in
+// used.
+func allocate(ptr *unsafe.Pointer, t reflect.Type, used *int) error {
+	if *ptr != nil {
+		return nil
+	}
+	return pointToNew(ptr, t, used)
+}
+
+// pointToNew is allocate for a nil pointer. Apart from it, allocate can be inlined.
+func pointToNew(ptr *unsafe.Pointer, t reflect.Type, used *int) error {
+	if err := charge(used, 1, t.Size()); err != nil {
+		return err
+	}
+	*ptr = reflect.New(t).UnsafePointer()
+	return nil
+}
+
+// setCustom is setDirect for a field that a converter or an UnmarshalText fills,
+// which lies at at.
+func (d *Decoder) setCustom(at unsafe.Pointer, part *pathPart, key string, values []string, used *int) error {
+	t := part.field.typ
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+		ptr := (*unsafe.Pointer)(at)
+		if err := allocate(ptr, t, used); err != nil {
+			return err
+		}
+		at = *ptr
+	}
+	if part.way != wayText || !isZeroAt(at, t.Size()) {
+		return d.decodeValue(part.field.valueAt(at), key, part, values, used)
+	}
+	// In place, as decodeValue does for a zero value.
+	if err := part.field.unmarshalText(at, lastOf(values)); err != nil {
+		part.field.valueAt(at).SetZero()
+		return ConversionError{Key: key, Type: t, Index: -1, Err: err}
+	}
+	return nil
+}
+
+// valueAt returns the value at p, of the type that f.ptr points to.
+func (f *fieldInfo) valueAt(p unsafe.Pointer) reflect.Value {
+	return valueAt(f.ptr, p)
+}
+
+// zeroes is what isZeroAt compares with.
+var zeroes [128]byte
+
+// isZeroAt reports whether the size bytes at p are zero, as those of a zero value
+// are. It reports false for more bytes than zeroes has.
+func isZeroAt(p unsafe.Pointer, size uintptr) bool {
+	return size <= uintptr(len(zeroes)) && unsafe.String((*byte)(p), size) == unsafe.String(&zeroes[0], size)
+}
+
+// destination returns the structInfo, with its metadata, and the address of the
+// struct dst points to. The structInfo is nil if there is an error.
+func (d *Decoder) destination(dst any) (*structInfo, *structMeta, unsafe.Pointer, error) {
+	// An interface that holds a pointer is the pointer's type and the pointer, or
+	// getRoot has left out the type.
+	word := (*[2]unsafe.Pointer)(unsafe.Pointer(&dst))
+	if d != nil && d.cache != nil {
+		if r := d.cache.roots.find(uintptr(word[0])); r != nil && word[1] != nil {
+			return r.info, r.meta, word[1], nil
+		}
+	}
+	return d.newDestination(dst)
+}
+
+// newDestination is destination for a type that is not in cache.roots. It
+// builds the metadata if need be. A Decoder that NewDecoder did not make has no
+// cache, which becomes an error here.
+func (d *Decoder) newDestination(dst any) (info *structInfo, meta *structMeta, base unsafe.Pointer, err error) {
+	v := reflect.ValueOf(dst)
+	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
+		return nil, nil, nil, errNotPointerToStruct
+	}
+	defer recoverError(&err)
+	info = d.cache.getRoot(v.Type())
+	return info, info.structMeta, v.UnsafePointer(), nil
+}
+
+// recoverError, when deferred, catches a panic from the decoder and stores it in
+// err as an error. This is needed because the decoder calls reflect and reflect
+// panics, as the code of a converter or a TextUnmarshaler can.
+func recoverError(err *error) {
+	if r := recover(); r != nil {
+		if e, ok := r.(error); ok {
+			*err = e
+		} else {
+			*err = fmt.Errorf("schema: panic while decoding: %v", r)
+		}
+	}
+}
+
+// maxPooledPairs is the most pairs DecodeValues resolves, or groups, in an array
+// of indexPool. For more it allocates one.
 const maxPooledPairs = 256
 
 // indexPool holds arrays that index up to maxPooledPairs pairs. Calls with more
 // than maxInlinePairs pairs use them, and would otherwise allocate one each.
-var indexPool = sync.Pool{New: func() any { return new([4 * maxPooledPairs]int32) }}
+var indexPool = sync.Pool{New: func() any { return new([3 * maxPooledPairs]int32) }}
 
 // acquireIndex returns an array of indexPool.
-func acquireIndex() *[4 * maxPooledPairs]int32 {
-	a, _ := indexPool.Get().(*[4 * maxPooledPairs]int32)
+func acquireIndex() *[3 * maxPooledPairs]int32 {
+	a, _ := indexPool.Get().(*[3 * maxPooledPairs]int32)
 	return a
 }
 
@@ -290,126 +630,44 @@ func withFileKeys(files map[string][]*multipart.FileHeader, keys, values, keyBuf
 }
 
 // decodeSource decodes the map Decode was given, or the pairs DecodeValues was
-// given, into dst, with the files. The two come as separate parameters so that
-// copying the map's entries cannot take the pairs' index, held on DecodeValues'
-// stack, to the heap.
-func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex, multipartFiles map[string][]*multipart.FileHeader) (err error) {
-	v := reflect.ValueOf(dst)
-	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
-		return errNotPointerToStruct
-	}
+// given if p is not nil, with the files, into the struct at base, which dst points
+// to and info describes. errs holds the errors of the pairs decoded already.
+func (d *Decoder) decodeSource(dst any, info *structInfo, base unsafe.Pointer, m map[string][]string, p *pairs, files map[string][]*multipart.FileHeader, errs MultiError) (err error) {
+	defer recoverError(&err)
 
-	// Catch panics from the decoder and return them as an error.
-	// This is needed because the decoder calls reflect and reflect panics.
-	// Installed before any other work so nothing can crash the caller.
-	defer func() {
-		if r := recover(); r != nil {
-			if e, ok := r.(error); ok {
-				err = e
-			} else {
-				err = fmt.Errorf("schema: panic while decoding: %v", r)
-			}
-		}
-	}()
-
-	v = v.Elem()
-	t := v.Type()
-	rootInfo := d.cache.get(t)
-	var errs MultiError
-	src := &source{m: m, pairs: pairs, files: multipartFiles}
-	// Required-key bookkeeping rides along with the loop below so src is
-	// walked once: the direct lookups settle almost every group here, and
-	// the rest are answered by the nested keys the loop visits anyway.
-	var satisfied, decided []uint64
-	pending := 0
-	if len(rootInfo.requiredGroups) > 0 {
-		// Declared here so a struct with no required keys never pays to
-		// zero it.
-		var requiredBits [requiredBitWords]uint64
-		satisfied, pending = markProvidedDirectly(rootInfo.requiredGroups, src, requiredBits[:])
-		if d.zeroEmpty {
-			// The groups an empty value has zeroed, which the decode order
-			// settles from then on (see markAssigned).
-			var decidedBits [requiredBitWords]uint64
-			if len(satisfied) <= len(decidedBits) {
-				decided = decidedBits[:len(satisfied)]
-			} else {
-				decided = make([]uint64, len(satisfied))
-			}
-		}
+	c := decodeCall{dst: dst, base: base, info: info}
+	if len(info.requiredGroups) > requiredBitWords*64 {
+		c.provided.more = make([]uint64, (len(info.requiredGroups)+63)>>6)
 	}
+	// Kept beside c and not in it: what c points to escapes, as the compiler
+	// sees it, and the fields recorded are to stay on the stack.
 	var grow growTracker
-	if rootInfo.needsDefaultsWalk {
+	if info.needsDefaultsWalk {
 		// Declared here so a struct with no defaults never pays to zero it.
 		var provided providedFields
 		grow.provided = &provided
 	}
-	// The required state of the slice elements keys name, see markElements.
-	var elems *elementChecks
-	// The state decodeKey carries from key to key is kept in variables of
-	// its own rather than a struct: the compiler would let the stack values
-	// above escape along with the errors a struct holding both returns.
-	// A key known to name no field is passed over unless it is reported:
-	// most of a request's headers are, for a struct that binds a few. A key
-	// without a dot of a length that unknownLengths gives is one, which its
-	// length alone rules out for every other key.
-	var unknown uint64
-	if d.ignoreUnknownKeys {
-		unknown = rootInfo.directIndex.unknownLengths()
+	switch {
+	case p == nil:
+		errs = d.decodeMap(&c, &grow, m, files)
+	case p.apart:
+		errs = d.decodeGrouped(&c, &grow, p, files)
+	default:
+		c.provided.inline[0], c.named, grow.used = p.provided, p.named, p.used
+		errs = d.decodeInOrder(&c, &grow, p, files, errs)
 	}
-	if p := src.pairs; p != nil {
-		for _, path := range p.keys[:p.files] {
-			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, valuesOfFileKey(multipartFiles[path]), errs, pending)
-		}
-		// A key whose pairs are not adjacent gathers its values here.
-		var scratch [8]string
-		keys, values, last, next := p.keys, p.values, p.last, p.next
-		for i := p.files; i < len(keys); i++ {
-			key := keys[i]
-			if last[i] < 0 || unknown&lenBit(len(key)) != 0 && strings.IndexByte(key, '.') < 0 {
-				continue // a pair after its key's first, or a key that names no field
-			}
-			// Most keys have one pair, whose value needs no gathering.
-			vals := values[i : i+1 : i+1]
-			if next[i] != 0 {
-				vals = p.group(i, scratch[:0])
-			}
-			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, key, vals, errs, pending)
-		}
-	} else {
-		for path, values := range src.m {
-			if unknown&lenBit(len(path)) != 0 && strings.IndexByte(path, '.') < 0 {
-				continue
-			}
-			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, &elems, satisfied, decided, path, values, errs, pending)
-		}
-	}
-	if pending > 0 {
-		if anyBit(decided) {
-			pending = markProvidedFoldedUndecided(d.cache, rootInfo, src, satisfied, decided, pending)
-		} else {
-			pending = markProvidedFolded(d.cache, rootInfo, src, satisfied, pending)
-		}
-	}
-	if rootInfo.needsDefaultsWalk {
-		// The walk starts in the destination, which a pointer can lead back
-		// to. It counts on from what the keys allocated, in a tracker of its
-		// own (see defaultsWalk).
-		w := defaultsWalk{root: rootInfo, n: 1, grow: growTracker{used: grow.used}}
-		w.walked[0] = structAt(reflect.ValueOf(dst).UnsafePointer(), t)
+	if info.needsDefaultsWalk {
 		grow.provided.settle()
-		errs = mergeErrors(errs, d.setDefaults(rootInfo, v, &w, grow.provided))
-		// What the walk allocated counts toward what the element errors
-		// below may take.
-		grow.used = w.grow.used
+		if !info.defaults.placed.set(c.base, grow.provided, c.named) {
+			errs = d.walkDefaults(&c, &grow, errs)
+		}
 	}
-	if rootInfo.requiredUnexported && pending < len(rootInfo.requiredGroups) {
-		pending = dropUnreachable(rootInfo.requiredGroups, satisfied, pending, v)
+	if !c.provided.full(info.structMeta) {
+		errs = c.provided.missing(info.structMeta, c.v(), errs)
 	}
-	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
-	if elems != nil {
-		errs = elems.missing(d.cache, rootInfo, v, errs, &grow)
-		elems.release()
+	if c.elems != nil {
+		errs = c.elems.missing(d.cache, info, c.v(), errs, &grow)
+		c.elems.release()
 	}
 	if len(errs) > 0 {
 		return errs
@@ -417,51 +675,230 @@ func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex,
 	return nil
 }
 
-// decodeKey decodes the values of one source key into v, the struct whose
-// metadata is rootInfo. It returns errs with any error it met added, and
-// pending less the required groups the key settles in satisfied. The required
-// checks of the slice elements the key names it settles in *elems.
-func (d *Decoder) decodeKey(
-	v reflect.Value, rootInfo *structInfo, files map[string][]*multipart.FileHeader, grow *growTracker,
-	elems **elementChecks, satisfied, decided []uint64, path string, values []string, errs MultiError, pending int,
-) (MultiError, int) {
-	parts, err := d.cache.parsePathInfo(path, rootInfo)
-	if err == nil && rootInfo.exact && d.cache.spelledOther(path, parts, rootInfo) {
-		err = errInvalidPath // a spelling ExactNames refuses names no field
-	}
-	if err == nil {
-		// Only an empty value can zero a required field, and only a key
-		// after one did can provide it again.
-		if decided != nil && (len(values) == 0 || values[len(values)-1] == "" || anyBit(decided)) {
-			pending = markAssigned(d.cache, rootInfo, path, values, satisfied, decided, pending)
+// walkDefaults runs the setDefaults walk of the destination, and returns errs
+// with the errors it met added.
+func (d *Decoder) walkDefaults(c *decodeCall, grow *growTracker, errs MultiError) MultiError {
+	// The walk starts in the destination, which a pointer can lead back to. It
+	// counts on from what the keys allocated, in a tracker of its own (see
+	// defaultsWalk).
+	w := defaultsWalk{root: c.info, n: 1, grow: growTracker{used: grow.used}}
+	w.walked[0] = structAt(c.base, c.info.typ)
+	c.info.record(c.base, c.named, grow.provided)
+	errs = mergeErrors(errs, d.setDefaults(c.info, c.v(), &w, grow.provided))
+	// What the walk allocated counts toward what the errors of elements may take.
+	grow.used = w.grow.used
+	return errs
+}
+
+// decodeCall is the state that decodeSource carries from key to key.
+type decodeCall struct {
+	dst  any            // the destination, a pointer to a struct
+	base unsafe.Pointer // the address of that
+	info *structInfo
+	// provided holds the required groups the keys provided.
+	provided requiredSet
+	// named is tally.named. The other fields with a default option that keys
+	// named are in growTracker.provided.
+	named uint64
+	// elems is the required state of the slice elements that keys name, see
+	// markElements.
+	elems *elementChecks
+}
+
+// v returns the struct that c.dst points to. Most keys are decoded without it.
+func (c *decodeCall) v() reflect.Value { return reflect.ValueOf(c.dst).Elem() }
+
+// decodeMap decodes the keys of m, which has the keys of files too. It returns the
+// errors it met.
+func (d *Decoder) decodeMap(c *decodeCall, grow *growTracker, m map[string][]string, files map[string][]*multipart.FileHeader) (errs MultiError) {
+	info := c.info.structMeta
+	x := &info.directIndex
+	for key, values := range m {
+		slot := int32(-1)
+		if x.lens&lenBit(len(key)) != 0 { // as in resolve
+			slot = x.lookup(info.direct, key)
 		}
-		if pending > 0 {
-			if i := strings.IndexByte(path, '.'); i >= 0 && len(values) > 0 {
-				pending = markProvidedByNestedKey(d.cache, true, rootInfo, path, i+1, values, satisfied, pending)
+		if slot < 0 {
+			slot = keyUnknown
+			if info.leadsOn(key) {
+				slot = keyParsed // or keyUnknown, as parseIndirect finds out
 			}
+		} else if info.exact && d.cache.refuses(info, key, slot) {
+			slot = keyUnknown
 		}
-		// Only a path through an index, which names an element, has more than one part.
-		if len(parts) > 1 && parts[0].checks != 0 {
-			err = markElements(d.cache, elems, grow, parts, values, d.zeroEmpty, d.maxSize)
+		var fhs []*multipart.FileHeader
+		if files != nil {
+			fhs = files[key]
 		}
-		if err == nil {
-			var filesSlice []*multipart.FileHeader
-			if files != nil {
-				filesSlice = files[path]
-			}
-			err = d.decode(v, path, parts, values, filesSlice, grow, false)
+		switch {
+		case slot == keyUnknown && d.ignoreUnknownKeys:
+		case slot == keyParsed:
+			errs = d.decodeParsed(c, grow, key, values, fhs, errs)
+		default:
+			errs = d.decodeKey(c, grow, slot, key, values, fhs, errs)
 		}
-		if err != nil {
-			errs = appendError(errs, path, err)
-		}
-		// A key that names no field is by far the most common failure, and
-		// parsePathInfo returns its sentinels unwrapped; the others are limits.
-	} else if err != errInvalidPath { //nolint:errorlint // see above
-		errs = appendError(errs, path, err)
-	} else if !d.ignoreUnknownKeys {
-		errs = appendError(errs, path, UnknownKeyError{Key: path})
 	}
-	return errs, pending
+	return errs
+}
+
+// decodeInOrder decodes pairs from p.done on, each key with all its values where the
+// first of its pairs is. It returns errs with the errors it met added.
+func (d *Decoder) decodeInOrder(c *decodeCall, grow *growTracker, p *pairs, files map[string][]*multipart.FileHeader, errs MultiError) MultiError {
+	info, slots := c.info.structMeta, p.slots
+	for i := p.done; i < len(slots); {
+		slot := slots[i]
+		if slot == keyTaken || slot == keyUnknown && d.ignoreUnknownKeys {
+			i++
+			continue
+		}
+		if slot >= 0 && i >= p.files && info.plain && info.direct[slot].settable && !grow.provided.pending() {
+			// As if there had been no other keys before.
+			p.done, p.tally = i, tally{provided: c.provided.inline[0], named: c.named, used: grow.used}
+			errs, _ = d.decodeDirect(info, c.base, p, errs)
+			c.provided.inline[0], c.named, grow.used = p.provided, p.named, p.used
+			i = p.done
+			continue
+		}
+		key := p.keys[i]
+		values, next := p.values[i:i+1:i+1], i+1
+		if !p.oneValue(i) {
+			values, next = p.valuesAt(i)
+		}
+		if slot <= keyApart {
+			slot = apartSlot(slot)
+		}
+		var fhs []*multipart.FileHeader
+		if i < p.files {
+			fhs = files[key]
+			values = valuesOfFileKey(fhs)
+		}
+		i = next
+		errs = d.decodeKey(c, grow, slot, key, values, fhs, errs)
+	}
+	return errs
+}
+
+// decodeGrouped is decodeInOrder for pairs of which some with the same key may lie
+// apart.
+func (d *Decoder) decodeGrouped(c *decodeCall, grow *growTracker, p *pairs, files map[string][]*multipart.FileHeader) MultiError {
+	var x pairIndex // set up field by field, see decodePairs
+	x.keys = p.keys
+	if n := len(p.keys); n <= maxScanPairs {
+		var next [maxScanPairs]int32
+		x.next = next[:n]
+	} else if n <= maxInlinePairs {
+		var table [2 * maxInlinePairs]int32
+		var next [maxInlinePairs]int32
+		x.table, x.next = table[:indexSize(n)], next[:n]
+	} else {
+		// One array holds both, a pooled one for up to maxPooledPairs:
+		// the request chooses how many pairs there are.
+		size := indexSize(n)
+		var index []int32
+		if n <= maxPooledPairs {
+			pooled := acquireIndex()
+			defer indexPool.Put(pooled)
+			index = pooled[:size+n]
+			clear(index)
+		} else {
+			index = make([]int32, size+n)
+		}
+		x.table, x.next = index[:size:size], index[size:]
+	}
+	x.index(d.cache, c.info.structMeta, p.slots, p.resolved)
+
+	// Set in a copy, as storing them through p would move the arrays to the heap.
+	var buf [8]string
+	grouped := *p
+	grouped.next, grouped.buf = x.next, buf[:]
+	return d.decodeInOrder(c, grow, &grouped, files, nil)
+}
+
+// decodeKey decodes the values, or the files, of one key, which resolved to
+// slot (see cache.find). It returns errs with any error it met added. The
+// required groups that the key settles it settles in c.
+func (d *Decoder) decodeKey(c *decodeCall, grow *growTracker, slot int32, key string, values []string, files []*multipart.FileHeader, errs MultiError) MultiError {
+	switch slot {
+	case keyUnknown:
+		return d.unresolved(key, errInvalidPath, errs)
+	case keyParsed:
+		return d.decodeParsed(c, grow, key, values, files, errs)
+	}
+	p := &c.info.direct[slot]
+	for _, h := range p.hits {
+		h.settle(c.provided.word(h.group), 1<<(h.group&63), values, d.zeroEmpty)
+	}
+	if p.settable {
+		if p.defaulted {
+			// The field named before this one counts as it is now, as in decode: a later
+			// key can still zero it from below, which leaves it to its default.
+			grow.provided.settle()
+		}
+		c.named |= p.names
+		if p.part.setScalar(c.base, lastOf(values)) {
+			return errs
+		}
+		return appendError(errs, key, d.setDirect(&p.part, c.base, key, values, &grow.used))
+	}
+	return appendError(errs, key, d.decode(c.v(), key, p.parts(), values, files, grow, false))
+}
+
+// unresolved adds to errs what a key reports that did not resolve because of err.
+//
+// A key that names no field is by far the most common failure, and
+// parsePathInfo returns its sentinels unwrapped; the others are limits.
+func (d *Decoder) unresolved(key string, err error, errs MultiError) MultiError {
+	if err == errInvalidPath { //nolint:errorlint // see above
+		if d.ignoreUnknownKeys {
+			return errs
+		}
+		return appendUnknown(errs, key)
+	}
+	return appendError(errs, key, err)
+}
+
+// decodeParsed is decodeKey for a key that parsePathInfo has to parse.
+func (d *Decoder) decodeParsed(c *decodeCall, grow *growTracker, key string, values []string, files []*multipart.FileHeader, errs MultiError) MultiError {
+	parts, err := d.cache.parseIndirect(key, c.info)
+	if err == nil && c.info.exact && d.cache.spelledOther(key, parts, c.info.structMeta) {
+		err = errInvalidPath // a spelling that ExactNames refuses names no field
+	}
+	if err != nil {
+		return d.unresolved(key, err, errs)
+	}
+	if parts[0].required {
+		c.provided.settle(c.info.structMeta, &parts[0], len(parts) == 1, values, d.zeroEmpty)
+	}
+	// Only a path through an index, which names an element, has more than one part.
+	if parts[0].checks != 0 {
+		if err := markElements(d.cache, &c.elems, grow, parts, values, d.zeroEmpty, d.maxSize); err != nil {
+			return appendError(errs, key, err)
+		}
+	}
+	return appendError(errs, key, d.decode(c.v(), key, parts, values, files, grow, false))
+}
+
+// oneValue reports whether the key whose first pair is i has no other pair, and the
+// next pair is the first of another key. Mostly that is so, and valuesAt, which would
+// return values[i:i+1:i+1] and i+1, need not be called.
+func (p *pairs) oneValue(i int) bool {
+	slots, next := p.slots, i+1
+	return slots[i] > keyApart && (next == len(slots) || slots[next] != keyAgain && slots[next] != keyTaken)
+}
+
+// valuesAt returns the values of the key whose first pair is i, and the place of the
+// next first pair of a key.
+func (p *pairs) valuesAt(i int) (values []string, next int) {
+	slots := p.slots
+	for next = i + 1; next < len(slots) && slots[next] == keyAgain; next++ {
+	}
+	values = p.values[i:next:next]
+	for ; next < len(slots) && slots[next] == keyTaken; next++ {
+	}
+	if slots[i] <= keyApart {
+		values = p.gather(i)
+	}
+	return values, next
 }
 
 // The errors setDefaults reports for a field whose default option cannot be
@@ -502,12 +939,14 @@ func (f *fieldInfo) resolveDefault() {
 			tmpl = reflect.Append(tmpl, v.Convert(elemT))
 		}
 		def.slice = tmpl
+		def.value = valueOf(tmpl, false)
 	case reflect.Pointer:
 		t1 := f.typ.Elem()
 		def.unsupported = t1.Kind() == reflect.Struct || t1.Kind() == reflect.Slice
 		if conv := getBuiltinConverter(t1.Kind()); conv != nil {
 			if v := conv(f.defaultValue); v.IsValid() {
 				def.val = v.Convert(t1)
+				def.value = valueOf(def.val, true)
 			}
 		}
 	default:
@@ -516,6 +955,7 @@ func (f *fieldInfo) resolveDefault() {
 		if conv != nil {
 			if v := conv(f.defaultValue); v.IsValid() {
 				def.val = v.Convert(f.typ)
+				def.value = valueOf(def.val, false)
 			}
 		}
 	}
@@ -748,7 +1188,9 @@ func (w *defaultsWalk) enter(s walkedStruct) bool {
 // field share an address but not a type.
 //
 // Few keys send a zero to a field that has a default, so the first ones are
-// kept inline and an ordinary call allocates nothing for them.
+// kept inline and an ordinary call allocates nothing for them. The fields that
+// setDirect sets are not recorded here at first. They have a bit in tally.named,
+// and record adds those left zero if the walk is needed after all.
 type providedFields struct {
 	// named is the field the last such key named. It is named before its key is
 	// decoded, so whether the key left it zero shows only later, when the next
@@ -765,13 +1207,23 @@ func (p *providedFields) name(v reflect.Value) {
 	p.named = v
 }
 
+// pending reports whether settle has something to do. p can be nil.
+func (p *providedFields) pending() bool {
+	return p != nil && p.named.IsValid()
+}
+
 // settle records the field named last if its key left it zero.
 func (p *providedFields) settle() {
-	v := p.named
-	if !v.IsValid() || !v.IsZero() {
-		return
+	if v := p.named; v.IsValid() {
+		if v.IsZero() {
+			p.add(structAt(unsafe.Pointer(v.UnsafeAddr()), v.Type()))
+		}
+		p.named = reflect.Value{}
 	}
-	s := structAt(unsafe.Pointer(v.UnsafeAddr()), v.Type())
+}
+
+// add records a field that a key left zero.
+func (p *providedFields) add(s walkedStruct) {
 	switch {
 	case p.more.slots != nil:
 		p.more.add(s)
@@ -788,12 +1240,13 @@ func (p *providedFields) settle() {
 	}
 }
 
-// has reports whether a key named v, a field the walk found zero.
-func (p *providedFields) has(v reflect.Value) bool {
-	if p.n == 0 {
-		return false // nothing recorded, as in nearly every call
-	}
-	s := structAt(unsafe.Pointer(v.UnsafeAddr()), v.Type())
+// has reports whether a key named s, a field the walk found zero. Nearly every call has
+// nothing recorded, which it tells without a call of its own.
+func (p *providedFields) has(s walkedStruct) bool {
+	return p.n != 0 && p.recorded(s)
+}
+
+func (p *providedFields) recorded(s walkedStruct) bool {
 	if p.more.slots != nil {
 		return p.more.has(s)
 	}
@@ -807,7 +1260,9 @@ func (w *defaultsWalk) claims(c *cache, plan *defaultsPlan) bool {
 	if w.pointed == nil {
 		w.pointed = c.pointedTypes(w.root)
 	}
-	return plan.types&w.pointed.bits != 0
+	return plan.types&w.pointed.bits != 0 && slices.ContainsFunc(plan.structs, func(s planStruct) bool {
+		return slices.Contains(w.pointed.types, s.typ)
+	})
 }
 
 // claim marks the structs the plan reaches in v without a pointer step as
@@ -852,8 +1307,8 @@ func (w *defaultsWalk) claim(plan *defaultsPlan, v reflect.Value) []uint64 {
 // anonymous embedded pointers to allocate anywhere in the tree. That is by far
 // the most common case.
 func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWalk, provided *providedFields) MultiError {
-	var errs MultiError
 	plan := &struc.defaults
+	var errs MultiError
 	grow := w.tracker()
 
 	// Allocate nil anonymous embedded pointer fields so their promoted
@@ -926,7 +1381,7 @@ func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWal
 			errs = appendError(errs, "default-"+f.name, errRequiredDefault)
 			continue
 		}
-		if !vCurrent.IsZero() || provided.has(vCurrent) {
+		if !vCurrent.IsZero() || provided.has(structAt(unsafe.Pointer(vCurrent.UnsafeAddr()), f.typ)) {
 			continue
 		}
 		// The default itself was resolved when the metadata was built; see
@@ -968,7 +1423,7 @@ func (d *Decoder) defaultElement(v reflect.Value, idx int, f *fieldInfo, grow *g
 	} else if !grow.defaulted.take(v.UnsafePointer(), idx) {
 		return nil
 	}
-	def := d.cache.elementDefaults(d.cache.get(f.elemStruct))
+	def := d.cache.get(f.elemStruct).elementDefaults()
 	if def.filled.IsValid() {
 		e.Set(def.filled)
 	}
@@ -1086,7 +1541,7 @@ const elemAllocFloor = 64
 // is nil, so no struct is reached through one. A default that setDefaults
 // reports an error for is left unset, as there is no key to report it under.
 type elementDefaults struct {
-	info *structInfo
+	info *structMeta
 	// filled is an element holding the defaults that allocate nothing and lie
 	// behind no pointer, which every element shares. It is invalid if there are
 	// none.
@@ -1112,7 +1567,7 @@ type elementAlloc struct {
 
 // elementDefaults returns what info's struct takes as a slice element. It is
 // worked out when first asked.
-func (c *cache) elementDefaults(info *structInfo) *elementDefaults {
+func (info *structMeta) elementDefaults() *elementDefaults {
 	if d := info.asElementDefaults.Load(); d != nil {
 		return d
 	}
@@ -1266,249 +1721,249 @@ func (d *Decoder) growCap(n int, ahead bool) int {
 }
 
 // The set of required fields (including those of nested structs) is
-// precomputed once per struct type in structInfo.requiredGroups, so the code
-// below only checks, per request, which of them src leaves empty.
+// precomputed once per struct type in structMeta.requiredGroups, and so is what
+// the direct paths settle in it, so the code below only keeps, per request,
+// which of them the keys provided.
 //
-// A group is satisfied by a value under one of its own paths, or by any
-// nested key below one of them ("d.e" satisfies required "d"). Direct paths
-// are looked up first, since they settle almost every group. The rest are
-// answered by walking the dotted prefixes of each source key, and then by the
-// keys in another case. Decode runs those steps around its own loop over src,
-// and checkRequired puts them together for a standalone check.
+// A group is provided by a value for its field, or by any key below the field
+// ("d.e" provides required "d"). What counts is the field that a key leads to
+// and not how the key spells it, so every spelling the decoder accepts does.
 
-// requiredBitWords sizes the inline satisfied-group bitset for 256 required
-// keys. Past that, the bitset is allocated.
+// requiredBitWords sizes the inline requiredSet for 256 required keys. Past
+// that, it is allocated.
 const requiredBitWords = 4
 
-// markProvidedDirectly marks every required group that src answers through one
-// of the group's own paths. It returns the bitset, which is backed by inline
-// when the groups fit, and how many groups are still pending.
-func markProvidedDirectly(groups []requiredGroup, src *source, inline []uint64) ([]uint64, int) {
-	if len(groups) == 0 {
-		return nil, 0
-	}
-	var satisfied []uint64
-	if w := (len(groups) + 63) >> 6; w <= len(inline) {
-		satisfied = inline[:w]
-	} else {
-		satisfied = make([]uint64, w)
-	}
-	pending := len(groups)
-	for gi := range groups {
-		if directlyProvided(groups[gi].fields, src) {
-			satisfied[gi>>6] |= 1 << uint(gi&63)
-			pending--
-		}
-	}
-	return satisfied, pending
+// requiredGroup is one required field. Its position in
+// structMeta.requiredGroups is its index in a requiredSet.
+type requiredGroup struct {
+	key   string // names the field in the error; two fields can share one
+	index []int  // the field's index chain from the struct the groups belong to
+	field *fieldInfo
+	// ends and below are how a key that ends at the field, or one below it,
+	// counts as empty: by its last value, by having no file, or only by having
+	// no value at all. A key below a map field gives one entry, judged as the
+	// map's value type is.
+	ends, below emptiness
+	// assigns is set if a key can end at the field, as it can for all but a map
+	// field.
+	assigns bool
 }
 
-// markProvidedByNestedKey walks the dotted prefixes of key from off. It marks
-// every required group they name that val is non-empty for, and returns the new
-// pending count. Callers check that the key is dotted and non-empty, so that
-// keys that can answer nothing do not pay for a call. Only a key the decoder
-// can parse counts. Unless parsed is set, c parses it on the first prefix that
-// names a group.
-func markProvidedByNestedKey(c *cache, parsed bool, info *structInfo, key string, off int, val []string, satisfied []uint64, pending int) int {
-	// Each lookup hashes the whole prefix, so stopping at the longest one keeps a long key linear.
-	for off <= info.maxRequiredPrefixLen {
-		if owners := info.requiredPrefixes[key[:off]]; len(owners) > 0 {
-			if !parsed {
-				if _, err := c.parsePathInfo(key, info); err != nil {
-					return pending
-				}
-				parsed = true
+func newRequiredGroup(key string, index []int, f *fieldInfo) requiredGroup {
+	g := requiredGroup{key: key, index: index, field: f, ends: emptinessOf(f.typ), assigns: f.mapValue == nil}
+	if !g.assigns {
+		g.below = emptinessOf(f.typ.Elem())
+	}
+	return g
+}
+
+// emptiness is how to tell that a value of a type is empty. A scalar decodes
+// the last of its values, so that one is judged.
+type emptiness uint8
+
+const (
+	emptyWithoutValues emptiness = iota // only when there is no value
+	emptyLastValue                      // when the last value is empty: a scalar
+	emptyWithoutFile                    // unless the value is a file
+)
+
+// emptinessOf returns how to tell that a value of t is empty.
+func emptinessOf(t reflect.Type) emptiness {
+	switch {
+	case isMultipartField(t):
+		return emptyWithoutFile
+	case getBuiltinConverter(t.Kind()) != nil:
+		return emptyLastValue
+	}
+	return emptyWithoutValues
+}
+
+// empty reports whether values are empty for a type that m describes.
+func (m emptiness) empty(values []string) bool {
+	switch {
+	case len(values) == 0:
+		return true
+	case m == emptyLastValue:
+		return values[len(values)-1] == ""
+	case m == emptyWithoutFile:
+		return !isFileValue(values)
+	}
+	return false
+}
+
+// isFileValue reports whether value is the fileKeyValues a file's key decodes with.
+func isFileValue(value []string) bool {
+	return len(value) > 0 && &value[0] == &fileKeyValues[0]
+}
+
+// requiredHit is a group that a key settles, because it ends at the group's
+// field or leads through it.
+type requiredHit struct {
+	group int32
+	ends  bool      // the key ends at the field, and so assigns it
+	as    emptiness // how the key's values count as empty
+}
+
+// hit returns what a key settles of the required group at the field that the n-th
+// of hops ends at, if there is one. hops is the key's way, or the part of it up to
+// the first index, and final tells whether that is the whole key. A field promoted
+// from a struct that has a group is below it only for a key that names the struct
+// as well, so no hop ends at the struct for any other.
+func (info *structMeta) hit(hops []pathHop, n int, final bool) (h requiredHit, ok bool) {
+	groups := info.requiredGroups
+	for lo, hi := 0, len(groups); lo < hi; {
+		mid := (lo + hi) / 2
+		switch c := compareWay(groups[mid].index, hops[:n+1]); {
+		case c < 0:
+			lo = mid + 1
+		case c > 0:
+			hi = mid
+		default:
+			h = groups[mid].settledBy(final && n == len(hops)-1)
+			h.group = int32(mid) //nolint:gosec // G115 - a type has fewer fields
+			return h, true
+		}
+	}
+	return h, false
+}
+
+// compareWay compares the place of the field at the index chain, among all fields
+// of a struct and of the structs in it, with that of the field that hops lead to.
+// What is below a field comes before the field.
+func compareWay(chain []int, hops []pathHop) int {
+	i := 0
+	for n := range hops {
+		for _, x := range hops[n].index {
+			if i == len(chain) {
+				return 1
 			}
-			pending = markProvided(owners, val, satisfied, pending)
-		}
-		i := strings.IndexByte(key[off:], '.')
-		if i < 0 {
-			return pending
-		}
-		off += i + 1
-	}
-	return pending
-}
-
-// markAssigned settles the required groups that key names through one of their
-// own paths, by the value the decoder assigns from it. With ZeroEmpty an empty
-// value zeroes the field, so a field is provided only if the last key to reach
-// it was non-empty. The groups an empty value zeroed are recorded in decided.
-func markAssigned(c *cache, info *structInfo, key string, val []string, satisfied, decided []uint64, pending int) int {
-	var buf [maxDirectKeyLen]byte
-	lower := key
-	if len(key) <= maxDirectKeyLen {
-		if foldASCIILower(buf[:len(key)], key) {
-			lower = utils.UnsafeString(buf[:len(key)])
-		}
-	} else {
-		lower = utilstrings.ToLower(key)
-	}
-	for _, p := range info.foldedRequiredPaths[lower] {
-		if !isFileValue(val) && isMultipartField(p.typ) || (info.exact || info.caseTwins) && !c.keyReaches(info, key, p.path) {
-			continue // a text key assigns nothing to a file field, nor a key to a twin's
-		}
-		word, bit := p.group>>6, uint64(1)<<uint(p.group&63)
-		if isEmpty(p.typ, val) {
-			decided[word] |= bit
-			if satisfied[word]&bit != 0 {
-				satisfied[word] &^= bit
-				pending++
+			if c := chain[i] - x; c != 0 {
+				return c
 			}
-		} else if satisfied[word]&bit == 0 {
-			satisfied[word] |= bit
-			pending--
+			i++
 		}
 	}
-	return pending
+	return i - len(chain)
 }
 
-// markProvidedFoldedUndecided is markProvidedFolded for a decode in which
-// markAssigned zeroed some groups. It leaves alone the ones the decode left
-// zeroed, since a key in another case seen before the empty value no longer
-// counts for them. decided is reused to hold those groups, so it is not
-// meaningful afterwards.
-func markProvidedFoldedUndecided(c *cache, info *structInfo, src *source, satisfied, decided []uint64, pending int) int {
-	for w := range satisfied {
-		decided[w] &^= satisfied[w]
+// settledBy returns what a key settles of g that ends at g's field, if ends is
+// set, or leads through it.
+func (g *requiredGroup) settledBy(ends bool) requiredHit {
+	if ends && g.assigns {
+		return requiredHit{ends: true, as: g.ends}
 	}
-	pending = markProvidedFolded(c, info, src, satisfied, pending)
-	for w := range satisfied {
-		if again := satisfied[w] & decided[w]; again != 0 {
-			satisfied[w] &^= again
-			pending += bits.OnesCount64(again)
+	return requiredHit{as: g.below}
+}
+
+// hopsLeadTo reports whether hops lead to the field at the index chain, or
+// through it. named tells whether a hop ends there, as one does if the key names
+// the field, and whole whether the last one does.
+func hopsLeadTo(hops []pathHop, chain []int) (leads, named, whole bool) {
+	i := 0
+	for n, h := range hops {
+		for j, x := range h.index {
+			if x != chain[i] {
+				return false, false, false
+			}
+			if i++; i == len(chain) {
+				named = j == len(h.index)-1
+				return true, named, named && n == len(hops)-1
+			}
 		}
 	}
-	return pending
+	return false, false, false
 }
 
-// anyBit reports whether any bit of set is set.
-func anyBit(set []uint64) bool {
-	for _, w := range set {
-		if w != 0 {
+// settle settles the group, which is bit of word, by the values of the key.
+// Values that are not empty provide it. With ZeroEmpty, an empty one that is
+// assigned to the field zeroes it, so that the last such key decides whether the
+// field is provided. A key without a file assigns nothing to a file field.
+func (h requiredHit) settle(word *uint64, bit uint64, values []string, zeroEmpty bool) {
+	if !h.as.empty(values) {
+		*word |= bit
+	} else if zeroEmpty && h.ends && h.as != emptyWithoutFile {
+		*word &^= bit
+	}
+}
+
+// requires reports whether hops, the way of a key up to its first index, lead to
+// a field of one of info's required groups or through it.
+func (info *structMeta) requires(hops []pathHop) bool {
+	for n := range hops {
+		if _, ok := info.hit(hops, n, false); ok {
 			return true
 		}
 	}
 	return false
 }
 
-// markProvidedFolded matches src's keys case-insensitively against the groups still pending.
-func markProvidedFolded(c *cache, info *structInfo, src *source, satisfied []uint64, pending int) int {
-	if p := src.pairs; p != nil {
-		var scratch [8]string
-		for i, key := range p.keys {
-			if !p.first(i) {
-				continue
-			}
-			var val []string
-			if i >= p.files {
-				val = p.group(i, scratch[:0])
-			} else if val = valuesOfFileKey(src.files[key]); val == nil {
-				continue // an empty list of files, which provides nothing
-			}
-			if pending = markProvidedByFoldedKey(c, info, key, val, satisfied, pending); pending == 0 {
-				break
-			}
-		}
-		return pending
+// providedBelow is requires for the way to a map. An entry of that can also provide an
+// embedded struct that the key leads through without naming it, though only in an element
+// of a list.
+func (info *structMeta) providedBelow(hops []pathHop) bool {
+	if info.requires(hops) {
+		return true
 	}
-	for key, val := range src.m {
-		if len(val) == 0 {
+	promoted := func(h pathHop) bool { return len(h.index) > 1 }
+	return slices.ContainsFunc(hops, promoted) && slices.ContainsFunc(info.requiredGroups, func(g requiredGroup) bool {
+		leads, _, _ := hopsLeadTo(hops, g.index)
+		return leads
+	})
+}
+
+// requiredSet is a set of required groups, the ones provided. Group g is bit
+// g&63 of word g>>6.
+type requiredSet struct {
+	inline [requiredBitWords]uint64
+	more   []uint64 // used instead of inline when there are more groups than fit
+}
+
+// word returns the word that holds group g.
+func (s *requiredSet) word(g int32) *uint64 {
+	if s.more != nil {
+		return &s.more[g>>6]
+	}
+	return &s.inline[g>>6]
+}
+
+// settle settles the groups of info that a key settles by its values. part is what the
+// key parsed to up to the first index, and ends tells whether that is all.
+func (s *requiredSet) settle(info *structMeta, part *pathPart, ends bool, values []string, zeroEmpty bool) {
+	hops := part.hops
+	if len(hops) == 1 {
+		if g := part.field.group - 1; g >= 0 {
+			info.requiredGroups[g].settledBy(ends).settle(s.word(g), 1<<(g&63), values, zeroEmpty)
+		}
+		return
+	}
+	for n := range hops {
+		if h, ok := info.hit(hops, n, ends); ok {
+			h.settle(s.word(h.group), 1<<(h.group&63), values, zeroEmpty)
+		}
+	}
+}
+
+// full reports whether all of info's required groups are in the set, so that missing
+// has none to add. It does not tell for more groups than a word holds, nor if the
+// decoder cannot set the field of one.
+func (s *requiredSet) full(info *structMeta) bool {
+	return s.inline[0] == info.allRequired && len(info.requiredGroups) <= 64 && !info.requiredUnexported
+}
+
+// missing adds to errs the required groups of info that are not in the set. So
+// is a group whose field the decoder cannot set in v, the destination. The
+// decoder passes over a key that names such a field (see walkHops), so the field
+// is missing whether or not a key named it.
+func (s *requiredSet) missing(info *structMeta, v reflect.Value, errs MultiError) MultiError {
+	for i := range info.requiredGroups {
+		g := &info.requiredGroups[i]
+		if *s.word(int32(i))&(1<<(i&63)) != 0 && //nolint:gosec // G115 - a type has fewer fields
+			(!info.requiredUnexported || fieldReachable(v, g.index, g.field.whole)) {
 			continue
 		}
-		if pending = markProvidedByFoldedKey(c, info, key, val, satisfied, pending); pending == 0 {
-			break
-		}
+		errs = appendError(errs, g.key, EmptyFieldError{Key: g.key})
 	}
-	return pending
-}
-
-// markProvidedByFoldedKey marks the groups that key names in lower case. A
-// lowercase key has been looked up exactly already, so it is skipped unless
-// some required path is not lowercase.
-func markProvidedByFoldedKey(c *cache, info *structInfo, key string, val []string, satisfied []uint64, pending int) int {
-	var buf [maxDirectKeyLen]byte
-	var lower string
-	if len(key) <= maxDirectKeyLen {
-		if !foldASCIILower(buf[:len(key)], key) && !info.requiredMixedCase {
-			return pending
-		}
-		lower = utils.UnsafeString(buf[:len(key)])
-	} else if lower = utilstrings.ToLower(key); lower == key && !info.requiredMixedCase {
-		return pending
-	}
-	if info.exact && c.otherSpelling(key, info) {
-		return pending // refused, so it provides nothing
-	}
-	pending = markProvidedReached(c, info, key, info.foldedRequiredPaths[lower], val, satisfied, pending)
-	parsed := false
-	for off := 0; pending > 0; {
-		i := strings.IndexByte(lower[off:], '.')
-		if i < 0 {
-			break
-		}
-		// Lowercasing is ASCII-only, so the folded prefixes are no longer than maxRequiredPrefixLen either.
-		if off += i + 1; off > info.maxRequiredPrefixLen {
-			break
-		}
-		if owners := info.foldedRequiredPrefixes[lower[:off]]; len(owners) > 0 {
-			if !parsed {
-				if _, err := c.parsePathInfo(key, info); err != nil {
-					return pending
-				}
-				parsed = true
-			}
-			pending = markProvidedReached(c, info, key, owners, val, satisfied, pending)
-		}
-	}
-	return pending
-}
-
-// markProvidedReached is markProvided for owners found by folding key. Under
-// ExactNames, and where names differ only in case, it leaves out the ones key
-// does not reach (see keyReaches).
-func markProvidedReached(c *cache, info *structInfo, key string, owners []requiredPrefix, val []string, satisfied []uint64, pending int) int {
-	if !info.exact && !info.caseTwins {
-		return markProvided(owners, val, satisfied, pending)
-	}
-	for i := range owners {
-		if c.keyReaches(info, key, owners[i].path) {
-			pending = markProvided(owners[i:i+1], val, satisfied, pending)
-		}
-	}
-	return pending
-}
-
-// markProvided marks the owners' groups that val is non-empty for. Group g is
-// bit g&63 of satisfied[g>>6].
-func markProvided(owners []requiredPrefix, val []string, satisfied []uint64, pending int) int {
-	for _, p := range owners {
-		if satisfied[p.group>>6]&(1<<uint(p.group&63)) != 0 {
-			continue
-		}
-		if !isEmpty(p.typ, val) {
-			satisfied[p.group>>6] |= 1 << uint(p.group&63)
-			pending--
-		}
-	}
-	return pending
-}
-
-// dropUnreachable clears the satisfied bit of every group whose field the
-// decoder cannot set in v, the destination, and counts the group as pending
-// again. The decoder passes over a key that names such a field (see walkHops),
-// so the field is missing whether or not src named it. Only keys the decoder
-// can apply count for required.
-func dropUnreachable(groups []requiredGroup, satisfied []uint64, pending int, v reflect.Value) int {
-	for gi := range groups {
-		bit := uint64(1) << uint(gi&63)
-		if satisfied[gi>>6]&bit == 0 || fieldReachable(v, groups[gi].index, groups[gi].fields[0].whole) {
-			continue
-		}
-		satisfied[gi>>6] &^= bit
-		pending++
-	}
-	return pending
+	return errs
 }
 
 // fieldReachable reports whether the decoder can apply a key to the field whose
@@ -1565,132 +2020,6 @@ func mayBeUnreachable(t reflect.Type, chain []int, whole bool) bool {
 		t = indirectType(f.Type)
 	}
 	return false
-}
-
-// missingRequired reports the required keys nothing in src answered.
-func missingRequired(groups []requiredGroup, satisfied []uint64, pending int) MultiError {
-	if pending == 0 {
-		return nil
-	}
-	var errs MultiError
-	for gi := range groups {
-		if satisfied[gi>>6]&(1<<uint(gi&63)) == 0 {
-			errs = appendError(errs, groups[gi].key, EmptyFieldError{Key: groups[gi].key})
-		}
-	}
-	return errs
-}
-
-// checkRequired reports which of info's required keys src leaves empty. It is
-// the standalone form of what Decode does within its own loop.
-func (d *Decoder) checkRequired(info *structInfo, src map[string][]string) MultiError {
-	var inline [requiredBitWords]uint64
-	s := source{m: src}
-	satisfied, pending := markProvidedDirectly(info.requiredGroups, &s, inline[:])
-	if pending > 0 {
-		for key, val := range src {
-			i := strings.IndexByte(key, '.')
-			if i < 0 || len(val) == 0 {
-				continue
-			}
-			if pending = markProvidedByNestedKey(d.cache, false, info, key, i+1, val, satisfied, pending); pending == 0 {
-				break
-			}
-		}
-	}
-	if pending > 0 {
-		pending = markProvidedFolded(d.cache, info, &s, satisfied, pending)
-	}
-	return missingRequired(info.requiredGroups, satisfied, pending)
-}
-
-// requiredGroup is one required field together with the ways to reach it. Its
-// position in structInfo.requiredGroups is its bitset index.
-type requiredGroup struct {
-	key    string // names the field in the error; two fields can share one
-	index  []int  // the field's index chain from the struct the groups belong to
-	fields []fieldWithPrefix
-}
-
-// requiredPrefix names a group a nested source key can satisfy, with the field
-// type that decides whether the key's value counts as non-empty.
-type requiredPrefix struct {
-	typ   reflect.Type
-	path  string // as written
-	group int
-}
-
-type fieldWithPrefix struct {
-	*fieldInfo
-	prefix string
-	// searchPaths lists the src keys this required field answers to, and
-	// searchPathDots the corresponding nested-key prefixes. Both are computed
-	// when the metadata is built, so per-request checks allocate nothing. A
-	// field no path may end at has no searchPaths.
-	searchPaths    []string
-	searchPathDots []string
-}
-
-func newFieldWithPaths(f *fieldInfo, prefix string, paths []string) fieldWithPrefix {
-	dots := make([]string, len(paths))
-	for i, p := range paths {
-		dots[i] = p + "."
-	}
-	if !f.endsPath() {
-		paths = nil
-	}
-	return fieldWithPrefix{
-		fieldInfo:      f,
-		prefix:         prefix,
-		searchPaths:    paths,
-		searchPathDots: dots,
-	}
-}
-
-// below returns f as the struct that holds f's struct under prefix sees it.
-func (f fieldWithPrefix) below(prefix string) fieldWithPrefix {
-	paths := make([]string, len(f.searchPathDots))
-	for i, dot := range f.searchPathDots {
-		paths[i] = prefix + dot[:len(dot)-1]
-	}
-	return newFieldWithPaths(f.fieldInfo, prefix+f.prefix, paths)
-}
-
-// directlyProvided reports whether any of the group's own paths carries a
-// non-empty value in src.
-func directlyProvided(fields []fieldWithPrefix, src *source) bool {
-	for _, f := range fields {
-		for _, path := range f.searchPaths {
-			if v, ok := src.lookup(path); ok && !isEmpty(f.typ, v) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// isEmpty returns true if value is empty for a specific type. It judges the
-// last value, as that is the one a scalar decodes.
-func isEmpty(t reflect.Type, value []string) bool {
-	if len(value) == 0 {
-		return true
-	}
-	switch t.Kind() {
-	case boolType, float32Type, float64Type,
-		intType, int8Type, int16Type, int32Type, int64Type,
-		stringType,
-		uintType, uint8Type, uint16Type, uint32Type, uint64Type:
-		return len(value[len(value)-1]) == 0
-	}
-	if isMultipartField(t) {
-		return !isFileValue(value) // only a file fills a file field
-	}
-	return false
-}
-
-// isFileValue reports whether value is the fileKeyValues a file's key decodes with.
-func isFileValue(value []string) bool {
-	return len(value) > 0 && &value[0] == &fileKeyValues[0]
 }
 
 var (
@@ -1795,14 +2124,16 @@ func walkHops(v reflect.Value, hops []pathHop, grow *growTracker) (reflect.Value
 		}
 
 		// Allocate embedded anonymous pointers required for promoted fields.
-		for _, idx := range hop.ensure {
-			if f := v.Field(idx); f.IsNil() {
-				// Below an unexported named pointer the caller set, nothing is settable.
-				if !f.CanSet() {
-					return reflect.Value{}, nil
-				}
-				if err = grow.alloc(f, f.Type().Elem()); err != nil {
-					return v, err
+		if hop.ensure != nil {
+			for _, idx := range *hop.ensure {
+				if f := v.Field(idx); f.IsNil() {
+					// Below an unexported named pointer the caller set, nothing is settable.
+					if !f.CanSet() {
+						return reflect.Value{}, nil
+					}
+					if err = grow.alloc(f, f.Type().Elem()); err != nil {
+						return v, err
+					}
 				}
 			}
 		}
@@ -1858,22 +2189,27 @@ type growTracker struct {
 	defaulted defaultedElements
 }
 
+// charge adds the size of n values of size sz to used, or refuses them if that
+// takes it past maxAllocBytes. The check comes before adding, so the count cannot
+// wrap and what is refused costs nothing. The product is taken in full, and a
+// high word means it cannot fit. A division would cost more than the rest of the
+// check, and a slice of pointers charges once per element.
+func charge(used *int, n int, sz uintptr) error {
+	hi, lo := bits.Mul(uint(n), uint(sz))
+	if hi != 0 || lo > uint(maxAllocBytes-*used) {
+		return errAllocLimit
+	}
+	*used += int(lo)
+	return nil
+}
+
 // charge counts n values of size sz toward maxAllocBytes. A nil g, as the
-// setDefaults walk has in the destination itself, counts nothing. The check
-// comes before adding, so the count cannot wrap and what is refused costs
-// nothing. The product is taken in full, and a high word means it cannot fit. A
-// division would cost more than the rest of the check, and a slice of pointers
-// charges once per element.
+// setDefaults walk has in the destination itself, counts nothing.
 func (g *growTracker) charge(n int, sz uintptr) error {
 	if g == nil {
 		return nil
 	}
-	hi, lo := bits.Mul(uint(n), uint(sz))
-	if hi != 0 || lo > uint(maxAllocBytes-g.used) {
-		return errAllocLimit
-	}
-	g.used += int(lo)
-	return nil
+	return charge(&g.used, n, sz)
 }
 
 // room returns how many more values of size sz the budget takes. sz must not be
@@ -1894,6 +2230,9 @@ func (g *growTracker) alloc(v reflect.Value, t reflect.Type) error {
 
 // owns reports whether this call grew a slice into the array p.
 func (g *growTracker) owns(p unsafe.Pointer) bool {
+	if p == nil {
+		return false
+	}
 	for i := range g.n {
 		if g.arrays[i] == p {
 			return true
@@ -1906,16 +2245,18 @@ func (g *growTracker) owns(p unsafe.Pointer) bool {
 // grew records that a slice grew from the array was into now, which this
 // call allocated.
 func (g *growTracker) grew(was, now unsafe.Pointer) {
-	for i := range g.n {
-		if g.arrays[i] == was {
-			g.arrays[i] = now
+	if was != nil {
+		for i := range g.n {
+			if g.arrays[i] == was {
+				g.arrays[i] = now
+				return
+			}
+		}
+		if _, ok := g.more[was]; ok {
+			delete(g.more, was)
+			g.more[now] = struct{}{}
 			return
 		}
-	}
-	if _, ok := g.more[was]; ok {
-		delete(g.more, was)
-		g.more[now] = struct{}{}
-		return
 	}
 	if g.n < len(g.arrays) {
 		g.arrays[g.n] = now
@@ -1931,27 +2272,26 @@ func (g *growTracker) grew(was, now unsafe.Pointer) {
 // decode fills a struct field using a parsed path. nested is set below a key's
 // first index, where a slice is no field of the destination.
 func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values []string, files []*multipart.FileHeader, grow *growTracker, nested bool) error {
-	// Get the field walking the struct fields by index. Almost every path is
-	// one hop into a field of v, which needs none of the loop's bookkeeping.
-	if idx := parts[0].soleIndex; idx >= 0 && v.Kind() == reflect.Struct {
-		// A plain scalar field that the value sets is set in place, at its
-		// offset in v, without a reflect.Value of the field and its setter;
-		// see setScalar. An empty value takes the way below, which zeroes,
-		// and so does a field whose default a key may leave zero, which is
-		// recorded there.
-		if f := parts[0].field; f.fastKind != reflect.Invalid && len(parts) == 1 &&
-			len(values) > 0 && values[len(values)-1] != "" && v.CanSet() &&
-			(grow.provided == nil || nested || f.def == nil) {
-			if !setScalar(unsafe.Add(unsafe.Pointer(v.UnsafeAddr()), f.offset), f.fastKind, values[len(values)-1]) {
+	// Get the field walking the struct fields by index.
+	if p := &parts[0]; p.placed && v.Kind() == reflect.Struct && v.CanSet() {
+		// A plain scalar field that the value sets is set in place, without a
+		// reflect.Value of the field and its setter.
+		if p.kind != uint8(reflect.Invalid) && len(values) > 0 && values[len(values)-1] != "" &&
+			(grow.provided == nil || nested || p.field.def == nil) {
+			if !setScalar(unsafe.Add(unsafe.Pointer(v.UnsafeAddr()), p.offset), reflect.Kind(p.kind), values[len(values)-1]) {
 				return ConversionError{
 					Key:   path,
-					Type:  f.typ,
+					Type:  p.field.typ,
 					Index: -1,
 				}
 			}
 			return nil
 		}
-		v = v.Field(idx)
+	}
+	// Almost every path is one hop into a field of v, which needs none of the
+	// loop's bookkeeping.
+	if idx := parts[0].soleIndex; idx >= 0 && v.Kind() == reflect.Struct {
+		v = v.Field(int(idx))
 	} else {
 		var err error
 		if v, err = walkHops(v, parts[0].hops, grow); err != nil || !v.IsValid() {
@@ -2087,167 +2427,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 		}
 		return d.decode(v.Index(idx), path, parts[1:], values, files, grow, true)
 	}
-
-	// Get the converter early in case there is one for a slice type.
-	conv := d.cache.converter(t)
-	// The encoding.TextUnmarshaler facts for v's type are precomputed per
-	// field; instances are bound to live values where needed below. For an
-	// elem part (path terminated at a slice index) v is an element of the
-	// slice field, so the element type's facts apply.
-	m := parts[0].field.derefUnmarshaler
-	if parts[0].elem {
-		m = parts[0].field.elemUnmarshaler
-	}
-	if conv == nil && t.Kind() == reflect.Slice && m.IsSliceElement {
-		elemT := t.Elem()
-		isPtrElem := elemT.Kind() == reflect.Pointer
-		if isPtrElem {
-			elemT = elemT.Elem()
-		}
-
-		// Try to get a converter for the element type.
-		customConv := d.cache.converter(elemT)
-		var conv valueConverter
-		if customConv != nil {
-			conv = *customConv
-			// A registered converter takes priority over the element's
-			// encoding.TextUnmarshaler, as it does for a single value below.
-			m.IsValid = false
-		} else if builtin := getBuiltinConverter(elemT.Kind()); builtin != nil {
-			conv.plain = builtin
-		} else if !m.IsValid {
-			// An element that unmarshals itself, such as an array type, needs
-			// no converter: the unmarshaler paths below never consult conv.
-			return converterNotFoundError{Type: elemT}
-		}
-
-		// A slice of a builtin kind with no unmarshaler or converter went to
-		// decodeBuiltinSlice above, as its field's metadata says. One gets
-		// here only in a call that runs while the decoder is reconfigured:
-		// its metadata was built with a converter for the slice or its
-		// elements that has been dropped since. decodeBoxedSlice decodes it
-		// as well.
-		if m.IsValid && !isPtrElem {
-			return d.decodeUnmarshalerSlice(v, t, path, values, grow)
-		}
-
-		return d.decodeBoxedSlice(v, t, elemT, path, values, conv, m, isPtrElem, grow)
-	} else {
-		val := ""
-		// Use the last value provided if any values were provided
-		if len(values) > 0 {
-			val = values[len(values)-1]
-		}
-
-		if conv != nil {
-			value, err := conv.convert(val)
-			if err != nil || !value.IsValid() {
-				return ConversionError{
-					Key:   path,
-					Type:  t,
-					Index: -1,
-					Err:   err,
-				}
-			}
-			v.Set(value.Convert(t))
-		} else if m.IsValid {
-			if m.IsPtr {
-				// A zero v is what reflect.New would hand UnmarshalText, so
-				// decode into it in place and save the allocation; a failed
-				// call leaves it zero again, as it found it.
-				inPlace := v.IsZero()
-				u := v.Addr()
-				if !inPlace {
-					u = reflect.New(v.Type())
-				}
-				um, _ := reflect.TypeAssert[encoding.TextUnmarshaler](u)
-				if err := um.UnmarshalText([]byte(val)); err != nil {
-					if inPlace {
-						v.SetZero()
-					}
-					return ConversionError{
-						Key:   path,
-						Type:  t,
-						Index: -1,
-						Err:   err,
-					}
-				}
-				if !inPlace {
-					v.Set(reflect.Indirect(u))
-				}
-			} else {
-				// If the value implements the encoding.TextUnmarshaler interface
-				// apply UnmarshalText as the converter, binding it to the
-				// live value. As above, a failed call leaves a zero v zero.
-				wasZero := v.IsZero()
-				if err := allocPromoting(v, grow); err != nil {
-					return err
-				}
-				um, _ := reflect.TypeAssert[encoding.TextUnmarshaler](v)
-				if err := um.UnmarshalText([]byte(val)); err != nil {
-					if wasZero {
-						v.SetZero()
-					}
-					return ConversionError{
-						Key:   path,
-						Type:  t,
-						Index: -1,
-						Err:   err,
-					}
-				}
-			}
-		} else if val == "" {
-			// Clear only what a value could set: a struct's own key must not
-			// reach the fields no key names.
-			if d.zeroEmpty && getBuiltinConverter(t.Kind()) != nil {
-				v.Set(reflect.Zero(t))
-			}
-		} else if handled, ok := setBuiltinKind(v, t.Kind(), val); handled {
-			if !ok {
-				return ConversionError{
-					Key:   path,
-					Type:  t,
-					Index: -1,
-				}
-			}
-		} else {
-			return converterNotFoundError{Type: t}
-		}
-	}
-	return nil
-}
-
-var textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
-
-// allocPromoting allocates the nil embedded pointers that a struct v can have
-// its UnmarshalText from, which would be called on nil otherwise. outer are the
-// types v is embedded in: one met again promotes nothing more.
-func allocPromoting(v reflect.Value, grow *growTracker, outer ...reflect.Type) error {
-	t := v.Type()
-	if t.Kind() != reflect.Struct || slices.Contains(outer, t) {
-		return nil
-	}
-	for i := range t.NumField() {
-		field, embedded := t.Field(i), v.Field(i)
-		if !field.Anonymous || !field.Type.Implements(textUnmarshalerType) {
-			continue
-		}
-		if embedded.Kind() == reflect.Pointer {
-			if embedded.IsNil() {
-				if !embedded.CanSet() {
-					continue
-				}
-				if err := grow.alloc(embedded, field.Type.Elem()); err != nil {
-					return err
-				}
-			}
-			embedded = embedded.Elem()
-		}
-		if err := allocPromoting(embedded, grow, append(outer, t)...); err != nil {
-			return err
-		}
-	}
-	return nil
+	return d.decodeValue(v, path, &parts[0], values, &grow.used)
 }
 
 type mapEntry struct {
@@ -2319,24 +2499,190 @@ func (d *Decoder) decodeMapEntry(v reflect.Value, path string, part *pathPart, v
 	return err
 }
 
-// decodeBoxedSlice decodes values into the slice field v whose elements have to
-// round-trip through a reflect.Value, because of a custom converter or pointer
-// elements. Each item goes straight into a slot of a detached slice, which is
-// set on v only if all convert. Each growth of the slice counts toward grow
-// before it is allocated, and so does the value behind each pointer element.
-func (d *Decoder) decodeBoxedSlice(v reflect.Value, t, elemT reflect.Type, path string, values []string, conv valueConverter, m unmarshaler, isPtrElem bool, grow *growTracker) error {
-	limit := len(values) // a value yields at most one item more than it has commas
-	if !m.IsValid {      // an unmarshaler takes each value whole
-		for _, value := range values {
-			limit += strings.Count(value, ",")
+// decodeValue decodes values into v, which is the field that part ends at, or
+// what that points to. used is growTracker.used.
+func (d *Decoder) decodeValue(v reflect.Value, path string, part *pathPart, values []string, used *int) error {
+	t := v.Type()
+	// Get the converter early in case there is one for a slice type.
+	conv := d.cache.converter(t)
+	// The encoding.TextUnmarshaler facts for v's type are precomputed per
+	// field; instances are bound to live values where needed below. For an
+	// elem part (path terminated at a slice index) v is an element of the
+	// slice field, so the element type's facts apply.
+	m := part.field.derefUnmarshaler
+	if part.elem {
+		m = part.field.elemUnmarshaler
+	}
+	if conv == nil && t.Kind() == reflect.Slice && m.IsSliceElement {
+		elemT := t.Elem()
+		isPtrElem := elemT.Kind() == reflect.Pointer
+		if isPtrElem {
+			elemT = elemT.Elem()
 		}
+
+		// Try to get a converter for the element type.
+		customConv := d.cache.converter(elemT)
+		var conv valueConverter
+		if customConv != nil {
+			conv = *customConv
+			// A registered converter takes priority over the element's
+			// encoding.TextUnmarshaler, as it does for a single value below.
+			m.IsValid = false
+		} else if builtin := getBuiltinConverter(elemT.Kind()); builtin != nil {
+			conv.plain = builtin
+		} else if !m.IsValid {
+			// An element that unmarshals itself, such as an array type, needs
+			// no converter: the unmarshaler paths below never consult conv.
+			return converterNotFoundError{Type: elemT}
+		}
+
+		// A slice of a builtin kind with no unmarshaler or converter went to
+		// decodeBuiltinSlice above, as its field's metadata says. One gets
+		// here only in a call that runs while the decoder is reconfigured:
+		// its metadata was built with a converter for the slice or its
+		// elements that has been dropped since. decodeBoxedSlice decodes it
+		// as well.
+		if m.IsValid {
+			return d.decodeUnmarshalerSlice(v, t, path, part.field, values, used)
+		}
+		sl, err := d.decodeBoxedSlice(t, elemT, path, values, conv, isPtrElem, used)
+		if err == nil {
+			v.Set(sl)
+		}
+		return err
+	} else {
+		val := ""
+		// Use the last value provided if any values were provided
+		if len(values) > 0 {
+			val = values[len(values)-1]
+		}
+
+		if conv != nil {
+			value, err := conv.convert(val)
+			if err != nil || !value.IsValid() {
+				return ConversionError{
+					Key:   path,
+					Type:  t,
+					Index: -1,
+					Err:   err,
+				}
+			}
+			v.Set(value.Convert(t))
+		} else if m.IsValid {
+			if m.IsPtr {
+				// A zero v is what reflect.New would hand UnmarshalText, so
+				// decode into it in place and save the allocation; a failed
+				// call leaves it zero again, as it found it.
+				inPlace := v.IsZero()
+				u := v.Addr()
+				if !inPlace {
+					u = reflect.New(v.Type())
+				}
+				if err := part.field.unmarshalText(u.UnsafePointer(), val); err != nil {
+					if inPlace {
+						v.SetZero()
+					}
+					return ConversionError{
+						Key:   path,
+						Type:  t,
+						Index: -1,
+						Err:   err,
+					}
+				}
+				if !inPlace {
+					v.Set(reflect.Indirect(u))
+				}
+			} else {
+				// If the value implements the encoding.TextUnmarshaler interface
+				// apply UnmarshalText as the converter, binding it to the
+				// live value. As above, a failed call leaves a zero v zero.
+				wasZero := v.IsZero()
+				if err := allocPromoting(v, used); err != nil {
+					return err
+				}
+				um, _ := reflect.TypeAssert[encoding.TextUnmarshaler](v)
+				if err := um.UnmarshalText([]byte(val)); err != nil {
+					if wasZero {
+						v.SetZero()
+					}
+					return ConversionError{
+						Key:   path,
+						Type:  t,
+						Index: -1,
+						Err:   err,
+					}
+				}
+			}
+		} else if val == "" {
+			// Clear only what a value could set: a struct's own key must not
+			// reach the fields no key names.
+			if d.zeroEmpty && getBuiltinConverter(t.Kind()) != nil {
+				v.Set(reflect.Zero(t))
+			}
+		} else if handled, ok := setBuiltinKind(v, t.Kind(), val); handled {
+			if !ok {
+				return ConversionError{
+					Key:   path,
+					Type:  t,
+					Index: -1,
+				}
+			}
+		} else {
+			return converterNotFoundError{Type: t}
+		}
+	}
+	return nil
+}
+
+var textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+
+// allocPromoting allocates the nil embedded pointers that a struct v can have
+// its UnmarshalText from, which would be called on nil otherwise. outer are the
+// types v is embedded in: one met again promotes nothing more.
+func allocPromoting(v reflect.Value, used *int, outer ...reflect.Type) error {
+	t := v.Type()
+	if t.Kind() != reflect.Struct || slices.Contains(outer, t) {
+		return nil
+	}
+	for i := range t.NumField() {
+		field, embedded := t.Field(i), v.Field(i)
+		if !field.Anonymous || !field.Type.Implements(textUnmarshalerType) {
+			continue
+		}
+		if embedded.Kind() == reflect.Pointer {
+			if embedded.IsNil() {
+				if !embedded.CanSet() {
+					continue
+				}
+				if err := charge(used, 1, field.Type.Elem().Size()); err != nil {
+					return err
+				}
+				embedded.Set(reflect.New(field.Type.Elem()))
+			}
+			embedded = embedded.Elem()
+		}
+		if err := allocPromoting(embedded, used, append(outer, t)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// decodeBoxedSlice decodes values into a new slice of type t whose elements have
+// to round-trip through a reflect.Value, because of a custom converter or pointer
+// elements. Each growth of the slice counts toward used, as growTracker counts
+// it, before it is allocated, and so does the value behind each pointer element.
+func (d *Decoder) decodeBoxedSlice(t, elemT reflect.Type, path string, values []string, conv valueConverter, isPtrElem bool, used *int) (reflect.Value, error) {
+	limit := len(values) // a value yields at most one item more than it has commas
+	for _, value := range values {
+		limit += strings.Count(value, ",")
 	}
 	var sl reflect.Value
 	var base unsafe.Pointer // sl's first element, where pointer elements are stored
 	room, n := 0, 0
 	// slot returns the index of the next slot, growing sl when it is full, once
 	// extra bytes, the value a pointer element is about to point to, count
-	// toward grow too.
+	// toward used too.
 	slot := func(extra uintptr) (int, error) {
 		if n == room {
 			if n == limit {
@@ -2346,7 +2692,7 @@ func (d *Decoder) decodeBoxedSlice(v reflect.Value, t, elemT reflect.Type, path 
 				return 0, errValuesChanged
 			}
 			var err error
-			if sl, err = growSlice(sl, t, limit, grow); err != nil {
+			if sl, err = growSlice(sl, t, limit, used); err != nil {
 				return 0, err
 			}
 			room = sl.Len()
@@ -2355,7 +2701,7 @@ func (d *Decoder) decodeBoxedSlice(v reflect.Value, t, elemT reflect.Type, path 
 			}
 		}
 		if extra != 0 {
-			if err := grow.charge(1, extra); err != nil {
+			if err := charge(used, 1, extra); err != nil {
 				return 0, err
 			}
 		}
@@ -2371,28 +2717,9 @@ func (d *Decoder) decodeBoxedSlice(v reflect.Value, t, elemT reflect.Type, path 
 		if value == "" {
 			if d.zeroEmpty {
 				if _, err := slot(0); err != nil { // stays zero
-					return err
+					return reflect.Value{}, err
 				}
 			}
-			continue
-		}
-		if m.IsValid {
-			// Only pointer elements get here, so u itself is the element.
-			i, err := slot(pointee)
-			if err != nil {
-				return err
-			}
-			u := reflect.New(elemT)
-			um, _ := reflect.TypeAssert[encoding.TextUnmarshaler](u)
-			if err := um.UnmarshalText([]byte(value)); err != nil {
-				return ConversionError{
-					Key:   path,
-					Type:  t,
-					Index: key,
-					Err:   err,
-				}
-			}
-			storePointer(base, i, u)
 			continue
 		}
 		// conv.convert, spelled out: it is too big to inline, and this
@@ -2407,13 +2734,13 @@ func (d *Decoder) decodeBoxedSlice(v reflect.Value, t, elemT reflect.Type, path 
 		if err == nil && item.IsValid() {
 			i, err := slot(pointee)
 			if err != nil {
-				return err
+				return reflect.Value{}, err
 			}
 			setConvertedItem(sl, base, i, item, elemT, isPtrElem)
 			continue
 		}
 		if strings.IndexByte(value, ',') == -1 {
-			return ConversionError{
+			return reflect.Value{}, ConversionError{
 				Key:   path,
 				Type:  elemT,
 				Index: key,
@@ -2427,17 +2754,17 @@ func (d *Decoder) decodeBoxedSlice(v reflect.Value, t, elemT reflect.Type, path 
 			if value == "" {
 				if d.zeroEmpty {
 					if _, err := slot(0); err != nil {
-						return err
+						return reflect.Value{}, err
 					}
 				}
 			} else if item, err := conv.convert(value); err == nil && item.IsValid() {
 				i, err := slot(pointee)
 				if err != nil {
-					return err
+					return reflect.Value{}, err
 				}
 				setConvertedItem(sl, base, i, item, elemT, isPtrElem)
 			} else {
-				return ConversionError{
+				return reflect.Value{}, ConversionError{
 					Key:   path,
 					Type:  elemT,
 					Index: key,
@@ -2451,8 +2778,7 @@ func (d *Decoder) decodeBoxedSlice(v reflect.Value, t, elemT reflect.Type, path 
 	} else if n < room {
 		sl = sl.Slice(0, n)
 	}
-	v.Set(sl)
-	return nil
+	return sl, nil
 }
 
 // setConvertedItem converts the result of a builtin or custom converter to the
@@ -2517,13 +2843,21 @@ func storePointer(base unsafe.Pointer, i int, p reflect.Value) {
 const sliceBudget = 4 << 10
 
 // decodeUnmarshalerSlice unmarshals each value into an element of a detached
-// slice, which is set on v only if all succeed. Empty values are skipped unless
-// ZeroEmpty is set.
-func (d *Decoder) decodeUnmarshalerSlice(v reflect.Value, t reflect.Type, path string, values []string, grow *growTracker) error {
-	var sl reflect.Value
-	var base unsafe.Pointer // sl's first element
+// slice, or into a new value for a pointer element to point to. The slice is set
+// on v, the slice of type t that f describes, only if all succeed. Empty values
+// are skipped unless ZeroEmpty is set. What is allocated counts toward used as
+// in decodeBoxedSlice.
+func (d *Decoder) decodeUnmarshalerSlice(v reflect.Value, t reflect.Type, path string, f *fieldInfo, values []string, used *int) error {
+	var base unsafe.Pointer // the first element
 	elemT := t.Elem()
-	size := elemT.Size()
+	size, isPtrElem := elemT.Size(), elemT.Kind() == reflect.Pointer
+	if isPtrElem {
+		elemT = elemT.Elem()
+	}
+	var texts textCopies
+	for _, value := range values {
+		texts.left += len(value)
+	}
 	room, i := 0, 0
 	for key, value := range values {
 		if value == "" && !d.zeroEmpty {
@@ -2531,14 +2865,21 @@ func (d *Decoder) decodeUnmarshalerSlice(v reflect.Value, t reflect.Type, path s
 		}
 		if i == room {
 			var err error
-			if sl, err = growSlice(sl, t, len(values), grow); err != nil {
+			if base, room, err = growArray(v, t, base, room, len(values), used); err != nil {
 				return err
 			}
-			room, base = sl.Len(), sl.UnsafePointer()
 		}
 		if value != "" { // an empty value kept for ZeroEmpty leaves its slot zero
-			um, _ := reflect.TypeAssert[encoding.TextUnmarshaler](reflect.NewAt(elemT, unsafe.Add(base, uintptr(i)*size)))
-			if err := um.UnmarshalText([]byte(value)); err != nil {
+			at := unsafe.Add(base, uintptr(i)*size)
+			if isPtrElem {
+				if err := charge(used, 1, elemT.Size()); err != nil {
+					return err
+				}
+				u := reflect.New(elemT)
+				storePointer(base, i, u)
+				at = u.UnsafePointer()
+			}
+			if err := f.textAt(at).UnmarshalText(texts.copy(value)); err != nil {
 				return ConversionError{
 					Key:   path,
 					Type:  t,
@@ -2550,29 +2891,61 @@ func (d *Decoder) decodeUnmarshalerSlice(v reflect.Value, t reflect.Type, path s
 		i++
 	}
 	if room == 0 {
-		sl = reflect.MakeSlice(t, 0, 0)
-	} else if i < room {
-		sl = sl.Slice(0, i)
+		v.Set(reflect.MakeSlice(t, 0, 0))
+		return nil
 	}
-	v.Set(sl)
+	*(*unsafeSlice)(unsafe.Pointer(v.UnsafeAddr())) = unsafeSlice{base, i, room}
 	return nil
 }
 
-// growSlice returns sl with more room, the budget at first and then doubled, up
-// to limit. Each growth counts toward grow before it is allocated, as the
-// client chooses how far it goes.
-func growSlice(sl reflect.Value, t reflect.Type, limit int, grow *growTracker) (reflect.Value, error) {
-	size := t.Elem().Size()
-	var n int
-	if sl.IsValid() {
-		n = 2 * sl.Len()
-	} else if size == 0 {
-		n = limit
-	} else {
-		n = max(1, sliceBudget/int(size))
+// roomAfter returns how many elements of the given size a slice gets room for when it needs
+// more than for n of them: as many as the budget holds at first, and then twice as many, up
+// to limit. The client chooses how far that goes.
+func roomAfter(n, limit int, size uintptr) int {
+	switch {
+	case n > 0:
+		return min(2*n, limit)
+	case size == 0:
+		return limit
 	}
-	n = min(n, limit)
-	if err := grow.charge(n, size); err != nil {
+	return min(max(1, sliceBudget/int(size)), limit)
+}
+
+// growArray returns the array of a slice of type t with more room than the one at base, which
+// has room for n elements and is nil at first, and how many it has room for, see roomAfter.
+// That counts toward used before it is allocated. v is a slice of that type, which stays as it
+// is.
+func growArray(v reflect.Value, t reflect.Type, base unsafe.Pointer, n, limit int, used *int) (unsafe.Pointer, int, error) {
+	room := roomAfter(n, limit, t.Elem().Size())
+	if err := charge(used, room, t.Elem().Size()); err != nil {
+		return nil, 0, err
+	}
+	// Grow allocates nothing else, where reflect.MakeSlice does so for the slice.
+	s := (*unsafeSlice)(unsafe.Pointer(v.UnsafeAddr()))
+	before := *s
+	*s = unsafeSlice{}
+	v.Grow(room)
+	array := s.data
+	if n > 0 {
+		old := reflect.New(t)
+		*(*unsafeSlice)(old.UnsafePointer()) = unsafeSlice{base, n, n}
+		v.SetLen(n)
+		reflect.Copy(v, old.Elem())
+	}
+	*s = before
+	return array, room, nil
+}
+
+// growSlice returns sl with more room, the budget at first and then doubled, up
+// to limit. Each growth counts toward used before it is allocated, as the
+// client chooses how far it goes.
+func growSlice(sl reflect.Value, t reflect.Type, limit int, used *int) (reflect.Value, error) {
+	n, size := 0, t.Elem().Size()
+	if sl.IsValid() {
+		n = sl.Len()
+	}
+	n = roomAfter(n, limit, size)
+	if err := charge(used, n, size); err != nil {
 		return sl, err
 	}
 	grown := reflect.MakeSlice(t, n, n)
@@ -2583,17 +2956,19 @@ func growSlice(sl reflect.Value, t reflect.Type, limit int, grow *growTracker) (
 }
 
 // decodeBuiltinSlice decodes values into the slice field v of type t whose
-// elements are of a builtin-convertible kind. It parses directly into a slice
-// of the unnamed type of that kind, which has t's layout whatever t and its
-// elements are named, and so avoids boxing every element in a reflect.Value.
-// The slice is built detached and assigned to v only when every value parsed,
-// matching the all-or-nothing behavior of the generic path.
+// elements are of a builtin-convertible kind, or point to such (see
+// setPointers). It parses directly into a slice of the unnamed type of that
+// kind, which has t's layout whatever t and its elements are named, and so
+// avoids boxing every element in a reflect.Value. The slice is built detached
+// and assigned to v only when every value parsed, matching the all-or-nothing
+// behavior of the generic path.
 //
 // A value that fails to parse as a whole is retried as a comma-separated list.
 // For non-string kinds a value containing a comma can never parse as a whole,
 // because no builtin syntax admits commas (a test pins this), and string values
-// always parse. So the item boundaries are known upfront. The slice is sized by
-// a cheap comma count, an upper bound since empty items may be skipped, and
+// always parse. So the commas tell where the items end, and that every value is
+// one item needs no look at them if all parse. The slice is sized by the number
+// of commas and values, an upper bound since empty items may be skipped, and
 // truncated to the filled length at the end. When at least half of it, and more
 // than sliceBudget, is left unfilled, it is copied to a slice of the filled
 // length, so that the result does not pin the rest.
@@ -2601,77 +2976,196 @@ func growSlice(sl reflect.Value, t reflect.Type, limit int, grow *growTracker) (
 // The client chooses that count, so what it reserves counts toward grow before
 // it is allocated, and so does such a copy.
 func (d *Decoder) decodeBuiltinSlice(v reflect.Value, t reflect.Type, path string, values []string, grow *growTracker) error {
-	elemT := t.Elem()
-	k := elemT.Kind()
-	split := k != reflect.String
-
-	n := len(values)
-	if split {
-		for _, value := range values {
-			n += strings.Count(value, ",")
-		}
-		// The counts already say whether any value holds a separator, so
-		// when none does the per-value scans below have nothing to find.
-		split = n > len(values)
-	}
-	if err := grow.charge(n, builtinKindSize[k]); err != nil {
-		return err
-	}
-
-	// The budget and the field stay out of the loops, which measured slower
-	// for every parameter they carried.
-	z := d.zeroEmpty
-	switch k {
-	case reflect.String:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeString)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Int:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeInt)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Int8:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeInt8)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Int16:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeInt16)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Int32:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeInt32)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Int64:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeInt64)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Uint:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeUint)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Uint8:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeUint8)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Uint16:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeUint16)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Uint32:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeUint32)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Uint64:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeUint64)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Float32:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeFloat32)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Float64:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeFloat64)
-		return storeNativeSlice(v, out, err, n, grow)
-	case reflect.Bool:
-		out, err := decodeNativeSlice(z, path, values, elemT, n, split, parseNativeBool)
-		return storeNativeSlice(v, out, err, n, grow)
-	}
-	// No kind without a builtin converter is dispatched here.
-	return converterNotFoundError{Type: elemT}
+	// v is settable (decode returns before reaching here for a field it cannot
+	// set), so its address will do.
+	return d.setSlice(unsafe.Pointer(v.UnsafeAddr()), t, t.Elem().Kind(), path, values, &grow.used)
 }
 
-// builtinKindSize is the size of an element of each kind a builtin converter
-// decodes. decodeBuiltinSlice charges it without asking the element type, as a
-// named type has the size of its kind.
+// setSlice is decodeBuiltinSlice for the slice of type t at the address at, with
+// elements of kind k. used is growTracker.used.
+func (d *Decoder) setSlice(at unsafe.Pointer, t reflect.Type, k reflect.Kind, path string, values []string, used *int) error {
+	if k == reflect.Pointer {
+		return d.setPointers(at, t, path, values, used)
+	}
+
+	// If neither the first value nor the last holds a comma, most likely none does. Then
+	// each is taken for one item, and those between are looked at only if one does not
+	// parse.
+	n, split := len(values), false
+	if n > 0 && k != reflect.String {
+		commas := commasIn(values[0])
+		if n > 1 {
+			commas += commasIn(values[n-1])
+		}
+		if commas > 0 {
+			n, split = n+commas+commasBetween(values), true
+		}
+	}
+	before := *used
+	for {
+		if err := charge(used, n, builtinKindSize[k]); err != nil {
+			return err
+		}
+
+		// The budget and the field stay out of the loops, which measured slower
+		// for every parameter they carried.
+		z, bad := d.zeroEmpty, 0
+		switch k {
+		case reflect.String:
+			if z || !slices.Contains(values, "") {
+				// Every value is an element as it is.
+				out := make([]string, n)
+				copy(out, values)
+				*(*[]string)(at) = out
+				return nil
+			}
+			out, _ := decodeNativeSlice(z, values, n, false, parseNativeString)
+			return storeNativeSlice(at, out, n, used)
+		case reflect.Int:
+			var out []int
+			if out, bad = decodeIntegers[int](z, values, n, split); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Int8:
+			var out []int8
+			if out, bad = decodeIntegers[int8](z, values, n, split); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Int16:
+			var out []int16
+			if out, bad = decodeIntegers[int16](z, values, n, split); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Int32:
+			var out []int32
+			if out, bad = decodeIntegers[int32](z, values, n, split); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Int64:
+			var out []int64
+			if out, bad = decodeIntegers[int64](z, values, n, split); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Uint:
+			var out []uint
+			if out, bad = decodeIntegers[uint](z, values, n, split); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Uint8:
+			var out []uint8
+			if out, bad = decodeIntegers[uint8](z, values, n, split); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Uint16:
+			var out []uint16
+			if out, bad = decodeIntegers[uint16](z, values, n, split); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Uint32:
+			var out []uint32
+			if out, bad = decodeIntegers[uint32](z, values, n, split); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Uint64:
+			var out []uint64
+			if out, bad = decodeIntegers[uint64](z, values, n, split); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Float32:
+			var out []float32
+			if out, bad = decodeNativeSlice(z, values, n, split, parseNativeFloat32); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Float64:
+			var out []float64
+			if out, bad = decodeNativeSlice(z, values, n, split, parseNativeFloat64); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		case reflect.Bool:
+			var out []bool
+			if out, bad = decodeNativeSlice(z, values, n, split, parseNativeBool); bad < 0 {
+				return storeNativeSlice(at, out, n, used)
+			}
+		default:
+			// No kind without a builtin converter is dispatched here.
+			return converterNotFoundError{Type: t.Elem()}
+		}
+		if !split {
+			if commas := commasBetween(values); commas > 0 {
+				n, split, *used = n+commas, true, before
+				continue
+			}
+		}
+		return ConversionError{Key: path, Type: t.Elem(), Index: bad}
+	}
+}
+
+// commasBetween returns the number of commas in the values between the first and the last.
+func commasBetween(values []string) (n int) {
+	for i := 1; i < len(values)-1; i++ {
+		n += commasIn(values[i])
+	}
+	return n
+}
+
+// commasIn returns the number of commas in value.
+func commasIn(value string) (n int) {
+	if len(value) > 8 {
+		return strings.Count(value, ",")
+	}
+	// Most are this short, and done with before strings.Count has begun.
+	for i := range len(value) {
+		if value[i] == ',' {
+			n++
+		}
+	}
+	return n
+}
+
+// setPointers is setSlice for a slice of pointers to scalars. It lays numbers and
+// bools out in one array, where decodeBoxedSlice allocates each on its own. It
+// does not do so for strings: a caller that keeps one of the pointers would keep
+// the text of all of them.
+//
+// decodeBoxedSlice still decodes the lists whose length only their content
+// tells, as they hold commas or empty values, and those it takes in steps
+// because they are long or the budget is nearly spent.
+func (d *Decoder) setPointers(at unsafe.Pointer, t reflect.Type, path string, values []string, used *int) error {
+	const word = unsafe.Sizeof(at)
+	elemT := t.Elem().Elem()
+	k, n := elemT.Kind(), len(values)
+	size := builtinKindSize[k]
+	if n > sliceBudget/int(word) ||
+		slices.ContainsFunc(values, func(value string) bool { return value == "" || strings.IndexByte(value, ',') != -1 }) ||
+		charge(used, n, word+size) != nil {
+		sl, err := d.decodeBoxedSlice(t, elemT, path, values, valueConverter{plain: getBuiltinConverter(k)}, true, used)
+		if err == nil {
+			*(*[]unsafe.Pointer)(at) = unsafe.Slice((*unsafe.Pointer)(sl.UnsafePointer()), sl.Cap())[:sl.Len()]
+		}
+		return err
+	}
+	out := make([]unsafe.Pointer, n)
+	if k == reflect.String {
+		for i, value := range values {
+			out[i] = unsafe.Pointer(&value)
+		}
+	} else {
+		// Words align every such kind, and hold no pointers, as none of them does.
+		scalars := unsafe.Pointer(unsafe.SliceData(make([]uint64, (uintptr(n)*size+7)/8)))
+		for i, value := range values {
+			p := unsafe.Add(scalars, uintptr(i)*size)
+			if !setScalar(p, k, value) {
+				return ConversionError{Key: path, Type: elemT, Index: i}
+			}
+			out[i] = p
+		}
+	}
+	*(*[]unsafe.Pointer)(at) = out
+	return nil
+}
+
+// builtinKindSize is the size of a scalar of each kind that has a builtin
+// converter. A named type has the size of its kind, so no type has to be asked.
 var builtinKindSize = [...]uintptr{
 	reflect.Bool:    unsafe.Sizeof(false),
 	reflect.Int:     unsafe.Sizeof(int(0)),
@@ -2689,31 +3183,34 @@ var builtinKindSize = [...]uintptr{
 	reflect.String:  unsafe.Sizeof(""),
 }
 
-// isNativeSlice reports whether t is a slice whose elements are of a kind with
-// a builtin converter, named or not. decodeBuiltinSlice decodes such a slice
-// into one of the unnamed type of that kind, as the two share a layout.
+// isNativeSlice reports whether t is a slice whose elements, or what they point
+// to, are of a kind with a builtin converter, named or not. decodeBuiltinSlice
+// decodes into the unnamed type of that kind, as the two share a layout.
 func isNativeSlice(t reflect.Type) bool {
-	return t.Kind() == reflect.Slice && getBuiltinConverter(t.Elem().Kind()) != nil
+	return t.Kind() == reflect.Slice && getBuiltinConverter(indirectType(t.Elem()).Kind()) != nil
 }
 
 // decodeNativeSlice decodes values for a slice field whose elements are of T's
 // kind. It parses into a native slice and returns it only if every value parsed
-// (all-or-nothing), for storeNativeSlice to set. n is the precomputed upper
-// bound on the elements, and elemT the field's element type, which an error
-// names.
-func decodeNativeSlice[T any](zeroEmpty bool, path string, values []string, elemT reflect.Type, n int, split bool, parse func(string) (T, bool)) ([]T, error) {
+// (all-or-nothing), for storeNativeSlice to set, with an index of -1. Otherwise
+// it returns the index of the first value that did not. n is the precomputed
+// upper bound on the elements, and split tells whether a value can hold more
+// than one.
+func decodeNativeSlice[T any](zeroEmpty bool, values []string, n int, split bool, parse func(string) (T, bool)) ([]T, int) {
 	out := make([]T, 0, n)
 	var zero T
-	for key, value := range values {
+	for i, value := range values {
 		switch {
 		case value == "":
 			if zeroEmpty {
 				out = append(out, zero)
 			}
-		case split && strings.IndexByte(value, ',') != -1:
-			for rest, more := value, true; more; {
-				var item string
-				item, rest, more = utils.CutByte(rest, ',')
+		case split:
+			// Items are short, mostly, so a plain loop finds their ends soonest.
+			for start, end := 0, 0; start <= len(value); start = end + 1 {
+				for end = start; end < len(value) && value[end] != ','; end++ {
+				}
+				item := value[start:end]
 				if item == "" {
 					if zeroEmpty {
 						out = append(out, zero)
@@ -2722,56 +3219,96 @@ func decodeNativeSlice[T any](zeroEmpty bool, path string, values []string, elem
 				}
 				ev, ok := parse(item)
 				if !ok {
-					return nil, ConversionError{
-						Key:   path,
-						Type:  elemT,
-						Index: key,
-					}
+					return nil, i
 				}
 				out = append(out, ev)
 			}
 		default:
 			ev, ok := parse(value)
 			if !ok {
-				return nil, ConversionError{
-					Key:   path,
-					Type:  elemT,
-					Index: key,
-				}
+				return nil, i
 			}
 			out = append(out, ev)
 		}
 	}
-	return out, nil
+	return out, -1
 }
 
-// storeNativeSlice sets out on the field v, a slice of T's kind, unless err
-// says the values did not parse. out is what decodeNativeSlice kept of the n
-// elements the counts reserved. As in decodeBuiltinSlice, a list that leaves at
-// least half of the reservation, and more than sliceBudget, unfilled is set as
-// a copy counted toward grow, because a truncation would pin the whole array.
-// An empty one is copied too, and stays non-nil while holding no array.
-func storeNativeSlice[T any](v reflect.Value, out []T, err error, n int, grow *growTracker) error {
-	if err != nil {
-		return err
+// decodeIntegers is decodeNativeSlice for integers. Between commas they are a few digits,
+// mostly, which the loop that finds the end of an item reads as it goes. All others are left
+// to utils, and so are values that are one item each: its parsers take about as long for any
+// number of digits, where the end of a loop would be mispredicted.
+func decodeIntegers[T integer](zeroEmpty bool, values []string, n int, split bool) ([]T, int) {
+	out := make([]T, 0, n)
+	for at, value := range values {
+		if !split && value != "" {
+			// This is parseInteger, which is too big for the compiler to inline.
+			var number T
+			ok := false
+			if T(0)-1 > 0 {
+				u, err := utils.ParseUint(value)
+				number = T(u)
+				ok = err == nil && uint64(number) == u
+			} else {
+				i, err := utils.ParseInt(value)
+				number = T(i)
+				ok = err == nil && int64(number) == i
+			}
+			if !ok {
+				return nil, at
+			}
+			out = append(out, number)
+			continue
+		}
+		for i := 0; i <= len(value); i++ {
+			start, digits := i, uint64(0)
+			for ; i < len(value) && value[i]-'0' <= 9; i++ {
+				digits = digits*10 + uint64(value[i]-'0')
+			}
+			// A uint64 holds any 19 digits.
+			if number := T(digits); i > start && i-start <= 19 && (i == len(value) || value[i] == ',') &&
+				number >= 0 && uint64(number) == digits {
+				out = append(out, number)
+				continue
+			}
+			for ; i < len(value) && value[i] != ','; i++ {
+			}
+			if i == start {
+				if zeroEmpty {
+					out = append(out, 0)
+				}
+				continue
+			}
+			number, ok := parseInteger[T](value[start:i])
+			if !ok {
+				return nil, at
+			}
+			out = append(out, number)
+		}
 	}
+	return out, -1
+}
+
+// storeNativeSlice stores out in the field at the address at, a slice of T's
+// kind. out is what decodeNativeSlice kept of the n elements the counts
+// reserved. As in decodeBuiltinSlice, a list that leaves at least half of the
+// reservation, and more than sliceBudget, unfilled is set as a copy that used
+// counts, because a truncation would pin the whole array. An empty one is copied
+// too, and stays non-nil while holding no array.
+func storeNativeSlice[T any](at unsafe.Pointer, out []T, n int, used *int) error {
 	if size := unsafe.Sizeof(*new(T)); len(out) == 0 || len(out) <= n/2 && uintptr(n-len(out))*size > sliceBudget {
-		if err := grow.charge(len(out), size); err != nil {
+		if err := charge(used, len(out), size); err != nil {
 			return err
 		}
 		kept := make([]T, len(out))
 		copy(kept, out)
 		out = kept
 	}
-	// v's type is []T, or a slice type of the same layout: a named slice
-	// type, or one of a named type of T's kind (the dispatch switch
-	// guarantees it). v is settable (decode returns before reaching here for
-	// a field it cannot set), so assign through a typed pointer to it: no
-	// reflect.ValueOf escape and no Set assignability checks. The pointer
-	// comes from UnsafeAddr rather than Addr().Interface(), which resolved the
-	// pointer type on every call and measured a fifth of the whole
-	// assignment's cost.
-	*(*[]T)(unsafe.Pointer(v.UnsafeAddr())) = out
+	// The field's type is []T, or a slice type of the same layout: a named slice
+	// type, or one of a named type of T's kind (the dispatch switch guarantees
+	// it). So assign through a typed pointer to it: no reflect.ValueOf escape
+	// and no Set assignability checks.
+	*(*[]T)(at) = out
 	return nil
 }
 
@@ -2931,12 +3468,27 @@ func appendError(m MultiError, key string, err error) MultiError {
 	return m
 }
 
+// appendUnknown adds to m that key names no field. A key can come any number of
+// times, but only the first takes an error.
+func appendUnknown(m MultiError, key string) MultiError {
+	if m == nil {
+		m = make(MultiError)
+	}
+	if m[key] == nil {
+		m[key] = UnknownKeyError{Key: key}
+	}
+	return m
+}
+
+// mergeErrors adds the errors in src to dst, other than for keys that have one there,
+// and returns that. With nothing in dst it returns src itself, which the caller has
+// no more use for.
 func mergeErrors(dst, src MultiError) MultiError {
 	if len(src) == 0 {
 		return dst
 	}
 	if dst == nil {
-		dst = make(MultiError, len(src))
+		return src
 	}
 	for key, err := range src {
 		if dst[key] == nil {

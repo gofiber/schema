@@ -203,56 +203,6 @@ func convertUint64(value string) reflect.Value {
 
 func parseNativeString(s string) (string, bool) { return s, true }
 
-func parseNativeInt(s string) (int, bool) {
-	n, err := utils.ParseInt(s)
-	return int(n), err == nil && int64(int(n)) == n
-}
-
-func parseNativeInt8(s string) (int8, bool) {
-	n, err := utils.ParseInt8(s)
-	return n, err == nil
-}
-
-func parseNativeInt16(s string) (int16, bool) {
-	n, err := utils.ParseInt16(s)
-	return n, err == nil
-}
-
-func parseNativeInt32(s string) (int32, bool) {
-	n, err := utils.ParseInt32(s)
-	return n, err == nil
-}
-
-func parseNativeInt64(s string) (int64, bool) {
-	n, err := utils.ParseInt(s)
-	return n, err == nil
-}
-
-func parseNativeUint(s string) (uint, bool) {
-	n, err := utils.ParseUint(s)
-	return uint(n), err == nil && uint64(uint(n)) == n
-}
-
-func parseNativeUint8(s string) (uint8, bool) {
-	n, err := utils.ParseUint8(s)
-	return n, err == nil
-}
-
-func parseNativeUint16(s string) (uint16, bool) {
-	n, err := utils.ParseUint16(s)
-	return n, err == nil
-}
-
-func parseNativeUint32(s string) (uint32, bool) {
-	n, err := utils.ParseUint32(s)
-	return n, err == nil
-}
-
-func parseNativeUint64(s string) (uint64, bool) {
-	n, err := utils.ParseUint(s)
-	return n, err == nil
-}
-
 func parseNativeFloat32(s string) (float32, bool) {
 	f, err := utils.ParseFloat32(s)
 	return f, err == nil
@@ -271,6 +221,21 @@ func parseNativeBool(s string) (bool, bool) {
 	return b, err == nil
 }
 
+// integer is any of the integer types that have a builtin converter.
+type integer interface {
+	int | int8 | int16 | int32 | int64 | uint | uint8 | uint16 | uint32 | uint64
+}
+
+// parseInteger is what they are for the integer kinds.
+func parseInteger[T integer](s string) (T, bool) {
+	if T(0)-1 > 0 {
+		n, err := utils.ParseUint(s)
+		return T(n), err == nil && uint64(T(n)) == n
+	}
+	n, err := utils.ParseInt(s)
+	return T(n), err == nil && int64(T(n)) == n
+}
+
 // setScalar parses val and stores it at p, a settable field of the builtin kind
 // k. The field's type may be a named one, which has the layout of its kind's
 // own. It does what setBuiltinKind does through a reflect.Value. It reports
@@ -284,41 +249,41 @@ func setScalar(p unsafe.Pointer, k reflect.Kind, val string) bool {
 		b, ok := parseNativeBool(val)
 		return put(p, b, ok)
 	case reflect.Int:
-		n, ok := parseNativeInt(val)
-		return put(p, n, ok)
+		n, err := utils.ParseNativeInt(val)
+		return put(p, n, err == nil)
 	case reflect.Int8:
-		n, ok := parseNativeInt8(val)
-		return put(p, n, ok)
+		n, err := utils.ParseInt8(val)
+		return put(p, n, err == nil)
 	case reflect.Int16:
-		n, ok := parseNativeInt16(val)
-		return put(p, n, ok)
+		n, err := utils.ParseInt16(val)
+		return put(p, n, err == nil)
 	case reflect.Int32:
-		n, ok := parseNativeInt32(val)
-		return put(p, n, ok)
+		n, err := utils.ParseInt32(val)
+		return put(p, n, err == nil)
 	case reflect.Int64:
-		n, ok := parseNativeInt64(val)
-		return put(p, n, ok)
+		n, err := utils.ParseInt(val)
+		return put(p, n, err == nil)
 	case reflect.Uint:
-		n, ok := parseNativeUint(val)
-		return put(p, n, ok)
+		n, err := utils.ParseNativeUint(val)
+		return put(p, n, err == nil)
 	case reflect.Uint8:
-		n, ok := parseNativeUint8(val)
-		return put(p, n, ok)
+		n, err := utils.ParseUint8(val)
+		return put(p, n, err == nil)
 	case reflect.Uint16:
-		n, ok := parseNativeUint16(val)
-		return put(p, n, ok)
+		n, err := utils.ParseUint16(val)
+		return put(p, n, err == nil)
 	case reflect.Uint32:
-		n, ok := parseNativeUint32(val)
-		return put(p, n, ok)
+		n, err := utils.ParseUint32(val)
+		return put(p, n, err == nil)
 	case reflect.Uint64:
-		n, ok := parseNativeUint64(val)
-		return put(p, n, ok)
+		n, err := utils.ParseUint(val)
+		return put(p, n, err == nil)
 	case reflect.Float32:
-		f, ok := parseNativeFloat32(val)
-		return put(p, f, ok)
+		f, err := utils.ParseFloat32(val)
+		return put(p, f, err == nil)
 	case reflect.Float64:
-		f, ok := parseNativeFloat64(val)
-		return put(p, f, ok)
+		f, err := utils.ParseFloat64(val)
+		return put(p, f, err == nil)
 	}
 	return false
 }

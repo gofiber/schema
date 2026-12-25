@@ -3,6 +3,7 @@ package schema
 import (
 	"encoding/binary"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"unsafe"
@@ -21,80 +22,27 @@ import (
 // elementPlan is what a struct must satisfy as a slice element: its required
 // groups, less those that no finite input could provide.
 type elementPlan struct {
-	info   *structInfo
-	checks []elementCheck
-}
-
-// elementCheck is one required group of an elementPlan.
-type elementCheck struct {
-	chain []int  // the field's index chain from the element's struct
-	key   string // the group's key, which errors name below the element's
-	whole bool   // the field is decoded as a whole, see fieldReachable
-	// ends and below are how a key that ends at the field, or one below it,
-	// counts as empty: by its last value, by having no file, or only by having
-	// no value at all (see isEmpty). A key below a map field gives one entry,
-	// judged as the map's value type is.
-	ends, below emptiness
-	// assigns is set if a key can end at the field, as it can for all but a map
-	// field.
-	assigns bool
-}
-
-// emptiness is how isEmpty tells that a value of a type is empty.
-type emptiness uint8
-
-const (
-	emptyWithoutValues emptiness = iota // only when there is no value
-	emptyLastValue                      // when the last value is empty: a scalar
-	emptyWithoutFile                    // unless the value is a file
-)
-
-// emptinessOf returns how isEmpty tells that a value of t is empty.
-func emptinessOf(t reflect.Type) emptiness {
-	switch {
-	case isMultipartField(t):
-		return emptyWithoutFile
-	case isEmpty(t, []string{""}):
-		return emptyLastValue
-	}
-	return emptyWithoutValues
-}
-
-// empty reports what isEmpty would for values of a type that m describes.
-func (m emptiness) empty(values []string) bool {
-	switch {
-	case len(values) == 0:
-		return true
-	case m == emptyLastValue:
-		return values[len(values)-1] == ""
-	case m == emptyWithoutFile:
-		return !isFileValue(values)
-	}
-	return false
+	info   *structMeta
+	checks []requiredGroup
 }
 
 // elementPlan returns the plan of info's struct as a slice element. The plan
 // looks at the structs of the slices that the required fields hold, and one of
 // those can be info's own, so it is worked out when first asked for and not
 // when the metadata is built.
-func (c *cache) elementPlan(info *structInfo) *elementPlan {
+func (info *structMeta) elementPlan() *elementPlan {
 	if p := info.asElement.Load(); p != nil {
 		return p
 	}
-	p := &elementPlan{info: info}
-	for gi := range info.requiredGroups {
-		g := &info.requiredGroups[gi]
-		f := g.fields[0].fieldInfo
-		// A required slice of structs that leads back to the element's own
-		// struct would require an element of it in turn, without end.
-		if f.elemStruct != nil && c.requiresBack(f.elemStruct, info.typ, map[reflect.Type]bool{}) {
-			continue
-		}
-		check := elementCheck{chain: g.index, key: g.key, whole: f.whole, ends: emptinessOf(f.typ), below: emptyWithoutValues, assigns: f.mapValue == nil}
-		if !check.assigns {
-			check.below = emptinessOf(f.typ.Elem())
-		}
-		p.checks = append(p.checks, check)
+	// A required slice of structs that leads back to the element's own struct
+	// would require an element of it in turn, without end.
+	endless := func(g requiredGroup) bool {
+		elem := g.field.elemStruct
+		return elem != nil && info.by.requiresBack(elem, info.typ, map[reflect.Type]bool{})
+	}
+	p := &elementPlan{info: info, checks: info.requiredGroups}
+	if slices.ContainsFunc(p.checks, endless) {
+		p.checks = slices.DeleteFunc(slices.Clone(p.checks), endless)
 	}
 	info.asElement.Store(p)
 	return p
@@ -112,7 +60,7 @@ func (c *cache) requiresBack(t, to reflect.Type, seen map[reflect.Type]bool) boo
 	seen[t] = true
 	info := c.get(t)
 	for gi := range info.requiredGroups {
-		if elem := info.requiredGroups[gi].fields[0].elemStruct; elem != nil && c.requiresBack(elem, to, seen) {
+		if elem := info.requiredGroups[gi].field.elemStruct; elem != nil && c.requiresBack(elem, to, seen) {
 			return true
 		}
 	}
@@ -133,10 +81,10 @@ func (c *cache) elementChecksAt(f *fieldInfo) uint8 {
 	}
 	info := c.get(f.elemStruct)
 	var checks uint8
-	if len(c.elementPlan(info).checks) > 0 {
+	if len(info.elementPlan().checks) > 0 {
 		checks |= checksHere
 	}
-	if c.checksElements(info) {
+	if info.checksElements() {
 		checks |= checksBelow
 	}
 	return checks
@@ -144,14 +92,14 @@ func (c *cache) elementChecksAt(f *fieldInfo) uint8 {
 
 // checksElements reports whether a key can name, from info, an element whose
 // plan holds a check. It is worked out when first asked.
-func (c *cache) checksElements(info *structInfo) bool {
+func (info *structMeta) checksElements() bool {
 	switch info.elementsChecked.Load() {
 	case 1:
 		return false
 	case 2:
 		return true
 	}
-	found := c.reachesCheckedElements(info, map[reflect.Type]bool{})
+	found := info.by.reachesCheckedElements(info, map[reflect.Type]bool{})
 	if found {
 		info.elementsChecked.Store(2)
 	} else {
@@ -162,7 +110,7 @@ func (c *cache) checksElements(info *structInfo) bool {
 
 // reachesCheckedElements is checksElements for the structs not yet in seen. It
 // follows the fields a path continues through, as parsePathInfo does.
-func (c *cache) reachesCheckedElements(info *structInfo, seen map[reflect.Type]bool) bool {
+func (c *cache) reachesCheckedElements(info *structMeta, seen map[reflect.Type]bool) bool {
 	if seen[info.typ] {
 		return false
 	}
@@ -176,11 +124,11 @@ func (c *cache) reachesCheckedElements(info *structInfo, seen map[reflect.Type]b
 			if t = f.elemStruct; t == nil {
 				continue
 			}
-			if len(c.elementPlan(c.get(t)).checks) > 0 {
+			if len(c.get(t).elementPlan().checks) > 0 {
 				return true
 			}
 		}
-		if t.Kind() == reflect.Struct && c.reachesCheckedElements(c.get(t), seen) {
+		if t.Kind() == reflect.Struct && c.reachesCheckedElements(c.get(t).structMeta, seen) {
 			return true
 		}
 	}
@@ -249,7 +197,7 @@ func markElements(c *cache, elems **elementChecks, grow *growTracker, parts []pa
 		if p.checks == 0 {
 			return nil // no element from here on holds a check, as in a sibling slice
 		}
-		id = appendElementID(id, p)
+		id = appendElementID(id, p.hops, p.index)
 		if p.checks&checksHere == 0 {
 			continue
 		}
@@ -257,7 +205,7 @@ func markElements(c *cache, elems **elementChecks, grow *growTracker, parts []pa
 		var plan *elementPlan
 		if e != nil && e.planField == p.field {
 			plan = e.plan // the slice the key before named, as is common
-		} else if plan = c.elementPlan(c.get(p.field.elemStruct)); e != nil {
+		} else if plan = c.get(p.field.elemStruct).elementPlan(); e != nil {
 			e.planField, e.plan = p.field, plan
 		}
 		if len(plan.checks) == 0 {
@@ -270,13 +218,10 @@ func markElements(c *cache, elems **elementChecks, grow *growTracker, parts []pa
 			e = acquireElementChecks()
 			*elems = e
 		}
-		st, err := e.element(id, plan, grow)
-		if err != nil {
+		if err := e.element(id, plan, grow); err != nil {
 			return err
 		}
-		// By the plan the element was recorded with, which sized its words: a
-		// decoder reconfigured while the call runs can hand out another.
-		e.settle(st, e.plans[st.plan], &parts[i+1], i+2 == len(parts), values, zeroEmpty)
+		e.settle(e.last, &parts[i+1], i+2 == len(parts), values, zeroEmpty)
 	}
 	return nil
 }
@@ -313,19 +258,19 @@ func (e *elementChecks) release() {
 	elementChecksPool.Put(e)
 }
 
-// appendElementID appends to id what tells the element p names apart from the
-// others. That is the field index chain p's hops walk from the struct p starts
-// in, each index plus one, then a zero and p's index.
+// appendElementID appends to id what tells the element with the index in the slice that
+// hops lead to apart from the others. That is the field index chain the hops walk from
+// the struct they start in, each index plus one, then a zero and the element's index.
 //
 // An element has this one identity whatever spelling reaches it: in another
 // case, through a promoted field or its embedded struct, or with a padded
 // index. The struct fields and indexes it names from the destination can be
 // read back from it.
-func appendElementID(id []byte, p *pathPart) []byte {
-	if len(p.hops) == 1 && len(p.hops[0].index) == 1 && p.hops[0].index[0] < 0x7f && p.index < 0x80 {
-		return append(id, byte(p.hops[0].index[0]+1), 0, byte(p.index)) // a field of the struct, a small index
+func appendElementID(id []byte, hops []pathHop, index int) []byte {
+	if len(hops) == 1 && len(hops[0].index) == 1 && hops[0].index[0] < 0x7f && index < 0x80 {
+		return append(id, byte(hops[0].index[0]+1), 0, byte(index)) // a field of the struct, a small index
 	}
-	for _, h := range p.hops {
+	for _, h := range hops {
 		for _, x := range h.index {
 			if x < 0x7f {
 				id = append(id, byte(x+1))
@@ -334,29 +279,29 @@ func appendElementID(id []byte, p *pathPart) []byte {
 			}
 		}
 	}
-	if p.index < 0x80 {
-		return append(id, 0, byte(p.index))
+	if index < 0x80 {
+		return append(id, 0, byte(index))
 	}
-	return binary.AppendUvarint(append(id, 0), uint64(p.index))
+	return binary.AppendUvarint(append(id, 0), uint64(index))
 }
 
-// element returns the state of the element whose identity is id. If no key
-// named the element before, it is recorded with plan first and counted toward
-// grow.
-func (e *elementChecks) element(id []byte, plan *elementPlan, grow *growTracker) (*elementState, error) {
+// element finds the element whose identity is id, and leaves its place in last.
+// If no key named the element before, it is recorded with plan first and counted
+// toward grow.
+func (e *elementChecks) element(id []byte, plan *elementPlan, grow *growTracker) error {
 	if e.last < len(e.elems) && e.idOf(e.last) == string(id) {
-		return &e.elems[e.last], nil
+		return nil
 	}
 	if e.index != nil {
 		if i, ok := e.index[string(id)]; ok {
 			e.last = int(i)
-			return &e.elems[i], nil
+			return nil
 		}
 	} else {
 		for i := range e.elems {
 			if e.idOf(i) == string(id) {
 				e.last = i
-				return &e.elems[i], nil
+				return nil
 			}
 		}
 	}
@@ -375,7 +320,7 @@ func (e *elementChecks) element(id []byte, plan *elementPlan, grow *growTracker)
 		cost += 2 * unsafe.Sizeof(plan)
 	}
 	if err := grow.charge(1, cost); err != nil {
-		return nil, err
+		return err
 	}
 	if planIndex < 0 {
 		planIndex = len(e.plans)
@@ -397,7 +342,7 @@ func (e *elementChecks) element(id []byte, plan *elementPlan, grow *growTracker)
 			e.index[e.idOf(i)] = int32(i)
 		}
 	}
-	return &e.elems[e.last], nil
+	return nil
 }
 
 // idOf returns the identity of element i. It aliases ids, which only grow, so a
@@ -407,66 +352,30 @@ func (e *elementChecks) idOf(i int) string {
 	return unsafe.String(unsafe.SliceData(e.ids[st.id:]), int(st.idLen))
 }
 
-// word returns the word of st that holds check bit, and the bit's mask in it.
-func (e *elementChecks) word(st *elementState, bit int) (*uint64, uint64) {
-	mask := uint64(1) << uint(bit&63)
+// word returns the word of st that holds check bit, as bit&63.
+func (e *elementChecks) word(st *elementState, bit int) *uint64 {
 	if bit < 64 {
-		return &st.provided, mask
+		return &st.provided
 	}
-	return &e.words[int(st.more)+(bit-64)>>6], mask
+	return &e.words[int(st.more)+(bit-64)>>6]
 }
 
-// settle applies values to the checks of the element st that the key reaches
-// through part, the part that starts in the element. plan is the element's
-// plan, and final tells whether part is the key's last.
+// settle applies values to the checks of element i that a key reaches through
+// part, the part that starts in the element. final tells whether that is the
+// key's last.
 //
-// The rules are the destination's. A key that ends at a check's field provides
-// it unless its value is empty. With ZeroEmpty an empty value can zero the
-// field, so the last such key decides (see markAssigned). A key below the field
-// provides it unless empty.
-func (e *elementChecks) settle(st *elementState, plan *elementPlan, part *pathPart, final bool, values []string, zeroEmpty bool) {
+// The checks are those of the plan the element was recorded with, which sized its
+// words: a decoder reconfigured while the call runs can hand out another. The
+// rules are the destination's, see requiredHit.settle.
+func (e *elementChecks) settle(i int, part *pathPart, final bool, values []string, zeroEmpty bool) {
+	st := &e.elems[i]
+	plan := e.plans[st.plan]
 	for bit := range plan.checks {
 		check := &plan.checks[bit]
-		starts, whole := hopsStartWith(part.hops, check.chain)
-		if !starts {
-			continue
-		}
-		ends := whole && final && check.assigns
-		var empty bool
-		if ends {
-			if check.ends == emptyWithoutFile && !isFileValue(values) {
-				continue // a text key assigns nothing to a file field
-			}
-			empty = check.ends.empty(values)
-		} else {
-			empty = check.below.empty(values)
-		}
-		if !empty {
-			word, mask := e.word(st, bit)
-			*word |= mask
-		} else if ends && zeroEmpty {
-			word, mask := e.word(st, bit)
-			*word &^= mask
+		if leads, _, whole := hopsLeadTo(part.hops, check.index); leads {
+			check.settledBy(whole && final).settle(e.word(st, bit), 1<<(bit&63), values, zeroEmpty)
 		}
 	}
-}
-
-// hopsStartWith reports whether the field index chain that hops walk starts
-// with chain, and whether chain is all of it.
-func hopsStartWith(hops []pathHop, chain []int) (starts, whole bool) {
-	i := 0
-	for _, h := range hops {
-		for _, x := range h.index {
-			if i == len(chain) {
-				return true, false
-			}
-			if x != chain[i] {
-				return false, false
-			}
-			i++
-		}
-	}
-	return i == len(chain), i == len(chain)
 }
 
 // missing adds to errs the checks that no key provided of each element of dst,
@@ -493,11 +402,11 @@ func (e *elementChecks) missing(c *cache, root *structInfo, dst reflect.Value, e
 			return elem.IsValid()
 		}
 		for bit := range plan.checks {
-			if word, mask := e.word(st, bit); *word&mask != 0 {
+			if *e.word(st, bit)&(1<<(bit&63)) != 0 {
 				// A key the decoder dropped, as its field cannot be set,
 				// provides nothing: the check is missing as for any key the
 				// decoder could not apply (issue #127).
-				if !plan.info.requiredUnexported || !made() || fieldReachable(elem, plan.checks[bit].chain, plan.checks[bit].whole) {
+				if !plan.info.requiredUnexported || !made() || fieldReachable(elem, plan.checks[bit].index, plan.checks[bit].field.whole) {
 					continue
 				}
 			} else if !made() {
