@@ -139,7 +139,7 @@ The field name matches case-insensitively, like any other field. Everything afte
 
 Each value is decoded as a field of the map's value type would be, so a map of single values takes the last of several values. An empty value adds no entry if the value type is a plain built-in type (a string, bool or number) and `ZeroEmpty` is not set. With any other value type, such as a slice, a pointer or a type with a converter or `encoding.TextUnmarshaler`, it adds an entry, decoded as such a field would be.
 
-A nil map is allocated on first use, and entries are added to an existing one. A map type with a registered converter or an `encoding.TextUnmarshaler` implementation is decoded as a whole from the field's own key instead.
+A nil map is allocated on first use, and entries are added to an existing one. `DecodeValues` copies the keys of entries that follow one another into shared texts of up to 512 bytes, so a key that you keep longer than its map keeps up to that much memory. A map type with a registered converter or an `encoding.TextUnmarshaler` implementation is decoded as a whole from the field's own key instead.
 
 ## Decoding key/value pairs
 
@@ -208,6 +208,8 @@ The first default that the budget refuses is reported as `default-<field>`. From
 ### How slices grow
 
 A slice that a call grows by index grows geometrically where the budget allows, including one in a slice element. A field of the destination does so from its first growth. Any other slice first grows to exactly the index plus one, and geometrically from its second growth on.
+
+`DecodeValues` knows the keys to come. Where they tell the highest index of a slice, it gets just the room for that. If that is a large part of the budget, the slice still gets there in geometric steps. For a slice in a nested struct or a slice element, only the keys that follow with no other between them count. A slice that a pointer field leads to grows as it does with `Decode`.
 
 ## Setting defaults
 

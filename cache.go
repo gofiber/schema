@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -338,54 +339,80 @@ func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error
 	if i := rootInfo.directIndex.lookup(rootInfo.direct, p); i >= 0 {
 		return rootInfo.direct[i].parts(), nil
 	}
-	return c.parseIndirect(p, rootInfo)
-}
-
-// parseIndirect is parsePathInfo for a key without a direct path.
-func (c *cache) parseIndirect(p string, rootInfo *structInfo) ([]pathPart, error) {
-	if rootInfo.maps != 0 {
-		if root := rootInfo.entryOf(p); root != nil {
-			return root, nil
-		}
-	}
-	if cached, ok := rootInfo.paths.load(p); ok {
-		return cached, nil
-	}
 	if rootInfo.missed(p) == keyUnknown {
 		return nil, errInvalidPath
+	}
+	return c.parseIndirect(p, rootInfo, 0)
+}
+
+// parseIndirect is parsePathInfo for a key that missed says is keyParsed. depth is how
+// many fields come before those of p, if that is the rest of a key.
+func (c *cache) parseIndirect(p string, rootInfo *structInfo, depth int) ([]pathPart, error) {
+	if root, _ := rootInfo.entryOf(p); root != nil {
+		return root, nil
+	}
+	// The path of a map entry is cached without the entry's key (see below), up to
+	// the dot before it. A path that ends there names no entry.
+	if cached, ok := rootInfo.paths.load(p); ok && p[len(p)-1] != '.' {
+		return cached, nil
+	}
+	if rootInfo.paths.entries.Load() {
+		if i := strings.LastIndexByte(p, '.'); i+1 < len(p) {
+			if cached, ok := rootInfo.paths.load(p[:i+1]); ok {
+				return cached, nil
+			}
+		}
 	}
 
 	struc := rootInfo.structMeta
 	var t reflect.Type
 	var field *fieldInfo
 	var index64 int64
-	// A path yields at most one hop and one part per segment. The hops of
-	// every part share one backing array, cut into capped slices as the
-	// parts are emitted.
+	// The hops of every part share one backing array, cut into capped slices as
+	// the parts are emitted.
 	var parts []pathPart
 	var hopBuf []pathHop
 	hopStart := 0
-	at := startPlace // where field lies in the struct that its part starts in
+	from, fromStart := rootInfo, 0 // the struct that the part field is in starts in, and where in p
+	at := startPlace               // of field, in that struct
 	// Only paths spelled as declared (alias or its lower case, plain indexes) are cached.
 	canonical := true
-	for keyStart, depth := 0, 0; ; depth++ {
-		if depth == maxPathDepth {
+	declared, lower := true, true // the names of the part are all spelled as declared, or all in lower case
+	for keyStart := 0; ; depth++ {
+		if depth >= maxPathDepth {
 			return nil, errPathTooDeep
 		}
 		keyEnd, segment, err := nextPathSegment(p, keyStart)
 		if err != nil {
 			return nil, errInvalidPath
 		}
-		if field = struc.get(segment); field == nil {
+		if hopStart > 0 && hopStart == len(hopBuf) {
+			// The rest names a field of an element, which mostly has a direct
+			// path there.
+			rest := p[keyStart:]
+			if i := struc.directIndex.lookup(struc.direct, rest); i >= 0 && depth+len(struc.direct[i].part.hops) <= maxPathDepth {
+				parts = append(parts, struc.direct[i].part)
+				if !canonical || !spelledAsDeclared(rest, struc.direct[i].key) {
+					return parts, nil
+				}
+				return rootInfo.keepPath(p, parts, hopBuf), nil
+			}
+		}
+		// The index of the direct paths finds a field sooner than get does, but it
+		// holds none that a path cannot end at, such as a list. With exact names,
+		// another case of the name can be that of an embedded struct instead.
+		if i := struc.directIndex.lookup(struc.direct, segment); i >= 0 && (!struc.exact || segment == struc.direct[i].key) {
+			field = struc.direct[i].part.field
+		} else if field = struc.get(segment); field == nil {
 			return nil, errInvalidPath
 		}
-		if segment != field.alias && segment != field.aliasLower {
-			canonical = false
-		}
+		isAlias, isLower := segment == field.alias, segment == field.aliasLower
+		declared, lower, canonical = declared && isAlias, lower && isLower, canonical && (isAlias || isLower)
 		if parts == nil {
-			segments := min(strings.Count(p, ".")+1, maxPathReserve)
-			parts = make([]pathPart, 0, segments)
-			hopBuf = make([]pathHop, 0, segments)
+			// The arrays grow in the rare case that a path this long needs more.
+			partCount, hopCount := pathRoom(p[:min(len(p), maxCachedPathLen)])
+			parts = make([]pathPart, 0, min(partCount, maxPathReserve))
+			hopBuf = make([]pathHop, 0, min(hopCount, maxPathReserve))
 		}
 		// Valid field. Append the hop; the field's index chain was resolved
 		// when the structInfo was built, so the decoder walks plain indices
@@ -394,17 +421,23 @@ func (c *cache) parseIndirect(p string, rootInfo *structInfo) ([]pathPart, error
 		at = at.to(struc, field)
 		if field.mapValue != nil {
 			// The rest of the path is a key of this map field, kept exactly
-			// as sent. Keys are chosen by the client, so this path is not
-			// cached: caching it would keep every key ever sent for the life
-			// of the process.
+			// as sent. Keys are chosen by the client, so the path is cached
+			// without it: caching it whole would keep every key ever sent for
+			// the life of the process. No other path ends in a dot.
 			keyStart = keyEnd + 1
 			if keyStart >= len(p) {
 				return nil, errInvalidPath
 			}
 			part := at.part(field).over(hopBuf[hopStart:len(hopBuf):len(hopBuf)])
 			part.keyStart = int32(keyStart) //nolint:gosec // G115 - no key is that long
-			part.required = len(parts) == 0 && rootInfo.providedBelow(part.hops)
-			return append(parts, part), nil
+			part.layOut(from.typ, canonical)
+			part.required = from.providedBelow(part.hops)
+			parts = append(parts, part)
+			if !canonical {
+				return parts, nil
+			}
+			rootInfo.paths.entries.Store(true)
+			return rootInfo.keepPath(p[:keyStart], parts, hopBuf), nil
 		}
 		if field.takesIndex() {
 			// Parse a special case: slices of structs.
@@ -432,12 +465,11 @@ func (c *cache) parseIndirect(p string, rootInfo *structInfo) ([]pathPart, error
 			if c := segment[0]; c == '+' || c == '-' || (c == '0' && len(segment) > 1) {
 				canonical = false
 			}
-			part := at.part(field).over(hopBuf[hopStart:len(hopBuf):len(hopBuf)])
+			part := c.listPart(from, at.part(field).over(hopBuf[hopStart:len(hopBuf):len(hopBuf)]), p[fromStart:keyEnd], keyStart-fromStart, declared || lower)
 			part.index = int(index64)
-			part.checks = c.elementChecksAt(field)
-			part.required = len(parts) == 0 && rootInfo.requires(part.hops)
+			part.keyStart = int32(keyStart) //nolint:gosec // G115 - no key is that long
 			parts = append(parts, part)
-			hopStart, at = len(hopBuf), startPlace
+			hopStart, at, declared, lower = len(hopBuf), startPlace, true, true
 
 			// Get the next struct type, dropping ptrs.
 			if field.typ.Kind() == reflect.Pointer {
@@ -467,39 +499,120 @@ func (c *cache) parseIndirect(p string, rootInfo *structInfo) ([]pathPart, error
 		if t.Kind() != reflect.Struct || field.whole {
 			return nil, errInvalidPath
 		}
-		if hopStart < len(hopBuf) { // no index led here
+		info := c.get(t)
+		if hopStart < len(hopBuf) {
 			at = at.into(field)
+		} else { // an index led here, and at is where it did
+			from, fromStart = info, keyStart
 		}
-		struc = c.get(t).structMeta
+		struc = info.structMeta
 	}
 	// Add the remaining. A part without hops means the path terminated at a
 	// slice index ("a.0"), so the decoder receives a slice element there.
 	if hops := hopBuf[hopStart:len(hopBuf):len(hopBuf)]; len(hops) > 0 {
 		part := at.part(field).over(hops)
-		part.required = len(parts) == 0 && rootInfo.requires(hops)
+		part.layOut(from.typ, canonical)
+		if len(parts) == 0 {
+			part.required = rootInfo.requires(hops)
+		}
 		parts = append(parts, part)
+	} else if field.elem != nil {
+		parts = append(parts, field.elem.direct[0].part)
 	} else {
 		parts = append(parts, pathPart{field: field, index: -1, soleIndex: -1, elem: true})
 	}
-
-	if !canonical || len(p) > maxCachedPathLen || rootInfo.paths.full() {
+	if !canonical {
 		return parts, nil
 	}
+	return rootInfo.keepPath(p, parts, hopBuf), nil
+}
+
+// listPart returns part, which leads to a list from the struct info describes, with what
+// it needs besides its hops. path starts with the names that lead to the list, and at is
+// where in it the index follows. declared tells whether they are all spelled as declared,
+// or all in lower case. The struct keeps the list for the next keys, whatever the rest of
+// this one names.
+func (c *cache) listPart(info *structInfo, part pathPart, path string, at int, declared bool) pathPart {
+	name, lists := path[:at], info.keptLists()
+	steady := declared && len(part.hops) <= maxSteadyHops
+	place, found := placeFor(lists, name, steady)
+	if found {
+		return lists[place].part
+	}
+	if part.placed {
+		part.stride = part.field.elemStride
+	}
+	part.required = info.requires(part.hops)
+	part.checks = c.elementChecksAt(part.field)
+	part.layOut(info.typ, true)
+	if place >= 0 && part.stride != 0 && (!info.exact || c.spelledExactly(path, info.structMeta)) {
+		elem := part.field.elem
+		if elem == nil {
+			elem = c.get(part.field.elemStruct)
+		}
+		info.keepList(name, &part, elem, steady)
+	}
+	return part
+}
+
+// keepPath caches parts, whose hops lie in hops, under p, unless p is too long or
+// the cache is full. It returns parts, or what p has in the cache.
+func (info *structInfo) keepPath(p string, parts []pathPart, hops []pathHop) []pathPart {
+	if len(p) > maxCachedPathLen || info.paths.full() {
+		return parts
+	}
+	if cached, ok := info.paths.load(p); ok {
+		return cached
+	}
 	// Detach the key: callers may pass strings aliasing reused request buffers.
-	cost := len(p) + cap(parts)*int(unsafe.Sizeof(pathPart{})) + cap(hopBuf)*int(unsafe.Sizeof(pathHop{}))
-	cached, _ := rootInfo.paths.loadOrStore(strings.Clone(p), parts, cost)
-	return cached, nil
+	cost := len(p) + cap(parts)*int(unsafe.Sizeof(pathPart{})) + cap(hops)*int(unsafe.Sizeof(pathHop{}))
+	for i := range parts {
+		if part := &parts[i]; part.way == wayFar && part.hops[0].far != part.field.far {
+			cost += int(unsafe.Sizeof(farPart{})) + cap(part.hops[0].far.steps)*int(unsafe.Sizeof(farStep{}))
+		}
+	}
+	cached, _ := info.paths.loadOrStore(strings.Clone(p), parts, cost)
+	return cached
 }
 
 // entryOf returns the path of an entry of a map field of the struct, if key names
-// one. Or else it returns nil.
-func (info *structMeta) entryOf(key string) []pathPart {
-	if i := strings.IndexByte(key, '.'); i > 0 && i+1 < len(key) && info.maps&nameBit(key[:i]) != 0 {
-		if f := info.get(key[:i]); f != nil {
-			return f.mapRoot
+// one, and where in key that of the entry starts. Or else it returns nil.
+func (info *structMeta) entryOf(key string) (path []pathPart, start int) {
+	if info.maps != 0 {
+		if i := strings.IndexByte(key, '.'); i > 0 && i+1 < len(key) && info.maps&nameBit(key[:i]) != 0 {
+			if f := info.get(key[:i]); f != nil {
+				return f.mapRoot, i + 1
+			}
 		}
 	}
-	return nil
+	return nil, 0
+}
+
+// entriesOf is entryOf for a map whose entries are alike, see entriesAlike.
+func (c *cache) entriesOf(info *structMeta, key string) (part *pathPart, start int) {
+	path, start := info.entryOf(key)
+	if path == nil || !path[0].entriesAlike() || info.exact && !c.spelledExactly(key, info) {
+		return nil, 0
+	}
+	return &path[0], start
+}
+
+// pathRoom returns how many parts and hops p parses to, if every name in it that
+// starts with a digit is an index. An index ends a part, and any other name is a
+// hop.
+func pathRoom(p string) (parts, hops int) {
+	parts, hops = 1, 1
+	for i := 1; i < len(p); i++ {
+		if p[i-1] != '.' {
+			continue
+		}
+		if p[i]-'0' <= 9 {
+			parts++
+		} else {
+			hops++
+		}
+	}
+	return parts, hops
 }
 
 // spelledOther reports whether key, which parsePathInfo resolved to parts, names
@@ -585,6 +698,9 @@ type pathCache struct {
 	// stagedHits counts the lookups that staged paths have answered since
 	// fast was published.
 	stagedHits atomic.Int64
+	// entries is set once a path that leads to a map is cached. It ends in the
+	// dot before the key of an entry.
+	entries atomic.Bool
 }
 
 // full reports whether a bound is reached. Racing writers may overshoot it.
@@ -726,6 +842,24 @@ func (c *pathCache) clear() {
 	}
 	c.bytes.Store(0)
 	c.mu.Unlock()
+}
+
+// spelledAsDeclared reports whether each name in the path p is spelled as in key,
+// or in lower case. The two differ in case only.
+func spelledAsDeclared(p, key string) bool {
+	same, lower := true, true
+	for i := range len(p) {
+		if p[i] == '.' {
+			if !same && !lower {
+				return false
+			}
+			same, lower = true, true
+			continue
+		}
+		same = same && p[i] == key[i]
+		lower = lower && p[i]-'A' >= 26
+	}
+	return same || lower
 }
 
 // foldASCIILower writes the ASCII-lowercased form of s into buf and reports
@@ -973,7 +1107,7 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structMeta {
 				// with the embedded field's index; the original stays valid
 				// for the embedded type's own metadata.
 				in, pf := anonymousFields[i], *f
-				pf.spelledOnly = shadowed
+				pf.spelledOnly, pf.slot = shadowed, 0
 				pf.index = slices.Concat(in.index, f.index)
 				pf.offset, pf.placed = in.offset+f.offset, f.placed && in.typ.Kind() == reflect.Struct
 				info.fields = append(info.fields, &pf)
@@ -999,13 +1133,17 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structMeta {
 		return mayBeUnreachable(t, g.index, g.field.whole)
 	})
 	for _, f := range info.fields {
-		f.group = 0
+		// Per field, not per type: a promoted copy's path is its own.
+		f.far, f.group = nil, 0
 		if h, ok := info.hit([]pathHop{info.hopTo(f)}, 0, false); ok {
 			f.group = h.group + 1
 		}
+		if f.mapValue == nil && !f.takesIndex() {
+			continue
+		}
+		root := startPlace.to(info, f).part(f).over([]pathHop{info.hopTo(f)})
+		f.far = root.goFar(t, nil)
 		if f.mapValue != nil {
-			// Per field, not per type: a promoted copy's path is its own.
-			root := startPlace.to(info, f).part(f).over([]pathHop{info.hopTo(f)})
 			root.required = info.providedBelow(root.hops)
 			f.mapRoot = []pathPart{root}
 			info.maps |= nameBit(f.alias)
@@ -1422,12 +1560,25 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 		defaultValue:     options.getDefaultOptionValue(),
 	}
 	f.whole = f.isMultipart || isStruct && (elemU.IsValid || c.converter(ft) != nil)
-	if f.takesIndex() && !f.whole && elemT.Kind() == reflect.Struct {
-		f.elemStruct = elemT
-		if c.needsDefaultsWalk(elemT, tag, map[reflect.Type]bool{}) {
+	if f.takesIndex() && elemT.Kind() == reflect.Struct {
+		f.placed = derefT == field.Type
+		byPointer := derefT.Elem().Kind() == reflect.Pointer
+		if f.whole {
+			// A field of the elements' type is decoded the way they are.
+			f.elem = wholeElement(c.createField(reflect.StructField{Name: field.Name, Type: elemT}, "", tag))
+		} else if f.elemStruct = elemT; c.needsDefaultsWalk(elemT, tag, map[reflect.Type]bool{}) {
 			f.elemDefaults = elemDefaultsByValue
-			if derefT.Elem().Kind() == reflect.Pointer {
+			if byPointer {
 				f.elemDefaults = elemDefaultsByPointer
+			}
+		}
+		if size := derefT.Elem().Size(); field.IsExported() && size <= math.MaxUint32 {
+			f.elemStride = uint32(size)
+			f.ptr = reflect.Zero(reflect.PointerTo(derefT)).Interface()
+			if byPointer {
+				f.way = wayPointer
+			} else if f.elemDefaults == elemDefaultsByValue {
+				f.way = wayDefaults
 			}
 		}
 	}
@@ -1493,7 +1644,13 @@ func (c *cache) createMapField(field reflect.StructField, alias, canonicalAlias 
 		isRequired:     options.Contains("required"),
 		defaultValue:   options.getDefaultOptionValue(),
 		mapValue:       []pathPart{startPlace.part(value)},
+		entryLayout:    layoutOf(t.Elem()),
 		entries:        newMapEntryPool(t),
+	}
+	if field.IsExported() && f.defaultValue == "" {
+		f.ptr = reflect.Zero(reflect.PointerTo(t)).Interface()
+		f.stringMap = value.fastKind == reflect.String
+		f.entriesAlike = value.fastKind|value.pointee|value.elems != reflect.Invalid
 	}
 	f.resolveDefault()
 	return f
@@ -1545,6 +1702,8 @@ func (c *cache) converter(t reflect.Type) *valueConverter {
 // structInfo is what a decoder knows of a struct type.
 type structInfo struct {
 	*structMeta
+	// lists are the first lists in the struct that keys went through, see keepList.
+	lists atomic.Pointer[[]listPath]
 	// paths caches the parsed paths rooted at this struct type. Its keys are
 	// cloned, so they never alias reused request buffers.
 	paths pathCache
@@ -1798,7 +1957,7 @@ type fieldInfo struct {
 	pointee, elems reflect.Kind
 	// offset is where the field lies in the struct whose structMeta holds this
 	// fieldInfo, if placed is set. It is not for a field promoted through an
-	// embedded pointer.
+	// embedded pointer, nor for a pointer to a slice of structs, see goFar.
 	offset uintptr
 	placed bool
 	// passable is set if the fields of a struct that this one holds can be set
@@ -1855,17 +2014,28 @@ type fieldInfo struct {
 	// isSliceOfStructs indicates if the field type is a slice of structs, other
 	// than one its own converter fills as a whole.
 	isSliceOfStructs bool
+	// slot is the place, plus one, of the field's own path in structMeta.direct, or 0
+	// if it has none, see ownPath.
+	slot int32
 	// elemStruct is the struct of the elements of a slice of structs that keys
 	// name by index and go on below. It is nil for any other field.
 	elemStruct reflect.Type
+	// elem stands for the struct of the elements of a slice of structs that are decoded as
+	// a whole, see wholeElement. It is nil for any other field.
+	elem *structInfo
 	// elemDefaults tells whether elemStruct has defaults to set or embedded
 	// pointers to allocate, and whether the slice holds its elements by value
 	// or by pointer (see defaultElement).
 	elemDefaults uint8
-	// way tells setDirect whether setCustom sets the field.
+	// elemStride is how far apart the elements of elemStruct, or of elem, or the pointers
+	// to them, lie in the slice. It is 0 if enter cannot get to one by it, as in an
+	// unexported field.
+	elemStride uint32
+	// way is what else enter has to know to get to an element. In a field
+	// that takes no index it tells setDirect whether setCustom sets the field.
 	way uint8
 	// ptr is a nil pointer to the field's type, or to the one it points to, if
-	// setCustom sets the field (see valueAt).
+	// setCustom or setEntry sets the field or elemStride is set (see valueAt).
 	ptr any
 	// text is a nil pointer to the type that unmarshals itself: the field's, the
 	// one it points to, or that of its elements (see textAt).
@@ -1888,7 +2058,18 @@ type fieldInfo struct {
 	mapValue []pathPart
 	// mapRoot is the path of an entry named by the bare alias, the same for every key.
 	mapRoot []pathPart
+	// far is what goFar gives a part that leads from the struct to this field, if
+	// keys go on below it to an index or a map key.
+	far     *farPart
 	entries *sync.Pool
+	// entryLayout is the layout of the values of a map field, see layoutOf.
+	entryLayout uint8
+	// stringMap is set for an exported map field without a default option whose values are
+	// plain strings.
+	stringMap bool
+	// entriesAlike is set for a map field whose values are decoded without running the
+	// code of a converter or of an UnmarshalText, which could do anything.
+	entriesAlike bool
 }
 
 type defaultsPlan struct {
@@ -1930,10 +2111,16 @@ const (
 	elemDefaultsByPointer        // pointer elements to default as they are allocated
 )
 
-// The values of fieldInfo.way. It is 0 for a field that setCustom does not deal with.
+// The values of fieldInfo.way. It is 0 for a slice that holds the elements by
+// value, with nothing to default in them, and for a field that neither enter nor
+// setCustom deals with. A path that leads through pointers has wayFar in place of
+// its field's.
 const (
-	wayCustom = 1 + iota // a converter fills the field, or an UnmarshalText
-	wayText              // the UnmarshalText of a pointer to it does
+	wayPointer  = 1 + iota // the slice holds pointers to the elements
+	wayDefaults            // it holds them by value, and new ones take defaults
+	wayCustom              // a converter fills the field, or an UnmarshalText
+	wayText                // the UnmarshalText of a pointer to it does
+	wayFar                 // pointers lead to the field, see farPart
 )
 
 // fieldDefault is what setDefaults assigns for a field's default option. val is
@@ -1958,16 +2145,19 @@ type pathPart struct {
 	// offset is where the field lies in the struct the part starts in, if placed
 	// is set (see place).
 	offset uint32
-	// keyStart is where the key of the map entry begins in the path, for a
-	// terminal part through a map field. Such a part is never cached, so the
-	// offset always refers to the path being decoded. Zero marks a shared
-	// mapRoot part, whose key follows the first '.'.
+	// keyStart is where the index begins in the path or, for a terminal part
+	// through a map field, the key of the map entry. That is the same for all
+	// entries of the map, whose paths share the part. Zero marks a mapRoot part,
+	// whose key follows the first '.'.
 	keyStart int32
 	// soleIndex is the single struct field index that hops walks, or -1 (see
 	// soleHopIndex).
 	soleIndex int32
-	way       uint8 // the field's, if placed is set
-	placed    bool
+	// stride is the field's elemStride for a part with an index, if placed is set
+	// or way is wayFar.
+	stride uint32
+	way    uint8 // the field's, if placed is set, or wayFar
+	placed bool
 	// kind is the field's fastKind if placed is set. The decoder then sets the
 	// field at its offset. It is Invalid for any other field. pointee and elems
 	// are the field's in the same way. Only one of the three is valid, or both of
@@ -1980,9 +2170,10 @@ type pathPart struct {
 	// checks tells markElements whether the element a part names holds required
 	// checks, or whether one below it can (see elementChecksAt).
 	checks uint8
-	// required is set on the first part of a path that can settle a required group of
-	// the struct (see structMeta.requires and structMeta.providedBelow). A direct path
-	// has its hits instead.
+	// required is set on a part that can settle a required group of the struct it
+	// starts in (see structMeta.requires), if it has an index or is the first of the
+	// path, or leads to an entry of a map (see structMeta.providedBelow). Only that of
+	// the first and of those is of use. A direct path has its hits instead.
 	required bool
 }
 
@@ -1995,7 +2186,31 @@ func (p *pathPart) settable() bool {
 // runsCode reports whether setDirect runs the code of a converter, or of an
 // UnmarshalText, to set the field of the part.
 func (p *pathPart) runsCode() bool {
+	if p.way == wayFar {
+		p = &p.hops[0].far.part
+	}
 	return p.way >= wayCustom
+}
+
+// namesEntry reports whether the part leads to an entry of a map that setEntry
+// can set.
+func (p *pathPart) namesEntry() bool {
+	return (p.placed || p.way == wayFar) && p.field.mapValue != nil && p.field.ptr != nil
+}
+
+// entriesAlike reports whether the part leads to an entry of a map, and setting one does
+// nothing else, whatever its key. Then those of several keys can be set in one go.
+func (p *pathPart) entriesAlike() bool {
+	return p.field.entriesAlike && !p.required && p.namesEntry()
+}
+
+// entryStart returns where the key of the map entry begins in path, which the
+// part is of.
+func (p *pathPart) entryStart(path string) int {
+	if p.keyStart != 0 {
+		return int(p.keyStart)
+	}
+	return strings.IndexByte(path, '.') + 1
 }
 
 // over returns the part with the hops that lead to its field.
@@ -2018,10 +2233,12 @@ func soleHopIndex(hops []pathHop) int32 {
 // index chain relative to the struct at this level, with more than one element
 // when the field is promoted from embedded structs. ensure lists the anonymous
 // pointer fields of that struct that must be allocated before the walk so that
-// promoted fields stay reachable. It is nil if there are none.
+// promoted fields stay reachable. It is nil if there are none. far is set in the
+// first hop of a part whose way is wayFar.
 type pathHop struct {
 	index  []int
 	ensure *[]int
+	far    *farPart
 }
 
 // hopTo returns the hop to f, a field of the struct.

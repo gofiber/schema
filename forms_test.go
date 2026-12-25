@@ -261,8 +261,36 @@ type (
 		Ptrs []*T `schema:"ptrs"`
 		Set  *[]T `schema:"set"`
 	}
+	// mapsForm has maps whose values are of each layout, and others. Their names are of many
+	// lengths, as short ones are compared as words.
+	mapsForm struct {
+		Bools   map[string]bool       `schema:"b"`
+		Bytes   map[string]uint8      `schema:"u8"`
+		Levels  map[formKey]formLevel `schema:"int"`
+		Shorts  map[string]int16      `schema:"bits"`
+		Runes   map[formKey]rune      `schema:"runes"`
+		Floats  map[string]float32    `schema:"single"`
+		Texts   map[string]string     `schema:"filters"` // of eight letters with the dot
+		Named   map[formKey]formKey   `schema:"captions"`
+		Alike   map[string]string     `schema:"captions2"` // like the one before for a word
+		Longs   map[string]int64      `schema:"elevenths"`
+		Doubles map[string]float64    `schema:"with_two_words_and_more"`
+		Ptrs    map[string]*uint16    `schema:"ptrs"`
+		Lists   map[string][]string   `schema:"lists"`
+		Boxed   map[string][]*int     `schema:"boxed"`
+		Customs map[string]formText   `schema:"customs"`
+		CodeTo  map[formKey]*formCode `schema:"codeto"`
+		CodesBy map[string][]formCode `schema:"codesby"`
+		Times   map[string]time.Time  `schema:"times"`
+		Name    string                `schema:"name"`
+		Rows    []mapsForm            `schema:"rows"`
+		More    *[]mapsForm           `schema:"more"`
+		Far     *mapsForm             `schema:"far"`
+	}
+
 	// formText is a struct that does as formBytes.
 	formText  struct{ formBytes }
+	formKey   string
 	formLevel int8
 	// longText is a formText of more bytes than isZeroAt compares, and boxedText has its
 	// UnmarshalText from a pointer that it embeds.
@@ -276,6 +304,30 @@ type (
 	formCode   struct{ formText }
 	formAmount int64
 	formPair   []string
+	// deepForm leads to itself in each way that a key can go.
+	deepForm struct {
+		V  int            `schema:"v"`
+		M  map[string]int `schema:"m"`
+		N  []deepForm     `schema:"n"`
+		O  []deepForm     `schema:"o"`
+		P  *deepForm      `schema:"p"`
+		In struct {
+			V  int `schema:"v"`
+			In struct {
+				V int `schema:"v"`
+			} `schema:"in"`
+		} `schema:"in"`
+	}
+	flatForm struct {
+		V int            `schema:"v"`
+		M map[string]int `schema:"m"`
+		T []flatRow      `schema:"t"`
+	}
+	flatRow struct {
+		V int            `schema:"v"`
+		W int            `schema:"V"`
+		M map[string]int `schema:"m"`
+	}
 	// lettersForm has names that start with other things than letters.
 	lettersForm struct {
 		Digit []TailEmb         `schema:"0"`
@@ -518,7 +570,8 @@ type forms struct {
 }
 
 // newForms returns forms of the type typ. The bits of config set the options of the decoders. The
-// one for decodeByPaths has metadata of its own from store.
+// one for decodeByPaths has metadata of its own from store, by which the walk that sets defaults
+// goes by reflection.
 func newForms(store *metaStore, typ reflect.Type, config int) *forms {
 	f := &forms{want: reflect.New(typ), pairs: reflect.New(typ), mapped: reflect.New(typ), d: NewDecoder(), ref: sharingDecoder(store)}
 	for _, d := range []*Decoder{f.d, f.ref} {
@@ -545,6 +598,20 @@ func newForms(store *metaStore, typ reflect.Type, config int) *forms {
 			d.MaxSize(size - 1)
 		}
 	}
+	seen := map[reflect.Type]bool{}
+	var reflects func(t reflect.Type)
+	reflects = func(t reflect.Type) {
+		if t.Kind() != reflect.Struct || seen[t] {
+			return
+		}
+		seen[t] = true
+		info := f.ref.cache.get(t)
+		info.defaults.placed.follows = false
+		for _, field := range info.fields {
+			reflects(indirectType(field.typ))
+		}
+	}
+	reflects(typ)
 	return f
 }
 
@@ -681,6 +748,15 @@ func TestFormsDecodeAsKeyByKey(t *testing.T) {
 			"bytes. text. long. boxed. grade. code. code. amount. pair. time. customleaf.text. sub.bytes. sub.long. sub.code. sub.grade. sub.time.",
 			"one one ptr ptr many many ptrs ptrs set many.0 many.2 many.1.x ptrs.1 set.1 one.text nosuch",
 		},
+		"maps": {
+			mapsForm{}, 300, false,
+			". . . far. rows.0. rows.1. rows.1.far. more.0. more.1.",
+			"b.* u8.* int.* bits.* runes.* single.* filters.* captions.* captions2.* elevenths.* with_two_words_and_more.* ptrs.* lists.* boxed.* customs.* codeto.* codesby.* times.* b. filters. captions.a.b name nosuch.*",
+		},
+		"maps, little room": {
+			mapsForm{}, 200, true,
+			". far. far.far.", "b.* filters.* captions.* ptrs.* lists.* boxed.* customs.* codeto.* codesby.*",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -721,11 +797,6 @@ func TestFormsDecodeAsKeyByKey(t *testing.T) {
 							values[r.IntN(len(values))] = "move"
 						}
 					}
-					// Pairs that are grouped have the whole budget, whatever is left.
-					sent, _ := withFileKeys(files, keys, values, nil, nil)
-					if _, apart := f.d.cache.resolve(f.d.cache.get(f.want.Type().Elem()).structMeta, sent, make([]int32, len(sent))); apart {
-						left = maxAllocBytes
-					}
 					f.decode(t, left, keys, values, files)
 				}
 			}
@@ -742,7 +813,7 @@ func TestOddFormsDecodeAsKeyByKey(t *testing.T) {
 		t.Helper()
 		keys, values := splitPairs(query)
 		f := newForms(store, reflect.TypeOf(form), config)
-		for range 2 { // the second time the decoder knows the paths
+		for range 2 { // the second time the decoder knows the lists
 			f.decode(t, maxAllocBytes, keys, values, nil)
 		}
 	}
@@ -750,12 +821,34 @@ func TestOddFormsDecodeAsKeyByKey(t *testing.T) {
 		form  any
 		query string
 	}{
+		// A list moves to a larger array between two entries of a map in it.
+		{mapsForm{}, "more.0.filters.a&more.0.filters.b&more.40.name=x&more.0.filters.c=1&more.0.filters.d=2"},
+		{mapsForm{}, "rows.0.filters.a=1&rows.0.filters.b=1&rows.40.name=x&rows.0.filters.c=1&rows.0.filters.d=2"},
 		// A key that names a field again takes back what the one before provided, or left zero.
 		{checkedForm{}, "id=x&checkedleaf.id&tags=x&checkedleaf.tags&attrs.a=1"},
 		{defaultsOdd{}, "leaf.name=x&leaf&form.qty=1&LEAF.name&bad=1"},
 		{defaultsOdd{}, "leaf.name=x&leaf&LEAF.name&form.qty=1&bad=1"},
+		// One of the keys names no entry, or does so in another case.
+		{mapsForm{}, "filters.a=1&filters.b=2&filters.c=3&filters.d=4&filters.=5&filters.e=6"},
+		{mapsForm{}, "filters.a=1&filters.b=2&filters.c=3&FILTERS.d=4&rows.0.name=x&rows.0.FILTERS.a=5&rows.0.filters.b=6"},
+		// Entries without values give no map.
+		{mapsForm{}, "filters.a&filters.b&filters.c&filters.d&b.a&b.b&b.c&b.d&rows.0.filters.a&rows.0.filters.b&rows.0.filters.c&rows.0.filters.d"},
+		// The first eight letters of the names of two maps are the same.
+		{mapsForm{}, "captions.a=1&captions.b=2&captions.c=3&captions.d=4&captions2.e=5&captions2.f=6"},
+		// An empty entry does not provide a map that is required, but one after it does.
+		{checkedForm{}, "links.0.attrs.a&links.0.attrs.b=x&links.0.id=1&rows.0.marks.a&rows.0.marks.b=x"},
+		// A converter moves the struct whose maps it gives entries.
+		{mapsForm{}, "far.codeto.a=move&far.codeto.b=1&far.codeto.c=1&far.codeto.d=1&far.codesby.a=move&far.codesby.b=1&far.codesby.c=1&far.codesby.d=1"},
+		// A converter moves the row that the keys before and after its own are for.
+		{listForm{}, "items.1.code=move&items.1.name=x&items.2.name=y&items.2.code=move&items.2.qty=5&items.0.lines.1.code=move&items.0.lines.1.name=z"},
+		{chainForm{}, "items.1.code=move&items.1.name=x&items.2.name=y&items.2.code=move&items.2.qty=5&items.0.items.1.code=move&items.0.items.1.name=z"},
 		// Keys for the rows of a required list provide it.
 		{checkedForm{}, "tails.0.extra=x&tails.1.extra=y"},
+		// A key for a list in a row names that row first.
+		{checkedForm{}, "rows.0.id=1&rows.1.id=1&rows.2.rows.0.id=1&rows.2.id=1&rows.1.qty=1&rows.2.qty=1"},
+		// The first row is in another list of the same field.
+		{checkedTree{}, "left.rows.1.id=1&rows.1.id=1&left.rows.1.qty=1&rows.1.qty=1"},
+		{checkedTree{}, "trees.0.rows.1.id=1&rows.1.id=1&trees.0.rows.1.qty=1&rows.1.qty=1"},
 		// A name of which only a letter in the middle differs, and an index that is too large.
 		{listForm{}, "items.0.of_17_characters_=1&items.0.of_17_chXracters_=2&item.of_17_chXracters_=3&item.name=4"},
 		{twinsForm{}, "info.lines.1001.extra=1&INFO.lines.1001.extra=2&rows.0.info.lines.1001.extra=3&rows.0.INFO.lines.1001.nosuch=4&INFO.note=5"},
@@ -772,21 +865,96 @@ func TestOddFormsDecodeAsKeyByKey(t *testing.T) {
 		}
 	}
 
+	// What stands for an index and is none, or is written in an odd way.
+	for index := range strings.SplitSeq("1 7 10 999 1000 1001 10000000000000000000000 00 07 +1 -1 x 1x 1/ 1: / : ", " ") {
+		for _, config := range []int{0, 4} {
+			decode(listForm{}, config, strings.ReplaceAll("items.0.name=1&items.#.name=2&items.#=3&items.2.lines.0.qty=4&items.2.lines.#.qty=5&items.2.lines.3.qty=6&items.#.=7", "#", index))
+			decode(listForm{}, config, strings.ReplaceAll("texts.0=1&texts.#=2&texts.#.=3&texts.#.x=4&codes.0=5&codes.#=6&items.0.texts.0=7&items.0.texts.#=8", "#", index))
+		}
+	}
+	decodeInto := func(form func() any, config int, queries ...string) {
+		t.Helper()
+		f := newForms(store, reflect.TypeOf(form()).Elem(), config)
+		f.set(form)
+		for _, query := range queries {
+			keys, values := splitPairs(query)
+			f.decode(t, maxAllocBytes, keys, values, nil)
+		}
+	}
 	// The destination lies in a struct that one of its pointers leads to. What keys set to zero
 	// there stays so.
-	f := newForms(store, reflect.TypeFor[defaultsForm](), 0)
-	f.set(func() any {
+	decodeInto(func() any {
 		odd := new(defaultsOdd)
 		odd.Held.Odd = odd
 		return &odd.Held
-	})
-	keys, values := splitPairs("own.qty=0&item.on=false")
-	f.decode(t, maxAllocBytes, keys, values, nil)
-	// The key of a file that names no file has no value. With ZeroEmpty, that does not take back
-	// the list that it goes through, in whichever order a map gives the keys.
+	}, 0, "own.qty=0&item.on=false")
+	if !NewDecoder().cache.get(reflect.TypeFor[defaultsForm]()).defaults.placed.follows {
+		t.Error("the defaults behind pointers are not set by offset")
+	}
+	// Rows past MaxSize that are there already, and maps behind a pointer that only the caller
+	// can set.
+	decodeInto(func() any { return &listForm{Items: make([]listItem, 5), Links: []*listItem{{}, {}, {}}} }, (1+1)<<3,
+		"items.1.name=1", "items.2.name=2", "links.2.name=3", "links.1.name=4&items.2.qty=5")
+	decodeInto(func() any {
+		return &chainForm{hiddenEmb: new(hiddenEmb), Items: []chainForm{{}, {hiddenEmb: new(hiddenEmb)}}}
+	}, 0,
+		"notes.a=1&notes.b=2&items.0.notes.a=3&items.0.notes.b=4&items.1.name=x&items.1.notes.a=5&items.1.notes.b=6")
+
+	// The key of a file names an entry of a map that there is no room for. The next key has no
+	// error.
+	f := newForms(store, reflect.TypeFor[mapsForm](), 0)
+	f.set(func() any { return &mapsForm{Rows: make([]mapsForm, 1)} })
+	f.decode(t, 0, []string{"rows.0.name"}, []string{"x"}, map[string][]*multipart.FileHeader{"far.filters.a": {{}}})
+	// One that names no file has no value. With ZeroEmpty, that does not take back the list that
+	// it goes through, in whichever order a map gives the keys.
 	f = newForms(store, reflect.TypeFor[checkedForm](), 2)
 	for range 50 {
 		f.decode(t, maxAllocBytes, []string{"tails.0.extra"}, []string{"x"}, map[string][]*multipart.FileHeader{"tails.1.extra": nil})
+	}
+
+	// Keys that lead as deep as they can, and deeper, also in rows that are there.
+	names := strings.Fields("v in.v in.in.v m.k p.v p.p.in.v p.p.p.m.k n.0.v n.0.m.k n.0.in.v o.1.n.0.v p.n.0.v nosuch in.nosuch p.p.nosuch.v p.p.p.nosuch.x n.0.nosuch n.0.p.nosuch.x n.0.p.p.nosuch p.n.0.p.p.nosuch p.o.0.v p.p.n.0.v p.p.o.0.v p.p.p.n.0.v p.p.p.o.0.v p.p.p.p.n.0.v p.p.p.p.o.0.v M.x t.0.v t.1.V t.1.m.k t.1.nosuch t.2.nosuch.x")
+	known := newForms(store, reflect.TypeFor[deepForm](), 0).d // knows the lists from structs that are less deep
+	deep, flat := reflect.TypeFor[[]deepForm](), reflect.TypeFor[[]flatForm]()
+	for depth := 1; depth <= maxPathDepth; depth++ {
+		name := []string{"n", "s"}[min(depth-1, 1)]
+		deep = reflect.StructOf([]reflect.StructField{{Name: strings.ToUpper(name), Type: deep, Tag: reflect.StructTag(`schema:"` + name + `"`)}})
+		flat = reflect.StructOf([]reflect.StructField{{Name: strings.ToUpper(name), Type: flat, Tag: reflect.StructTag(`schema:"` + name + `"`)}})
+		if depth < maxPathDepth-7 {
+			continue
+		}
+		first := 5 * depth % len(names) // the key of which is parsed whole
+		for _, test := range []struct {
+			typ  reflect.Type
+			way  string
+			rows any
+		}{
+			{deep, strings.Repeat("s.", depth-1) + "n.1.", nil},
+			{deep, strings.Repeat("s.", depth-1) + "n.1.", []deepForm{{}, {N: make([]deepForm, 2), P: &deepForm{O: make([]deepForm, 2), P: &deepForm{O: make([]deepForm, 2)}}}}},
+			{flat, strings.Repeat("s.", depth-1) + "n.1.", nil},
+			{flat, strings.Repeat("s.", depth-1) + "n.1.", []flatForm{{}, {T: make([]flatRow, 2)}}},
+			{reflect.TypeFor[deepForm](), strings.Repeat("n.0.", depth), nil},
+			{reflect.TypeFor[deepForm](), strings.Repeat("p.", depth-3) + "n.1.o.0.n.0.", nil},
+		} {
+			keys, values := splitPairs(test.way + strings.Join(slices.Concat(names[first:], names[:first]), "=1&"+test.way) + "=1")
+			for _, d := range []*Decoder{nil, known} {
+				f := newForms(store, test.typ, 0)
+				if d != nil {
+					f.d = d
+				}
+				for _, dst := range []reflect.Value{f.want, f.pairs, f.mapped} {
+					if test.rows != nil {
+						list := dst.Elem()
+						for list.Kind() == reflect.Struct {
+							list = list.Field(0)
+						}
+						list.Set(reflect.ValueOf(test.rows))
+						move(list)
+					}
+				}
+				f.decode(t, maxAllocBytes, keys, values, nil)
+			}
+		}
 	}
 
 	// Structs with as many fields that are required, or have a default, as sets of bits hold, or more.

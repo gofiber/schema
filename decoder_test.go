@@ -3115,14 +3115,15 @@ func TestSliceGrowthFromEmptyCallerSlice(t *testing.T) {
 // A slice grows to the capacity the budget counts, whatever size the allocator
 // rounds its array to. For a field of the destination that is twice the index
 // plus one, from its first growth, and for another slice the index plus one.
-// For a slice default it is the number of values in its tag.
+// DecodeValues knows that no key names a higher index, so the field gets room for
+// that one only. For a slice default it is the number of values in its tag.
 func TestSliceGrowthCapacity(t *testing.T) {
 	t.Parallel()
 
 	type one struct {
 		N int `schema:"n"`
 	}
-	var s struct {
+	type form struct {
 		Items []one    `schema:"items"`
 		Tags  []string `schema:"tags,default:a|b|c|d|e"`
 		Nums  []int8   `schema:"nums,default:1|2|3"`
@@ -3130,17 +3131,30 @@ func TestSliceGrowthCapacity(t *testing.T) {
 			Items []one `schema:"items"`
 		} `schema:"rows"`
 	}
-	if err := NewDecoder().DecodeValues(&s, []string{"items.4.n", "rows.0.items.4.n"}, []string{"1", "2"}); err != nil {
+	keys, values := []string{"items.4.n", "rows.0.items.4.n"}, []string{"1", "2"}
+	var ofMap, ofPairs form
+	if err := NewDecoder().Decode(&ofMap, pairsMap(keys, values)); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Items) != 5 || cap(s.Items) != 10 || len(s.Rows) != 1 || cap(s.Rows) != 2 {
-		t.Fatalf("items: len %d cap %d; rows: len %d cap %d", len(s.Items), cap(s.Items), len(s.Rows), cap(s.Rows))
+	if err := NewDecoder().DecodeValues(&ofPairs, keys, values); err != nil {
+		t.Fatal(err)
 	}
-	if items := s.Rows[0].Items; len(items) != 5 || cap(items) != 5 {
-		t.Fatalf("nested items: len %d cap %d", len(items), cap(items))
+	if cap(ofMap.Items) != 10 || cap(ofPairs.Items) != 5 {
+		t.Fatalf("items: cap %d from a map, %d from pairs", cap(ofMap.Items), cap(ofPairs.Items))
 	}
-	if len(s.Tags) != 5 || cap(s.Tags) != 5 || len(s.Nums) != 3 || cap(s.Nums) != 3 {
-		t.Fatalf("defaults: tags len %d cap %d, nums len %d cap %d", len(s.Tags), cap(s.Tags), len(s.Nums), cap(s.Nums))
+	if cap(ofMap.Rows) != 2 || cap(ofPairs.Rows) != 1 {
+		t.Fatalf("rows: cap %d from a map, %d from pairs", cap(ofMap.Rows), cap(ofPairs.Rows))
+	}
+	for _, s := range []form{ofMap, ofPairs} {
+		if len(s.Items) != 5 || len(s.Rows) != 1 {
+			t.Fatalf("items: len %d; rows: len %d", len(s.Items), len(s.Rows))
+		}
+		if items := s.Rows[0].Items; len(items) != 5 || cap(items) != 5 {
+			t.Fatalf("nested items: len %d cap %d", len(items), cap(items))
+		}
+		if len(s.Tags) != 5 || cap(s.Tags) != 5 || len(s.Nums) != 3 || cap(s.Nums) != 3 {
+			t.Fatalf("defaults: tags len %d cap %d, nums len %d cap %d", len(s.Tags), cap(s.Tags), len(s.Nums), cap(s.Nums))
+		}
 	}
 }
 
@@ -5082,15 +5096,19 @@ func TestDecodeNestedSliceLimit(t *testing.T) {
 		t.Fatalf("%d keys: got %v, want %v", fit+2, err, want)
 	}
 	// Inside a slice element an ascending fill grows geometrically too, so it reaches the index limit.
-	keys, values = make([]string, maxParserIndex+1), make([]string, maxParserIndex+1)
-	for i := range keys {
-		keys[i], values[i] = "children.0.children."+strconv.Itoa(i)+".name", "x"
+	// The other key keeps the pairs that follow the first from telling how far it goes.
+	const fill = maxParserIndex + 1
+	keys, values = make([]string, fill+1), make([]string, fill+1)
+	keys[1], values[1] = "name", "x"
+	for i := range fill {
+		at := i + min(i, 1)
+		keys[at], values[at] = "children.0.children."+strconv.Itoa(i)+".name", "x"
 	}
 	dst := presized(1)
 	if err := NewDecoder().DecodeValues(dst, keys, values); err != nil {
 		t.Fatalf("ascending fill: %v", err)
 	}
-	if got := dst.Children[0].Children; len(got) != len(keys) || cap(got) == len(got) {
+	if got := dst.Children[0].Children; len(got) != fill || cap(got) == len(got) {
 		t.Fatalf("ascending fill: len %d, cap %d: want room reserved ahead", len(got), cap(got))
 	}
 }
@@ -5261,8 +5279,9 @@ func TestDecodeRootSliceFillsWithinBudget(t *testing.T) {
 }
 
 // A slice below an index grows geometrically as a root slice does, counting the
-// room each growth adds. Rows filled in index order, as a browser sends a form,
-// therefore fit in any key order, while rows past the budget are still refused.
+// room each growth adds, or at once to the room that the pairs of its elements
+// need. Rows filled in index order, as a browser sends a form, therefore fit in any
+// key order, while rows past the budget are still refused.
 func TestDecodeNestedSliceFillsWithinBudget(t *testing.T) {
 	t.Parallel()
 	type item struct{ A, B int }
@@ -5285,13 +5304,13 @@ func TestDecodeNestedSliceFillsWithinBudget(t *testing.T) {
 	keys, values := ascending(2)
 	src := pairsMap(keys, values)
 	d := NewDecoder()
-	check := func(name string, f *form, err error, reserved bool) {
+	check := func(name string, f *form, err error, fitted bool) {
 		t.Helper()
 		if err != nil || len(f.Rows) != 2 {
 			t.Fatalf("%s: got %v and %d rows, want 2", name, err, len(f.Rows))
 		}
 		for r, row := range f.Rows {
-			if len(row.Items) != items || row.Items[items-1].A != items-1 || reserved && cap(row.Items) == items {
+			if len(row.Items) != items || row.Items[items-1].A != items-1 || fitted && cap(row.Items) != items {
 				t.Fatalf("%s: row %d has len %d, cap %d", name, r, len(row.Items), cap(row.Items))
 			}
 		}
@@ -5300,7 +5319,7 @@ func TestDecodeNestedSliceFillsWithinBudget(t *testing.T) {
 	check("ascending", &asc, d.DecodeValues(&asc, keys, values), true)
 	slices.Reverse(keys)
 	slices.Reverse(values)
-	check("descending", &desc, d.DecodeValues(&desc, keys, values), false)
+	check("descending", &desc, d.DecodeValues(&desc, keys, values), true)
 	check("map order", &shuffled, d.Decode(&shuffled, src), false)
 
 	// Rows of large items. Those the budget holds fill, the rest are refused,
@@ -6447,7 +6466,7 @@ func TestSliceGrowthWithExtremeMaxSize(t *testing.T) {
 		t.Fatalf("growCap(math.MaxInt, true) = %d, must not return less than the length asked for", got)
 	}
 
-	// Ascending indices are the worst case: without room reserved ahead each
+	// Ascending indices are the worst case: without room for those to come each
 	// one reallocates the slice, and only the element it adds is charged.
 	keys, values := make([]string, 64), make([]string, 64)
 	for i := range keys {
@@ -6462,8 +6481,8 @@ func TestSliceGrowthWithExtremeMaxSize(t *testing.T) {
 	if err := d.DecodeValues(&got, keys, values); err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Items) != len(keys) || cap(got.Items) == len(got.Items) || cap(got.Items) != cap(want.Items) {
-		t.Fatalf("len %d, cap %d: want the room reserved one below math.MaxInt, cap %d", len(got.Items), cap(got.Items), cap(want.Items))
+	if len(got.Items) != len(keys) || cap(got.Items) != len(keys) || cap(want.Items) != len(keys) {
+		t.Fatalf("len %d, cap %d, and cap %d one below math.MaxInt: want room for the last index", len(got.Items), cap(got.Items), cap(want.Items))
 	}
 }
 
