@@ -31,6 +31,16 @@ const fastFixedLimit = 1e12
 // the digits. Inf, NaN and magnitudes outside the fast range fall back to
 // strconv.
 func formatFloatFixed(f float64, bitSize int) string {
+	var buf [24]byte
+	if b, ok := appendFloatFixed(buf[:0], f, bitSize); ok {
+		return string(b)
+	}
+	return strconv.FormatFloat(f, 'f', encFloatPrec, bitSize)
+}
+
+// appendFloatFixed appends to dst what formatFloatFixed returns. It reports false,
+// and appends nothing, for a value outside of the fast range.
+func appendFloatFixed(dst []byte, f float64, bitSize int) ([]byte, bool) {
 	if bitSize == 32 {
 		// strconv formats the float32 value, which is what the decomposition
 		// below must see.
@@ -42,8 +52,7 @@ func formatFloatFixed(f float64, bitSize int) string {
 	biasedExp := int(u>>52) & 0x7FF
 	mant := u & (1<<52 - 1)
 	if biasedExp == 0x7FF {
-		// Inf or NaN.
-		return strconv.FormatFloat(f, 'f', encFloatPrec, bitSize)
+		return dst, false // Inf or NaN
 	}
 	if biasedExp == 0 {
 		biasedExp = 1 // subnormal: no implicit leading bit
@@ -55,7 +64,7 @@ func formatFloatFixed(f float64, bitSize int) string {
 	// exp >= 0 means |f| >= 2^52, where f*10^6 overflows a uint64; the
 	// magnitude check bounds the scaled value for everything else.
 	if exp >= 0 || f > fastFixedLimit || f < -fastFixedLimit {
-		return strconv.FormatFloat(f, 'f', encFloatPrec, bitSize)
+		return dst, false
 	}
 
 	// n = round-half-to-even(mant*10^6 / 2^k), computed on the exact
@@ -90,16 +99,23 @@ func formatFloatFixed(f float64, bitSize int) string {
 	}
 
 	// Sign, integer digits (at most 13), '.', then six fractional digits.
-	var buf [24]byte
-	dst := buf[:0]
 	if neg {
 		dst = append(dst, '-')
 	}
-	dst = utils.AppendUint(dst, n/scaleFixed)
-	dst = append(dst, '.')
-	// Formatting 10^6+frac and dropping its leading '1' zero-pads the
-	// fraction without a per-digit loop.
-	var frac [8]byte
-	dst = append(dst, utils.AppendUint(frac[:0], scaleFixed+n%scaleFixed)[1:]...)
-	return string(dst)
+	// The digits of n are those of both parts. Below one, a leading '1' keeps the
+	// zeros behind the point, and gives way to the zero in front of it.
+	first, below1 := len(dst), n < scaleFixed
+	if below1 {
+		n += scaleFixed
+	}
+	dst = utils.AppendUint(dst, n)
+	if below1 {
+		dst[first] = '0'
+	}
+	// The six digits behind the point make room for it.
+	dst = append(dst, 0)
+	d := dst[len(dst)-encFloatPrec-1:]
+	_ = d[encFloatPrec]
+	d[6], d[5], d[4], d[3], d[2], d[1], d[0] = d[5], d[4], d[3], d[2], d[1], d[0], '.'
+	return dst, true
 }
