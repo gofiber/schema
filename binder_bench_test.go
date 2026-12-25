@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // binderDecoder returns a decoder set up as fiber's binder sets up the one of a
@@ -95,6 +96,126 @@ func BenchmarkBinderShapes(b *testing.B) {
 		}
 		keys := []string{"id", "lines.0.sku", "lines.0.qty", "lines.1.sku", "lines.1.qty"}
 		values := []string{"o1", "A1", "2", "B2", "1"}
+		benchDecodeValues(b, binderDecoder("query", false), keys, values, func() any { return &target{} })
+	})
+	// A form with a table of many rows.
+	b.Run("rows", func(b *testing.B) {
+		type row struct {
+			SKU   string  `form:"sku"`
+			Qty   int     `form:"qty"`
+			Price float64 `form:"price"`
+		}
+		type target struct {
+			ID   string `form:"id"`
+			Rows []row  `form:"rows"`
+		}
+		keys, values := []string{"id"}, []string{"o1"}
+		for i := range 20 {
+			at := "rows." + strconv.Itoa(i)
+			keys = append(keys, at+".sku", at+".qty", at+".price")
+			values = append(values, "A"+strconv.Itoa(i), strconv.Itoa(i), "9.95")
+		}
+		benchDecodeValues(b, binderDecoder("form", false), keys, values, func() any { return &target{} })
+	})
+	// A table whose rows have required fields, and a column that the struct leaves out.
+	b.Run("checked", func(b *testing.B) {
+		type row struct {
+			SKU  string `form:"sku,required"`
+			Qty  int    `form:"qty,required"`
+			Note string `form:"note"`
+		}
+		type target struct {
+			ID   string `form:"id,required"`
+			Rows []row  `form:"rows"`
+		}
+		keys, values := []string{"id"}, []string{"o1"}
+		for i := range 20 {
+			at := "rows." + strconv.Itoa(i)
+			keys = append(keys, at+".selected", at+".sku", at+".qty", at+".note")
+			values = append(values, "on", "A"+strconv.Itoa(i), strconv.Itoa(i), "none")
+		}
+		benchDecodeValues(b, binderDecoder("form", false), keys, values, func() any { return &target{} })
+	})
+	// Rows with a map each, whose keys the client makes up.
+	b.Run("attributes", func(b *testing.B) {
+		type row struct {
+			SKU   string            `form:"sku"`
+			Attrs map[string]string `form:"attrs"`
+		}
+		type target struct {
+			ID   string `form:"id"`
+			Rows []row  `form:"rows"`
+		}
+		keys, values := []string{"id"}, []string{"o1"}
+		for i := range 5 {
+			at := "rows." + strconv.Itoa(i)
+			keys = append(keys, at+".sku", at+".attrs.color", at+".attrs.size", at+".attrs.weight")
+			values = append(values, "A"+strconv.Itoa(i), "red", "XL", "1.5")
+		}
+		benchDecodeValues(b, binderDecoder("form", false), keys, values, func() any { return &target{} })
+	})
+	// A form of optional fields, half of them left empty.
+	b.Run("optional", func(b *testing.B) {
+		type target struct {
+			Name    string   `form:"name"`
+			Email   *string  `form:"email"`
+			Phone   *string  `form:"phone"`
+			Company string   `form:"company"`
+			Age     *int     `form:"age"`
+			Limit   int      `form:"limit"`
+			News    bool     `form:"news"`
+			Topics  []*int64 `form:"topics"`
+		}
+		keys := []string{"name", "email", "phone", "company", "age", "limit", "news", "topics", "topics", "topics"}
+		values := []string{"Ann", "ann@example.com", "", "", "", "", "true", "3", "5", "8"}
+		benchDecodeValues(b, binderDecoder("form", false), keys, values, func() any { return &target{} })
+	})
+	// A table sent row by row as two lists, so that each key comes again and again.
+	b.Run("columns", func(b *testing.B) {
+		type target struct {
+			ID    string   `form:"id"`
+			Items []string `form:"item"`
+			Qtys  []int    `form:"qty"`
+		}
+		keys, values := []string{"id"}, []string{"o1"}
+		for i := range 20 {
+			keys = append(keys, "item", "qty")
+			values = append(values, "A"+strconv.Itoa(i), strconv.Itoa(i))
+		}
+		benchDecodeValues(b, binderDecoder("form", false), keys, values, func() any { return &target{} })
+	})
+	// A form with optional parts, which are pointers.
+	b.Run("parts", func(b *testing.B) {
+		type address struct {
+			Street string `form:"street"`
+			City   string `form:"city"`
+			Zip    string `form:"zip"`
+		}
+		type target struct {
+			Name     string   `form:"name"`
+			Billing  *address `form:"billing"`
+			Shipping *address `form:"shipping"`
+			Note     string   `form:"note"`
+		}
+		keys := []string{
+			"name", "billing.street", "billing.city", "billing.zip", "shipping.street", "shipping.city", "shipping.zip", "note",
+		}
+		values := []string{"Ann", "1 Main St", "Springfield", "12345", "2 Side St", "Shelbyville", "54321", "ring twice"}
+		benchDecodeValues(b, binderDecoder("form", false), keys, values, func() any { return &target{} })
+	})
+	// A filter by IDs and times, which unmarshal themselves.
+	b.Run("texts", func(b *testing.B) {
+		type target struct {
+			ID    hexID     `query:"id"`
+			Owner *hexID    `query:"owner"`
+			From  time.Time `query:"from"`
+			To    time.Time `query:"to"`
+			Limit int       `query:"limit"`
+			Tags  []hexID   `query:"tags"`
+		}
+		const id = "0f8fad5bd9cb469fa16570867728950e"
+		keys := []string{"id", "owner", "from", "to", "limit", "tags", "tags"}
+		values := []string{id, id, "2026-01-02T03:04:05Z", "2026-02-03T04:05:06Z", "50", id, id}
 		benchDecodeValues(b, binderDecoder("query", false), keys, values, func() any { return &target{} })
 	})
 	// Defaults, a slice among them, for a query that names no field.

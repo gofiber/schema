@@ -106,9 +106,13 @@ func (c *cache) buildDirectPaths(info *structMeta) {
 	hops := make([]pathHop, 0, hopCount)
 	keys := make([]byte, 0, keyLen)
 	var hits []requiredHit
+	var steps []farStep // of the last path through pointers, mostly those of the next
 	add := func(key string, from int, part pathPart, refused bool) {
 		part.hops = hops[from:len(hops):len(hops)]
 		part.soleIndex = soleHopIndex(part.hops)
+		if far := part.goFar(info.typ, steps); far != nil {
+			steps = far.steps
+		}
 		p := directPath{part: part, key: key, refused: refused, defaulted: part.field.def != nil}
 		first := len(hits)
 		for n := range part.hops {
@@ -126,6 +130,7 @@ func (c *cache) buildDirectPaths(info *structMeta) {
 		if reachableByName(info, f) && f.endsPath() {
 			hops = append(hops, info.hopTo(f))
 			add(f.alias, len(hops)-1, startPlace.to(info, f).part(f), info.exact && f.promotes())
+			f.slot = int32(len(paths)) //nolint:gosec // G115 - bounded by the number of fields
 		}
 	}
 	nest := func(f *fieldInfo, child *structMeta) {
@@ -159,6 +164,15 @@ func (c *cache) buildDirectPaths(info *structMeta) {
 	}
 	info.direct = paths
 	info.directIndex = newFoldIndex(paths)
+}
+
+// ownPath returns the direct path that is just the name of the field f. It is nil if
+// there is none, or if f is of other metadata than info.
+func (info *structMeta) ownPath(f *fieldInfo) *directPath {
+	if i := uint(f.slot) - 1; i < uint(len(info.direct)) && info.direct[i].part.field == f { //nolint:gosec // G115 - 0 wraps to the highest
+		return &info.direct[i]
+	}
+	return nil
 }
 
 // reachableByName reports whether f is the field that its name leads to in
@@ -239,7 +253,7 @@ func (p place) to(info *structMeta, f *fieldInfo) place {
 }
 
 // into returns the place of the struct that f, the field at p, holds. There is
-// none for one that f points to.
+// none for one that f points to, see farPart.
 func (p place) into(f *fieldInfo) place {
 	p.ok = p.ok && f.passable && f.typ.Kind() == reflect.Struct
 	return p
@@ -254,6 +268,119 @@ func (p place) part(f *fieldInfo) pathPart {
 		part.way = f.way
 	}
 	return part
+}
+
+// farPart is how the decoder gets by offsets to a field that pointers lead to from
+// the struct its path starts in, or that lies in a struct with embedded pointers.
+// So it does to a slice of structs that the field itself points to.
+type farPart struct {
+	steps []farStep
+	// part leads on to the field, or that slice, from where steps lead to. It has
+	// no hops.
+	part pathPart
+}
+
+// farStep is one pointer to a struct on the way, or that to the slice at its end. It is
+// allocated if it is nil.
+type farStep struct {
+	offset uintptr      // where the pointer lies in the struct the steps before lead to
+	typ    reflect.Type // what it points to
+	// follows is set if the path goes on there. An embedded pointer is allocated
+	// by any key for a field of its struct, see pathHop.
+	follows bool
+}
+
+// goFar gives p, a part that starts in a struct of type t, a farPart, and returns
+// that. It returns nil if p needs none, if the decoder does not get to such a field
+// by offsets, or if there can be a nil pointer on the way that cannot be set. The
+// farPart shares steps, those of another, if its own are the same.
+func (p *pathPart) goFar(t reflect.Type, steps []farStep) *farPart {
+	if p.placed {
+		return nil
+	}
+	if far := p.field.far; far != nil && len(p.hops) == 1 {
+		p.hops[0].far, p.way, p.stride = far, wayFar, far.part.stride
+		return far
+	}
+	var own []farStep
+	var offset uintptr
+	for _, hop := range p.hops {
+		for n, i := range hop.index {
+			if t.Kind() == reflect.Pointer {
+				own = append(own, farStep{offset: offset, typ: t.Elem(), follows: true})
+				t, offset = t.Elem(), 0
+			}
+			if n == 0 && hop.ensure != nil {
+				for _, e := range *hop.ensure {
+					own = append(own, farStep{offset: offset + t.Field(e).Offset, typ: t.Field(e).Type.Elem()})
+				}
+			}
+			field := t.Field(i)
+			if !field.IsExported() && (!field.Anonymous || field.Type.Kind() == reflect.Pointer) {
+				return nil
+			}
+			offset += field.Offset
+			t = field.Type
+		}
+	}
+	list := p.field.takesIndex()
+	if list && t.Kind() == reflect.Pointer {
+		own = append(own, farStep{offset: offset, typ: t.Elem(), follows: true})
+		offset = 0
+	}
+	part := place{offset: offset, ok: true}.part(p.field)
+	if list {
+		part.stride = p.field.elemStride
+	}
+	if len(own) == 0 || !part.settable() && !part.namesEntry() && part.stride == 0 {
+		return nil
+	}
+	if slices.Equal(own, steps) {
+		own = steps
+	}
+	far := &farPart{steps: slices.Clip(own), part: part}
+	p.hops[0].far, p.way, p.stride = far, wayFar, part.stride
+	return far
+}
+
+// maxParsedHops is how many hops a part can have that layOut gives a farPart.
+const maxParsedHops = 8
+
+// layOut gives p, a part that the parser found, a farPart if that is worth it: if the path
+// is kept for later keys, as kept tells, or if p has a single hop, whose farPart is there
+// already. It is not worth it for many hops. They mostly lead through a type that leads back
+// to itself, in so many ways that hardly two keys go the same one, and to go a way just once
+// takes less field by field.
+func (p *pathPart) layOut(t reflect.Type, kept bool) {
+	if n := len(p.hops); n == 1 || kept && n <= maxParsedHops {
+		p.goFar(t, nil)
+	}
+}
+
+// follow returns the address of the field, or slice, that p, whose way is wayFar,
+// leads to from the struct at base, and the way of the field.
+func (p *pathPart) follow(base unsafe.Pointer, used *int) (at unsafe.Pointer, way uint8, err error) {
+	far := p.hops[0].far
+	if base, err = far.reach(base, used); err != nil {
+		return nil, 0, err
+	}
+	return unsafe.Add(base, far.part.offset), far.part.way, nil
+}
+
+// reach returns the address that the steps lead to from the struct at base. It
+// allocates what is not there as walkHops does, and counts it in used.
+func (p *farPart) reach(base unsafe.Pointer, used *int) (unsafe.Pointer, error) {
+	for i := range p.steps {
+		s := &p.steps[i]
+		ptr := (*unsafe.Pointer)(unsafe.Add(base, s.offset))
+		if err := allocate(ptr, s.typ, used); err != nil {
+			return nil, err
+		}
+		if s.follows {
+			base = *ptr
+		}
+	}
+	return base, nil
 }
 
 // The values a key resolves to, other than the index of its direct path.
@@ -271,11 +398,10 @@ func apartSlot(slot int32) int32 { return keyApart + keyParsed - slot }
 
 // missed returns what key, which no direct path has, resolves to.
 func (info *structMeta) missed(key string) int32 {
-	// Every field a key without a dot can name has a direct path.
-	if !info.leadsOn(key) || !info.caseTwins && strings.IndexByte(key, '.') < 0 {
+	if !info.leadsOn(key) {
 		return keyUnknown
 	}
-	return keyParsed
+	return info.missedAhead(key)
 }
 
 // leadsOn reports whether key starts like one that leads on from a field.
@@ -283,10 +409,31 @@ func (info *structMeta) leadsOn(key string) bool {
 	return key != "" && info.leads&firstBit(key) != 0
 }
 
+// missedAhead is missed for a key that starts like one that leads on.
+func (info *structMeta) missedAhead(key string) int32 {
+	// Every field a key without a dot can name has a direct path.
+	if !info.caseTwins && strings.IndexByte(key, '.') < 0 {
+		return keyUnknown
+	}
+	return keyParsed
+}
+
+// pathOf returns the direct path that key finds, or nil.
+func (info *structMeta) pathOf(key string) *directPath {
+	if i := info.directIndex.lookup(info.direct, key); i >= 0 {
+		return &info.direct[i]
+	}
+	return nil
+}
+
 // refuses reports whether ExactNames refuses key, which found direct path i.
 // Such a key names no field.
 func (c *cache) refuses(info *structMeta, key string, i int32) bool {
-	p := &info.direct[i]
+	return c.refusesPath(info, key, &info.direct[i])
+}
+
+// refusesPath is refuses for a direct path itself.
+func (c *cache) refusesPath(info *structMeta, key string, p *directPath) bool {
 	return p.refused || key != p.key && c.spelledOther(key, p.parts(), info)
 }
 
@@ -294,8 +441,7 @@ func (c *cache) refuses(info *structMeta, key string, i int32) bool {
 // direct path, keyUnknown, keyParsed, or keyAgain for the same key as the pair
 // before. It reports whether a key may have pairs that lie apart, which only
 // grouping them settles. It can stop at such a key, once it has stored what that
-// names, and it does not compare the keys that are parsed. n is how many keys it got
-// through.
+// names. n is how many keys it got through.
 func (c *cache) resolve(info *structMeta, keys []string, slots []int32) (n int, apart bool) {
 	x, paths := &info.directIndex, info.direct
 	lens, complete := x.lens, info.leads == 0
@@ -351,7 +497,18 @@ func (c *cache) resolve(info *structMeta, keys []string, slots []int32) (n int, 
 		}
 		*word |= bit
 	}
-	return len(keys), parsed > 1
+	return len(keys), parsed > 1 && c.parsedApart(keys, slots)
+}
+
+// partsOf returns the path of key, which info.missed says is keyParsed, or the error for
+// a key that names no field, as one in a spelling that ExactNames refuses. depth is that
+// of parseIndirect.
+func (c *cache) partsOf(key string, info *structInfo, depth int) ([]pathPart, error) {
+	parts, err := c.parseIndirect(key, info, depth)
+	if err == nil && info.exact && c.spelledOther(key, parts, info.structMeta) {
+		return nil, errInvalidPath
+	}
+	return parts, err
 }
 
 // find returns what resolve finds that key names.
@@ -369,6 +526,130 @@ func (c *cache) find(info *structMeta, key string) int32 {
 // hashMult is 2^64 divided by the golden ratio, made odd. A product with it has
 // its top bits well mixed.
 const hashMult uint64 = 0x9e3779b97f4a7c15
+
+const (
+	// maxRepeatScans is how many keys parsedApart compares with all those before
+	// them. A client can choose keys that all look repeated.
+	maxRepeatScans = 8
+	// maxFilterPairs is how many pairs parsedApart looks for repeats among. For the
+	// most, the filter takes 32 KB. More pairs are always grouped.
+	maxFilterPairs = 8192
+)
+
+// parsedApart is what is left of resolve for the keys that parsePathInfo parses:
+// it marks those that repeat the key of the pair before, and reports whether
+// one may repeat an earlier key. After that it leaves the rest unmarked.
+func (c *cache) parsedApart(keys []string, slots []int32) bool {
+	// With 16 bits or more for each key, the filter tells nearly all repeats from
+	// other keys.
+	switch n := len(keys); {
+	case n <= maxScanPairs:
+		return scanApart(keys, slots)
+	case n <= 64:
+		var seen [16]uint64
+		return filterApart(keys, slots, seen[:])
+	case n <= 1024:
+		return filterManyApart(keys, slots)
+	case n <= maxFilterPairs:
+		return filterApart(keys, slots, make([]uint64, 1<<bits.Len(uint(n-1)>>1)))
+	}
+	return true
+}
+
+// filterManyApart is parsedApart for up to 1024 keys. The stack frame with its
+// filter is its own, for smaller forms to do without.
+//
+//go:noinline
+func filterManyApart(keys []string, slots []int32) bool {
+	var seen [256]uint64
+	return filterApart(keys, slots, seen[:])
+}
+
+// scanApart is parsedApart for up to maxScanPairs keys, which it compares with each
+// other. It compares a word of each first, made of its first and last eight bytes.
+// The keys of a list mostly differ in those.
+func scanApart(keys []string, slots []int32) bool {
+	var words [maxScanPairs]uint64
+	for i, k := range keys {
+		if slots[i] != keyParsed {
+			continue
+		}
+		var w uint64
+		if len(k) >= 8 {
+			w = bits.RotateLeft64(swar.Load8(k, 0), 23) ^ swar.Load8(k, len(k)-8)
+		}
+		words[i] = w
+		for j := i - 1; j >= 0; j-- {
+			if words[j] != w || keys[j] != k {
+				continue
+			}
+			if j < i-1 {
+				return true
+			}
+			slots[i] = keyAgain
+			break
+		}
+	}
+	return false
+}
+
+// filterApart is parsedApart with seen, a power of two of zero words, as the filter
+// of firstAlike.
+func filterApart(keys []string, slots []int32, seen []uint64) bool {
+	for i, scans := 0, 0; ; i++ {
+		if i = firstAlike(keys, slots, seen, i); i == len(keys) {
+			return false
+		}
+		k := keys[i]
+		if k != keys[i-1] { // i is not 0, as the first key found its bits clear
+			if scans++; scans > maxRepeatScans || slices.Contains(keys[:i-1], k) {
+				return true
+			}
+			continue
+		}
+		// The values of a list mostly come one after the other.
+		for slots[i] = keyAgain; i+1 < len(keys) && keys[i+1] == k; i++ {
+			slots[i+1] = keyAgain
+		}
+	}
+}
+
+// firstAlike returns the place of the first of keys from i on that parsePathInfo
+// parses and that may be the same as one before, or len(keys). Each such key sets
+// four bits of one word of seen. If one of them was clear, no key before was the
+// same.
+//
+// It calls no other function, so that all it needs stays in registers.
+func firstAlike(keys []string, slots []int32, seen []uint64, i int) int {
+	slots = slots[:len(keys)]
+	for ; i < len(slots); i++ {
+		if slots[i] != keyParsed {
+			continue
+		}
+		k := keys[i]
+		var a, b uint64
+		if len(k) >= 8 {
+			a, b = swar.Load8(k, 0), swar.Load8(k, len(k)-8)
+		} else {
+			a, b = keyWords(k)
+		}
+		h := (a^uint64(len(k)))*hashMult + b
+		for j := 8; j < len(k)-8; j += 8 {
+			h = (bits.RotateLeft64(h, 29) ^ swar.Load8(k, j)) * hashMult
+		}
+		// The keys of a list differ in few bits. Mixed once more, they fill the
+		// filter as evenly as random ones.
+		h = (h ^ h>>32) * hashMult
+		word := &seen[h>>52&uint64(len(seen)-1)]
+		four := uint64(1)<<(h>>46&63) | uint64(1)<<(h>>40&63) | uint64(1)<<(h>>34&63) | uint64(1)<<(h>>28&63)
+		was := *word
+		*word = was | four
+		if was&four == four {
+			return i
+		}
+	}
+	return len(keys)
+}
 
 // foldIndex is a read-only open-addressing index of a struct's direct paths,
 // probed ASCII case-insensitively. A slot holds the key's first and last eight
@@ -431,7 +712,7 @@ func load4(s string, i int) uint64 {
 
 // keyWords returns two words that, with its length, tell a key of up to 16
 // bytes from any other. Of a longer one they are the first and last eight
-// bytes. No path has an empty key.
+// bytes.
 func keyWords(k string) (a, b uint64) {
 	n := len(k)
 	switch {
@@ -439,9 +720,10 @@ func keyWords(k string) (a, b uint64) {
 		return swar.Load8(k, 0), swar.Load8(k, n-8)
 	case n >= 4:
 		return load4(k, 0) | load4(k, n-4)<<32, 0
-	default:
+	case n > 0:
 		return uint64(k[0]) | uint64(k[n>>1])<<8 | uint64(k[n-1])<<16, 0
 	}
+	return 0, 0
 }
 
 // foldHash hashes a key of length n with the words a and b, whatever its case.

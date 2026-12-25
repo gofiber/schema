@@ -459,6 +459,17 @@ func lastOf(values []string) string {
 func (d *Decoder) setDirect(part *pathPart, base unsafe.Pointer, key string, values []string, used *int) error {
 	at, kind := unsafe.Add(base, part.offset), reflect.Kind(part.kind)
 	if part.way >= wayCustom {
+		if part.way == wayFar {
+			far := part.hops[0].far
+			base, err := far.reach(base, used)
+			if err != nil {
+				return err
+			}
+			if far.part.setScalar(base, lastOf(values)) {
+				return nil
+			}
+			return d.setDirect(&far.part, base, key, values, used)
+		}
 		return d.setCustom(at, part, key, values, used)
 	}
 	if elems := reflect.Kind(part.elems); elems != reflect.Invalid {
@@ -683,8 +694,12 @@ func (d *Decoder) walkDefaults(c *decodeCall, grow *growTracker, errs MultiError
 	// defaultsWalk).
 	w := defaultsWalk{root: c.info, n: 1, grow: growTracker{used: grow.used}}
 	w.walked[0] = structAt(c.base, c.info.typ)
-	c.info.record(c.base, c.named, grow.provided)
-	errs = mergeErrors(errs, d.setDefaults(c.info, c.v(), &w, grow.provided))
+	if w.byOffset(d.cache, &c.info.defaults) {
+		errs = mergeErrors(errs, d.walkPlaced(c.info, c.base, c.named, &w, grow.provided))
+	} else {
+		c.info.record(c.base, c.named, grow.provided)
+		errs = mergeErrors(errs, d.setDefaults(c.info, c.v(), &w, grow.provided))
+	}
 	// What the walk allocated counts toward what the errors of elements may take.
 	grow.used = w.grow.used
 	return errs
@@ -703,6 +718,12 @@ type decodeCall struct {
 	// elems is the required state of the slice elements that keys name, see
 	// markElements.
 	elems *elementChecks
+	// entries is the map that a key set an entry of, see mapEntries.
+	entries mapEntries
+	// marked is the last key of a pair for which markElements settled the elements on the
+	// way through several lists. No later pair takes back what it provided there, as only a
+	// key without a value could.
+	marked string
 }
 
 // v returns the struct that c.dst points to. Most keys are decoded without it.
@@ -719,23 +740,44 @@ func (d *Decoder) decodeMap(c *decodeCall, grow *growTracker, m map[string][]str
 			slot = x.lookup(info.direct, key)
 		}
 		if slot < 0 {
-			slot = keyUnknown
-			if info.leadsOn(key) {
-				slot = keyParsed // or keyUnknown, as parseIndirect finds out
+			if !info.leadsOn(key) {
+				slot = keyUnknown
+			} else if e := &c.entries; e.has(key) {
+				errs = appendError(errs, key, d.setEntry(e.part, e.base, key, len(e.name), values, grow))
+				continue
+			} else if l, index, at := c.info.findList(key); l != nil {
+				path := l.elem.pathOf(key[at:])
+				if path == nil {
+					if !l.elem.leadsOn(key[at:]) && l.depth <= maxPathDepth {
+						errs = d.unresolved(key, errInvalidPath, errs)
+						continue
+					}
+				} else if path.settable && l.plain && index <= d.maxSize {
+					elem := l.element(c.base, index)
+					if elem == nil {
+						elem = l.extend(c.base, index, grow)
+					}
+					if elem != nil {
+						if !path.part.setScalar(elem, lastOf(values)) {
+							errs = appendError(errs, key, d.setDirect(&path.part, elem, key, values, &grow.used))
+						}
+						continue
+					}
+				}
+				_, errs = d.decodeThrough(c, grow, nil, 0, l, index, at, path, key, values, files, errs)
+				continue
+			} else {
+				slot = info.missedAhead(key)
 			}
 		} else if info.exact && d.cache.refuses(info, key, slot) {
 			slot = keyUnknown
 		}
-		var fhs []*multipart.FileHeader
-		if files != nil {
-			fhs = files[key]
-		}
 		switch {
 		case slot == keyUnknown && d.ignoreUnknownKeys:
 		case slot == keyParsed:
-			errs = d.decodeParsed(c, grow, key, values, fhs, errs)
+			errs = d.decodeParsed(c, grow, nil, 0, key, values, files[key], errs)
 		default:
-			errs = d.decodeKey(c, grow, slot, key, values, fhs, errs)
+			errs = d.decodeKey(c, grow, slot, key, values, files[key], errs)
 		}
 	}
 	return errs
@@ -759,6 +801,10 @@ func (d *Decoder) decodeInOrder(c *decodeCall, grow *growTracker, p *pairs, file
 			i = p.done
 			continue
 		}
+		if (slot == keyParsed || slot == keyApart) && i >= p.files {
+			i, errs = d.decodeNested(c, grow, p, i, errs)
+			continue
+		}
 		key := p.keys[i]
 		values, next := p.values[i:i+1:i+1], i+1
 		if !p.oneValue(i) {
@@ -768,14 +814,127 @@ func (d *Decoder) decodeInOrder(c *decodeCall, grow *growTracker, p *pairs, file
 			slot = apartSlot(slot)
 		}
 		var fhs []*multipart.FileHeader
-		if i < p.files {
+		isFile := i < p.files
+		i = next
+		if isFile {
 			fhs = files[key]
 			values = valuesOfFileKey(fhs)
+			if slot == keyParsed {
+				if l, index, at := c.info.findList(key); l != nil {
+					_, errs = d.decodeThrough(c, grow, nil, 0, l, index, at, l.elem.pathOf(key[at:]), key, values, files, errs)
+					continue
+				}
+			}
 		}
-		i = next
-		errs = d.decodeKey(c, grow, slot, key, values, fhs, errs)
+		if errs = d.decodeKey(c, grow, slot, key, values, fhs, errs); isFile {
+			c.entries.part = nil // as decodeNested takes any map there for that of its key
+		}
 	}
 	return errs
+}
+
+// decodeNested decodes the pairs from the i-th on whose keys go on below a field, as
+// those that go through a list do. It returns the place of the first other pair, and
+// errs with the errors it met added.
+func (d *Decoder) decodeNested(c *decodeCall, grow *growTracker, p *pairs, i int, errs MultiError) (int, MultiError) {
+	slots := p.slots
+	for i < len(slots) && (slots[i] == keyParsed || slots[i] == keyApart) {
+		first, key := i, p.keys[i]
+		l, index, at := c.info.findList(key)
+		var path *directPath
+		if l != nil {
+			path = l.elem.pathOf(key[at:])
+		}
+		values, next := p.values[i:i+1:i+1], i+1
+		if !p.oneValue(i) {
+			values, next = p.valuesAt(i)
+		}
+		i = next
+		if l != nil { // as in decodeMap
+			if path == nil {
+				if !l.elem.leadsOn(key[at:]) && l.depth <= maxPathDepth {
+					errs = d.unresolved(key, errInvalidPath, errs)
+					continue
+				}
+			} else if path.settable && l.plain && index <= d.maxSize {
+				elem := l.element(c.base, index)
+				if elem == nil {
+					elem = l.extend(c.base, index, grow)
+				}
+				if elem != nil {
+					if !path.part.setScalar(elem, lastOf(values)) {
+						errs = appendError(errs, key, d.setDirect(&path.part, elem, key, values, &grow.used))
+					}
+					continue
+				}
+			}
+			var in element
+			if in, errs = d.decodeThrough(c, grow, p, next, l, index, at, path, key, values, nil, errs); in.field > 0 {
+				i, errs = d.decodeElement(c, in, key[:in.field], grow, p, i, errs)
+			}
+		} else {
+			errs = d.decodeParsed(c, grow, p, next, key, values, nil, errs)
+		}
+		if c.entries.part != nil {
+			i, errs = d.decodeEntries(c, grow, p, first, i, errs)
+		}
+	}
+	return i, errs
+}
+
+// decodeElement decodes the pairs from the i-th on for as long as they name fields of
+// in, the element that the key before them led to, as most keys of a form do. name is
+// what those keys start with. It returns the place of the first other pair, and errs
+// with the errors it met added.
+func (d *Decoder) decodeElement(c *decodeCall, in element, name string, grow *growTracker, p *pairs, i int, errs MultiError) (int, MultiError) {
+	elem, info, provided := in.at, in.info.structMeta, in.provided
+	for i < len(p.slots) && (p.slots[i] == keyParsed || p.slots[i] == keyApart) {
+		key := p.keys[i]
+		if len(key) <= len(name) || key[len(name)-2] != name[len(name)-2] || key[:len(name)] != name {
+			break
+		}
+		path := info.pathOf(key[len(name):])
+		if path == nil {
+			entries, start := d.cache.entriesOf(info, key[len(name):])
+			if entries == nil && info.missed(key[len(name):]) != keyUnknown {
+				break
+			}
+			values, next := p.valuesAt(i)
+			if entries == nil {
+				i, errs = next, d.unresolved(key, errInvalidPath, errs)
+				continue
+			}
+			errs = appendError(errs, key, d.enterMap(c, p, next, entries, elem, key, len(name)+start, values, grow))
+			i, errs = d.decodeEntries(c, grow, p, i, next, errs)
+			continue
+		}
+		if !path.settable || info.exact && d.cache.refusesPath(info, key[len(name):], path) {
+			break
+		}
+		values, next := p.values[i:i+1:i+1], i+1
+		if !p.oneValue(i) {
+			values, next = p.valuesAt(i)
+		}
+		i = next
+		if !path.part.setScalar(elem, lastOf(values)) {
+			errs = d.setOther(path, elem, provided, key, values, grow, errs)
+			if path.part.runsCode() {
+				break // that can have replaced the element
+			}
+		} else if provided != nil {
+			*provided |= path.provides
+		}
+	}
+	return i, errs
+}
+
+// setOther sets the field of the element at elem that path leads to to the values of
+// key, if setScalar did not. provided is as in element.
+func (d *Decoder) setOther(path *directPath, elem unsafe.Pointer, provided *uint64, key string, values []string, grow *growTracker, errs MultiError) MultiError {
+	if provided != nil {
+		path.settle(provided, values, d.zeroEmpty)
+	}
+	return appendError(errs, key, d.setDirect(&path.part, elem, key, values, &grow.used))
 }
 
 // decodeGrouped is decodeInOrder for pairs of which some with the same key may lie
@@ -822,7 +981,7 @@ func (d *Decoder) decodeKey(c *decodeCall, grow *growTracker, slot int32, key st
 	case keyUnknown:
 		return d.unresolved(key, errInvalidPath, errs)
 	case keyParsed:
-		return d.decodeParsed(c, grow, key, values, files, errs)
+		return d.decodeParsed(c, grow, nil, 0, key, values, files, errs)
 	}
 	p := &c.info.direct[slot]
 	for _, h := range p.hits {
@@ -857,25 +1016,246 @@ func (d *Decoder) unresolved(key string, err error, errs MultiError) MultiError 
 	return appendError(errs, key, err)
 }
 
-// decodeParsed is decodeKey for a key that parsePathInfo has to parse.
-func (d *Decoder) decodeParsed(c *decodeCall, grow *growTracker, key string, values []string, files []*multipart.FileHeader, errs MultiError) MultiError {
-	parts, err := d.cache.parseIndirect(key, c.info)
-	if err == nil && c.info.exact && d.cache.spelledOther(key, parts, c.info.structMeta) {
-		err = errInvalidPath // a spelling that ExactNames refuses names no field
-	}
+// decodeParsed is decodeKey for a key that parsePathInfo has to parse. If it is
+// the key of a pair of p, next is the place of the pair after it.
+func (d *Decoder) decodeParsed(c *decodeCall, grow *growTracker, p *pairs, next int, key string, values []string, files []*multipart.FileHeader, errs MultiError) MultiError {
+	parts, err := d.cache.partsOf(key, c.info, 0)
 	if err != nil {
 		return d.unresolved(key, err, errs)
 	}
+	last := &parts[len(parts)-1]
 	if parts[0].required {
 		c.provided.settle(c.info.structMeta, &parts[0], len(parts) == 1, values, d.zeroEmpty)
 	}
 	// Only a path through an index, which names an element, has more than one part.
+	if len(parts) == 1 {
+		switch {
+		case last.namesEntry():
+			err = d.enterMap(c, p, next, last, c.base, key, last.entryStart(key), values, grow)
+		case !last.settable() || last.field.def != nil && grow.provided != nil: // decode records that a key names it
+			err = d.decode(c.v(), key, parts, values, files, grow, false)
+		case !last.setScalar(c.base, lastOf(values)):
+			err = d.setDirect(last, c.base, key, values, &grow.used)
+		}
+		return appendError(errs, key, err)
+	}
+	var buf [2 * maxKnownSteps]step
+	steps, placed := buf[:0], true
+	for i := range parts[:len(parts)-1] {
+		part := &parts[i]
+		steps = append(steps, step{part: part, index: part.index, at: int(part.keyStart)})
+		placed = placed && part.stride != 0 && part.index <= d.maxSize
+	}
 	if parts[0].checks != 0 {
-		if err := markElements(d.cache, &c.elems, grow, parts, values, d.zeroEmpty, d.maxSize); err != nil {
+		elem, err := d.markElements(c, grow, key, steps, values)
+		if err != nil {
 			return appendError(errs, key, err)
 		}
+		if elem >= 0 {
+			c.elems.settle(elem, last, true, values, d.zeroEmpty)
+		}
 	}
-	return appendError(errs, key, d.decode(c.v(), key, parts, values, files, grow, false))
+	if !placed { // a list that enter does not get to, or an index that decode refuses
+		return appendError(errs, key, d.decode(c.v(), key, parts, values, files, grow, false))
+	}
+	elem, err := d.enter(c.base, steps, 0, key, p, next, grow)
+	switch {
+	case err != nil || last.setScalar(elem, lastOf(values)):
+	case last.settable():
+		err = d.setDirect(last, elem, key, values, &grow.used)
+	case last.namesEntry():
+		err = d.enterMap(c, p, next, last, elem, key, last.entryStart(key), values, grow)
+	default:
+		v := reflect.NewAt(steps[len(steps)-1].part.field.elemStruct, elem).Elem()
+		err = d.decode(v, key, unsafe.Slice(last, 1), values, files, grow, true)
+	}
+	return appendError(errs, key, err)
+}
+
+// maxKnownSteps is how many lists a key can go through for decodeThrough to decode it.
+const maxKnownSteps = 4
+
+// decodeThrough decodes the values of key, which goes through l, a list that the
+// destination keeps. index is the one in key, and path the direct path of what
+// follows it, from at on, in the struct of the elements, or nil if that has none. p and
+// next are those of decodeParsed, which decodes the keys that not all is known of. It
+// returns errs with any error it met added, and the element that key led to if the next
+// key is decoded for less from there.
+func (d *Decoder) decodeThrough(c *decodeCall, grow *growTracker, p *pairs, next int, l *listPath, index, at int, path *directPath, key string, values []string, files map[string][]*multipart.FileHeader, errs MultiError) (in element, _ MultiError) {
+	if l.checked && path != nil && path.settable && index <= d.maxSize {
+		if elem := l.element(c.base, index); elem != nil {
+			if provided := c.elems.ofRow(l, index); provided != nil {
+				if !path.part.setScalar(elem, lastOf(values)) {
+					return in, d.setOther(path, elem, provided, key, values, grow, errs)
+				}
+				*provided |= path.provides
+				return in, errs
+			}
+		}
+	}
+	known := index <= d.maxSize && l.depth <= maxPathDepth
+	// base is what the first entered steps lead to: elements that are there, in plain lists.
+	base, entered := c.base, 0
+	if known && l.plain {
+		if elem := l.element(base, index); elem != nil {
+			base, entered = elem, 1
+		}
+	}
+	var buf [maxKnownSteps]step
+	buf[0] = step{part: &l.part, index: index, at: len(l.name)}
+	steps, depth := buf[:1], len(l.part.hops)
+	var last *pathPart
+	for known && path == nil {
+		rest := key[at:]
+		sub, index, start := l.elem.findList(rest)
+		if sub == nil {
+			if entered == len(steps) {
+				if entries, start := d.cache.entriesOf(l.elem.structMeta, rest); entries != nil {
+					return in, appendError(errs, key, d.enterMap(c, p, next, entries, base, key, at+start, values, grow))
+				}
+			}
+			if l.elem.missed(rest) == keyUnknown {
+				return in, d.unresolved(key, errInvalidPath, errs)
+			}
+			parts, err := d.cache.partsOf(rest, l.elem, depth)
+			if err != nil {
+				return in, d.unresolved(key, err, errs)
+			}
+			for i := range parts[:len(parts)-1] {
+				part := &parts[i]
+				depth += len(part.hops)
+				if known = known && part.stride != 0 && part.index <= d.maxSize && len(steps) < maxKnownSteps; known {
+					steps = append(steps, step{part: part, index: part.index, at: at + int(part.keyStart)})
+				}
+			}
+			last = &parts[len(parts)-1]
+			known = known && depth+len(last.hops) <= maxPathDepth
+			break
+		}
+		if known = index <= d.maxSize && depth+sub.depth <= maxPathDepth && len(steps) < maxKnownSteps; known {
+			if entered == len(steps) && sub.plain {
+				if elem := sub.element(base, index); elem != nil {
+					base, entered = elem, entered+1
+				}
+			}
+			steps = append(steps, step{part: &sub.part, index: index, at: at + len(sub.name)})
+			l, depth, at = sub, depth+len(sub.part.hops), at+start
+			path = l.elem.pathOf(key[at:])
+		}
+	}
+	if !known {
+		return in, d.decodeParsed(c, grow, p, next, key, values, files[key], errs)
+	}
+	if path != nil {
+		if l.elem.exact && d.cache.refusesPath(l.elem.structMeta, key[at:], path) {
+			return in, d.unresolved(key, errInvalidPath, errs)
+		}
+		last = &path.part
+	}
+	if entered < len(steps) {
+		first := steps[0].part
+		if first.required {
+			c.provided.settle(c.info.structMeta, first, false, values, d.zeroEmpty)
+		}
+		var provided *uint64
+		// The next key can go on from what this one finds, if a row of a plain list is not
+		// found as easily.
+		again := p != nil && path != nil && (!l.plain || len(steps) > 1) && !last.runsCode()
+		if first.checks != 0 {
+			state, err := d.markElements(c, grow, key, steps, values)
+			if err != nil {
+				return in, appendError(errs, key, err)
+			}
+			if p != nil && len(steps) > 1 {
+				c.marked = key
+			}
+			if state >= 0 {
+				if path != nil {
+					provided = c.elems.provided(state, l.elem.structMeta)
+				}
+				if provided != nil {
+					path.settle(provided, values, d.zeroEmpty)
+				} else {
+					c.elems.settle(state, last, true, values, d.zeroEmpty)
+					again = false
+				}
+			}
+		}
+		var err error
+		if base, err = d.enter(base, steps, entered, key, p, next, grow); err != nil {
+			return in, appendError(errs, key, err)
+		}
+		if again {
+			in = element{at: base, info: l.elem, field: at, provided: provided}
+		}
+	}
+	if last.setScalar(base, lastOf(values)) {
+		return in, errs
+	}
+	if last.settable() {
+		return in, appendError(errs, key, d.setDirect(last, base, key, values, &grow.used))
+	}
+	if last.namesEntry() {
+		return in, appendError(errs, key, d.enterMap(c, p, next, last, base, key, at+last.entryStart(key[at:]), values, grow))
+	}
+	if last.field.mapValue != nil {
+		part := *last                                         // for decode, which is given the whole key
+		part.keyStart = int32(at + part.entryStart(key[at:])) //nolint:gosec // G115 - no key is that long
+		last = &part
+	}
+	v := reflect.NewAt(steps[len(steps)-1].part.field.elemStruct, base).Elem()
+	return in, appendError(errs, key, d.decode(v, key, unsafe.Slice(last, 1), values, files[key], grow, true))
+}
+
+// enter returns the address of the element that steps, the steps of key, lead to. The
+// first entered of them lead to the struct at base, which is the destination if there are
+// none. It makes the elements that are not there. p and next are those of decodeParsed.
+func (d *Decoder) enter(base unsafe.Pointer, steps []step, entered int, key string, p *pairs, next int, grow *growTracker) (elem unsafe.Pointer, err error) {
+	for i := entered; i < len(steps); i++ {
+		part, index := steps[i].part, steps[i].index
+		f, list, way := part.field, unsafe.Add(base, part.offset), part.way
+		if way == wayFar {
+			if list, way, err = part.follow(base, &grow.used); err != nil {
+				return nil, err
+			}
+		}
+		// The slice as one of bytes. Its length and capacity still count elements.
+		elems := (*[]byte)(list)
+		array := unsafe.Pointer(unsafe.SliceData(*elems))
+		if index >= len(*elems) {
+			have := 0
+			if grow.owns(array) {
+				have = cap(*elems)
+			}
+			if index < have {
+				*elems = (*elems)[:index+1] // into the room this call made, as lengthen does
+			} else {
+				room := d.roomFor(p, next, key[:steps[i].at], part, index, have, i == 0, i == len(steps)-1, grow)
+				if err := d.lengthen(f.valueAt(list), f, index+1, room, grow); err != nil {
+					return nil, err
+				}
+				array = unsafe.Pointer(unsafe.SliceData(*elems))
+			}
+		}
+		base = unsafe.Add(array, uintptr(index)*uintptr(part.stride))
+		switch way {
+		case wayDefaults:
+			if !grow.defaulted.took(array, index) {
+				if err := d.defaultElement(f.valueAt(list), index, f, grow); err != nil {
+					return nil, err
+				}
+			}
+		case wayPointer:
+			elem := (*unsafe.Pointer)(base)
+			if *elem == nil {
+				if err := d.allocElement(elem, list, index, f, grow); err != nil {
+					return nil, err
+				}
+			}
+			base = *elem
+		}
+	}
+	return base, nil
 }
 
 // oneValue reports whether the key whose first pair is i has no other pair, and the
@@ -899,6 +1279,226 @@ func (p *pairs) valuesAt(i int) (values []string, next int) {
 		values = p.gather(i)
 	}
 	return values, next
+}
+
+// elementIndex returns the index in a key that names an element of slice, which is how
+// the keys of its elements start, or a field below one, and where the name of the field
+// starts. If there is none, that is the end of the key, or the dot that ends it. The index
+// is -1 for any other key, and for an index that is not written in plain digits or that the
+// parser refuses.
+func elementIndex(key, slice string) (index, field int) {
+	start := len(slice)
+	if len(key) <= start || key[0] != slice[0] || key[:start] != slice {
+		return -1, 0
+	}
+	i := start
+	for ; i < len(key) && key[i]-'0' <= 9; i++ {
+		if index = 10*index + int(key[i]-'0'); index > maxParserIndex || i > start && key[start] == '0' {
+			return -1, 0
+		}
+	}
+	switch {
+	case i == start || i < len(key) && key[i] != '.':
+		return -1, 0
+	case i+1 < len(key):
+		i++
+	}
+	return index, i
+}
+
+// roomFor returns the capacity for the slice that part leads to, to grow to because a
+// key names the element with the index, past its end. slice is what the keys of all its
+// elements start with, and next the place of the pair after that of the key. have is
+// how many elements the slice has room for in an array that this call made. outer
+// tells whether it is the first slice that the key goes through, and inner whether it
+// is the last.
+//
+// The pairs to come can tell how long the slice gets. Room for just that saves
+// the arrays between, and what growing from one index to the next leaves unused.
+// The keys before the last index draw on the budget too, so more than the slice
+// would grow to by itself is only given if it is a small part of what is left.
+func (d *Decoder) roomFor(p *pairs, next int, slice string, part *pathPart, index, have int, outer, inner bool, grow *growTracker) int {
+	ofRoot := outer && part.soleIndex >= 0 // the slice is a field of the destination itself
+	if p != nil && next == len(p.keys) && part.way != wayFar {
+		return index + 1
+	}
+	c := d.growCap(index+1, ofRoot || have > 0)
+	if p == nil || part.way == wayFar || !grow.takes(index+1-have, part.stride) {
+		return c // a list behind a pointer grows as it does in Decode
+	}
+	at, last, field := 0, -1, "" // at is the place of the last pair of slice, if last is from that
+	switch {
+	case ofRoot:
+		if have == 0 {
+			at, last, field = p.lastElement(slice, next)
+			if last == 0 && index == 0 {
+				return 1 // a list of one element, or in an order that is rare
+			}
+		}
+		if last <= index && index > 0 {
+			// The list is in another order, or other pairs lie between.
+			at = 0
+			last, field = grow.highestElement(p, slice, index, next, d.maxSize)
+			if bit := uint64(1) << (part.soleIndex & 63); last >= index && last < c && grow.fitted&bit == 0 {
+				grow.fitted |= bit
+				return last + 1
+			}
+		}
+	case inner && have == 0 && grow.looked <= len(p.keys):
+		last, field = grow.highestOfRun(p, slice, index, next, d.maxSize)
+	}
+	for back := at - maxUnknownColumns; ; {
+		switch {
+		case last <= index:
+			return c
+		case last < c:
+			return last + 1
+		case last > d.maxSize || !grow.takes(8*(last+1-have), part.stride):
+			return c
+		case d.addsElement(part, field):
+			return last + 1
+		}
+		// The last columns of a table can be ones that the elements have no field for.
+		if at--; at < next || at < back {
+			return c
+		}
+		start := 0
+		if last, start = elementIndex(p.keys[at], slice); last >= 0 {
+			field = p.keys[at][start:]
+		}
+	}
+}
+
+// maxUnknownColumns is how many pairs at the end of a list roomFor passes over
+// because they name no field.
+const maxUnknownColumns = 4
+
+// lastElement returns the place of the last pair of slice, the index of the element
+// that it names, and the rest of its key, if the pairs of slice follow one another
+// from the one before next on. A form sends a list in order, mostly, so that is the
+// last index of the list. It is -1 if the key names no field of an element.
+func (p *pairs) lastElement(slice string, next int) (at, index int, field string) {
+	// The pair at lo is one of slice, and none from hi on is.
+	lo, hi := next-1, len(p.keys)-1
+	if index, start := elementIndex(p.keys[hi], slice); index >= 0 {
+		return hi, index, p.keys[hi][start:]
+	} else if strings.HasPrefix(p.keys[hi], slice) {
+		return hi, -1, ""
+	}
+	for at := (lo + hi) / 2; at > lo; at = (lo + hi) / 2 {
+		if strings.HasPrefix(p.keys[at], slice) {
+			lo = at
+		} else {
+			hi = at
+		}
+	}
+	index, start := elementIndex(p.keys[lo], slice)
+	return lo, index, p.keys[lo][start:]
+}
+
+// highestElement returns the highest index, up to maxSize, that the pairs name in
+// slice, a slice of the destination, and the rest of the first key that does. index
+// is that of the pair before next. It reads the pairs only once for each slice, so
+// the key it found can lie before next. It returns -1 if it has no place left to
+// remember one, or if elementIndex reads no index in it.
+func (g *growTracker) highestElement(p *pairs, slice string, index, next, maxSize int) (highest int, field string) {
+	for i := range g.highest {
+		at := int(g.highest[i]) - 1
+		if at < 0 {
+			at = p.placeOfHighest(slice, index, next, maxSize)
+			g.highest[i] = int32(at + 1) //nolint:gosec // G115 - no call has that many pairs
+		} else if !strings.HasPrefix(p.keys[at], slice) {
+			continue
+		}
+		highest, start := elementIndex(p.keys[at], slice)
+		return highest, p.keys[at][start:]
+	}
+	return -1, ""
+}
+
+// placeOfHighest returns the place of the first pair from i on that names the
+// highest index of slice up to maxSize, or i-1 if none names one above index.
+func (p *pairs) placeOfHighest(slice string, index, i, maxSize int) int {
+	highest := i - 1
+	for i = p.nextAbove(slice, index, i); i < len(p.keys); i = p.nextAbove(slice, index, i+1) {
+		if at, _ := elementIndex(p.keys[i], slice); at > index && at <= maxSize {
+			index, highest = at, i
+		}
+	}
+	return highest
+}
+
+// nextAbove returns the place of the first pair from i on that can name an index of
+// slice above index, or how many pairs there are. It only rules others out, which
+// takes less than to read them all with elementIndex.
+func (p *pairs) nextAbove(slice string, index, i int) int {
+	first, start := slice[0], len(slice)
+	keys, slots := p.keys, p.slots[:len(p.keys)]
+	for ; i < len(keys); i++ {
+		key := keys[i]
+		if slots[i] > keyParsed || len(key) <= start || key[0] != first {
+			continue
+		}
+		at := 0
+		for j := start; j < len(key) && key[j]-'0' <= 9; j++ {
+			if at = 10*at + int(key[j]-'0'); at > index {
+				return i
+			}
+		}
+	}
+	return i
+}
+
+// highestOfRun is highestElement for a slice in an element. The pairs of such a
+// slice mostly follow one another, and end long before the others do, so it stops
+// at the first pair that names no element of slice.
+func (g *growTracker) highestOfRun(p *pairs, slice string, index, next, maxSize int) (highest int, field string) {
+	highest = index
+	i := next
+	for ; i < len(p.keys); i++ {
+		at, start := elementIndex(p.keys[i], slice)
+		if at < 0 {
+			break
+		}
+		if at > highest && at <= maxSize {
+			highest, field = at, p.keys[i][start:]
+		}
+	}
+	g.looked += i - next
+	return highest, field
+}
+
+// addsElement reports whether a key makes the element that it names of the slice
+// that part leads to. It does if field, the rest of it, names a field. This tells
+// only of fields of the element itself and of the entries of its maps, and looks
+// at no more of the key than a name is long.
+func (d *Decoder) addsElement(part *pathPart, field string) bool {
+	if part.field.elem != nil {
+		return field == ""
+	}
+	elem := d.cache.get(part.field.elemStruct).structMeta
+	if slot := elem.directIndex.lookup(elem.direct, field); slot >= 0 {
+		return !elem.exact || !d.cache.refuses(elem, field, slot)
+	}
+	entry, _ := elem.entryOf(field)
+	return entry != nil && (!elem.exact || d.cache.spelledExactly(field, elem))
+}
+
+// allocElement points elem, the element with the index of the slice at list, which field
+// f holds, to a new struct.
+func (d *Decoder) allocElement(elem *unsafe.Pointer, list unsafe.Pointer, index int, f *fieldInfo, grow *growTracker) error {
+	if f.elemDefaults != elemDefaultsNone {
+		return d.defaultElement(f.valueAt(list), index, f, grow)
+	}
+	t := f.elemStruct
+	if f.elem != nil {
+		t = f.elem.direct[0].part.field.typ
+	}
+	if err := grow.charge(1, t.Size()); err != nil {
+		return err
+	}
+	*elem = reflect.New(t).UnsafePointer()
+	return nil
 }
 
 // The errors setDefaults reports for a field whose default option cannot be
@@ -961,6 +1561,18 @@ func (f *fieldInfo) resolveDefault() {
 	}
 }
 
+// size returns what the default allocates for a field of type t, which is nothing for a
+// scalar. The capacity is the number of values in the tag, so the product is small.
+func (def *fieldDefault) size(t reflect.Type) uintptr {
+	switch {
+	case def.slice.IsValid():
+		return uintptr(def.slice.Cap()) * t.Elem().Size()
+	case t.Kind() == reflect.Pointer:
+		return t.Elem().Size()
+	}
+	return 0
+}
+
 // setDefault sets the default of the field f in v, a zero field that can be
 // set, if it has one. A slice or pointer is made fresh, so that no two decoded
 // values share one, and counts toward grow as at least floor bytes. When grow
@@ -969,8 +1581,7 @@ func setDefault(f *fieldInfo, v reflect.Value, grow *growTracker, floor uintptr)
 	def := f.def
 	switch {
 	case def.slice.IsValid():
-		// The capacity is the number of values in the tag, so the product is small.
-		if grow.charge(1, max(uintptr(def.slice.Cap())*f.typ.Elem().Size(), floor)) != nil {
+		if grow.charge(1, max(def.size(f.typ), floor)) != nil {
 			return false
 		}
 		// v is zero, so nil: Grow gives it an array of its own in place,
@@ -984,14 +1595,13 @@ func setDefault(f *fieldInfo, v reflect.Value, grow *growTracker, floor uintptr)
 	case !def.val.IsValid():
 		// A value that does not convert sets nothing.
 	case f.typ.Kind() == reflect.Pointer:
-		t1 := f.typ.Elem()
-		if grow.charge(1, max(t1.Size(), floor)) != nil {
+		if grow.charge(1, max(def.size(f.typ), floor)) != nil {
 			return false
 		}
 		// *elem is assignable to the field even when the field's type is
 		// itself a named pointer type (type MyIntPtr *MyInt), where
 		// converting a *int directly would panic.
-		p := reflect.New(t1)
+		p := reflect.New(f.typ.Elem())
 		p.Elem().Set(def.val)
 		v.Set(p)
 	default:
@@ -1308,6 +1918,9 @@ func (w *defaultsWalk) claim(plan *defaultsPlan, v reflect.Value) []uint64 {
 // the most common case.
 func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWalk, provided *providedFields) MultiError {
 	plan := &struc.defaults
+	if v.CanSet() && w.byOffset(d.cache, plan) {
+		return d.walkPlaced(struc, unsafe.Pointer(v.UnsafeAddr()), 0, w, provided)
+	}
 	var errs MultiError
 	grow := w.tracker()
 
@@ -1529,6 +2142,19 @@ func (r *defaultedElements) take(array unsafe.Pointer, idx int) bool {
 	return true
 }
 
+// took reports whether the element idx of the array has no defaults to take. It
+// took them, or the call did not add it.
+func (r *defaultedElements) took(array unsafe.Pointer, idx int) bool {
+	a := r.find(array)
+	switch {
+	case a == nil:
+		return true
+	case idx < 64:
+		return a.low&(1<<idx) != 0
+	}
+	return a.high != nil && a.high[idx/64-1]&(1<<(idx%64)) != 0
+}
+
 // elemAllocFloor is the least that an allocation made in a new slice element
 // counts toward maxAllocBytes, whether it is the value behind an embedded
 // pointer or the slice or pointer a default sets. An allocation of a few bytes
@@ -1698,6 +2324,63 @@ func (d *elementDefaults) allocate(v reflect.Value, grow *growTracker) error {
 		if err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// lengthen makes v, a slice that field f holds, n elements long, because a key
+// names the last of them. If v has no room for them that is this call's own, it
+// grows into an array with room for c, or as many as the budget takes.
+func (d *Decoder) lengthen(v reflect.Value, f *fieldInfo, n, c int, grow *growTracker) error {
+	elems := (*[]byte)(unsafe.Pointer(v.UnsafeAddr()))                  // the slice as enter has it
+	fresh, was := len(*elems), unsafe.Pointer(unsafe.SliceData(*elems)) // the elements from fresh on are new
+	if f.elemDefaults == elemDefaultsByValue && grow.defaulted.find(was) == nil {
+		// The slice's first growth makes its record, charged first so that a
+		// refusal leaves the slice as it was.
+		if err := grow.charge(1, defaultedBytes); err != nil {
+			return err
+		}
+	}
+	// A slice is typically grown several times per call. Extending one this call
+	// allocated is free: the room past its length is ours and freshly zeroed.
+	ours := grow.owns(was)
+	if ours && n <= cap(*elems) {
+		*elems = (*elems)[:n]
+	} else {
+		// Otherwise grow into a fresh array, as the caller may still alias the old one.
+		// Every array counts, the room it reserves too. An array this call
+		// allocated was charged already, so its successor counts only the room
+		// it adds, and reserves no more than the budget still takes.
+		size, have := uintptr(f.elemStride), 0
+		if size == 0 {
+			size = v.Type().Elem().Size()
+		}
+		if ours {
+			have = cap(*elems)
+		}
+		if grow.charge(c-have, size) != nil {
+			if c = have + grow.room(size); c < n || grow.charge(c-have, size) != nil {
+				return errAllocLimit
+			}
+		}
+		if fresh == 0 {
+			// Nothing to carry over: v grows in place from nil, into an array of
+			// its own, where MakeSlice would allocate a slice header besides. A
+			// caller's empty slice may have room, so it is dropped first.
+			if was != nil {
+				v.SetZero()
+			}
+			v.Grow(c)
+			*elems = (*elems)[:n:c] // the room charged, as MakeSlice would leave it
+		} else {
+			value := reflect.MakeSlice(v.Type(), n, c)
+			reflect.Copy(value, v)
+			v.Set(value)
+		}
+		grow.grew(was, unsafe.Pointer(unsafe.SliceData(*elems)))
+	}
+	if f.elemDefaults == elemDefaultsByValue {
+		grow.defaulted.grew(was, unsafe.Pointer(unsafe.SliceData(*elems)), fresh)
 	}
 	return nil
 }
@@ -2182,6 +2865,18 @@ type growTracker struct {
 	// grows in each element that keys name.
 	more map[unsafe.Pointer]struct{}
 	used int
+	// highest holds the places, plus one, of the pairs that highestElement found
+	// for the first eight slices it was asked about.
+	highest [8]int32
+	// fitted has a bit set for each slice of the destination, by the index of its
+	// field modulo 64, that highestElement kept from growing to twice its size. That
+	// happens once: keys that spell the slice's name in many ways could otherwise
+	// have all elements copied to make room for one more, again and again.
+	fitted uint64
+	// looked counts the pairs that highestOfRun went through. That is each of them
+	// once at most, unless the budget refuses a slice its room, as every key of the
+	// slice then asks again.
+	looked int
 	// provided takes the fields with a default option that keys name, for the
 	// setDefaults walk. It is nil for a destination that has no walk.
 	provided *providedFields
@@ -2216,6 +2911,12 @@ func (g *growTracker) charge(n int, sz uintptr) error {
 // 0.
 func (g *growTracker) room(sz uintptr) int {
 	return (maxAllocBytes - g.used) / int(sz)
+}
+
+// takes reports whether the budget takes n more values of size sz, for an n of a few
+// thousand at most. Unlike room it does not divide.
+func (g *growTracker) takes(n int, sz uint32) bool {
+	return int64(n)*int64(sz) <= int64(maxAllocBytes-g.used)
 }
 
 // alloc points the nil pointer v at a new t, counted toward maxAllocBytes. A
@@ -2340,7 +3041,7 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 	}
 
 	if parts[0].field.mapValue != nil {
-		return d.decodeMapEntry(v, path, &parts[0], values, grow)
+		return d.decodeMapEntry(v, parts[0].field, path, parts[0].entryStart(path), values, grow)
 	}
 
 	// Dereference if needed.
@@ -2369,55 +3070,12 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 			return fmt.Errorf("%v index %d is larger than the configured maxSize %d", v.Kind(), idx, d.maxSize)
 		}
 		f := parts[0].field
-		if n := idx + 1; v.IsNil() || v.Len() < n {
-			fresh, was := v.Len(), v.UnsafePointer() // the elements from fresh on are new
-			if f.elemDefaults == elemDefaultsByValue && grow.defaulted.find(was) == nil {
-				// The slice's first growth makes its record, charged first so
-				// that a refusal leaves the slice as it was.
-				if err := grow.charge(1, defaultedBytes); err != nil {
-					return err
-				}
-			}
-			// Indices arrive in map order, so a slice is typically grown
-			// several times per call. Extending one this call allocated is
-			// free: the room past its length is ours and freshly zeroed.
-			ours := grow.owns(was)
-			if ours && n <= v.Cap() {
-				v.SetLen(n)
-			} else {
-				// Otherwise grow into a fresh array, as the caller may still alias the old one;
-				// a root field reserves room from its first growth, other slices from their second.
-				// Every array counts, the room it reserves too. An array this call
-				// allocated was charged already, so its successor counts only the room
-				// it adds, and reserves no more than the budget still takes.
-				c := d.growCap(n, ours || !nested && parts[0].soleIndex >= 0)
-				have := 0
-				if ours {
-					have = v.Cap()
-				}
-				if size := t.Elem().Size(); grow.charge(c-have, size) != nil {
-					if c = have + grow.room(size); c < n || grow.charge(c-have, size) != nil {
-						return errAllocLimit
-					}
-				}
-				if v.Len() == 0 {
-					// Nothing to carry over: v grows in place from nil, into an
-					// array of its own, where MakeSlice would allocate a slice
-					// header besides. A caller's empty slice may have room, so
-					// it is dropped first.
-					v.SetZero()
-					v.Grow(c)
-					v.SetLen(n)
-					v.SetCap(c) // the room charged, as MakeSlice would leave it
-				} else {
-					value := reflect.MakeSlice(t, n, c)
-					reflect.Copy(value, v)
-					v.Set(value)
-				}
-				grow.grew(was, v.UnsafePointer())
-			}
-			if f.elemDefaults == elemDefaultsByValue {
-				grow.defaulted.grew(was, v.UnsafePointer(), fresh)
+		if v.Len() <= idx {
+			// A field of the destination reserves room from its first growth, any
+			// other slice from its second.
+			ahead := !nested && parts[0].soleIndex >= 0 || grow.owns(v.UnsafePointer())
+			if err := d.lengthen(v, f, idx+1, d.growCap(idx+1, ahead), grow); err != nil {
+				return err
 			}
 		}
 		if f.elemDefaults != elemDefaultsNone {
@@ -2428,75 +3086,6 @@ func (d *Decoder) decode(v reflect.Value, path string, parts []pathPart, values 
 		return d.decode(v.Index(idx), path, parts[1:], values, files, grow, true)
 	}
 	return d.decodeValue(v, path, &parts[0], values, &grow.used)
-}
-
-type mapEntry struct {
-	key, val reflect.Value
-}
-
-func newMapEntryPool(t reflect.Type) *sync.Pool {
-	return &sync.Pool{New: func() any {
-		return &mapEntry{key: reflect.New(t.Key()).Elem(), val: reflect.New(t.Elem()).Elem()}
-	}}
-}
-
-// decodeMapEntry decodes values into the entry of the map field v that the rest
-// of path from part.keyStart names, allocating the map on first use. The value
-// is decoded as a field of the map's value type, so it converts, reports errors
-// and takes the last of several values the way such a field does. The key is
-// stored exactly as sent. What decoding the value allocates counts toward grow,
-// as it does for a field, but the map itself does not.
-func (d *Decoder) decodeMapEntry(v reflect.Value, path string, part *pathPart, values []string, grow *growTracker) error {
-	f := part.field
-	// A plain scalar field ignores an empty value unless ZeroEmpty is set, so
-	// such a value leaves the map as it is rather than storing a zero value.
-	if k := f.mapValue[0].field.fastKind; k != reflect.Invalid && !d.zeroEmpty &&
-		(len(values) == 0 || values[len(values)-1] == "") {
-		return nil
-	}
-	keyStart := int(part.keyStart)
-	if keyStart == 0 {
-		keyStart = strings.IndexByte(path, '.') + 1
-	}
-	e, _ := f.entries.Get().(*mapEntry)
-	val := e.val
-	var err error
-	if k := f.mapValue[0].field.fastKind; k != reflect.Invalid {
-		// decode's fast path for a plain scalar, without the call that reaches
-		// it: an empty value, kept only under ZeroEmpty, leaves e.val zero.
-		if n := len(values); n > 0 && values[n-1] != "" {
-			if _, ok := setBuiltinKind(e.val, k, values[n-1]); !ok {
-				err = ConversionError{
-					Key:   path,
-					Type:  f.mapValue[0].field.typ,
-					Index: -1,
-				}
-			}
-		}
-	} else {
-		if f.mapValue[0].field.unmarshalerInfo.IsPtr {
-			// decode hands UnmarshalText the address of the zero value it
-			// fills, and a type may keep it, as one that points into its own
-			// storage does. The map's copy then still points there, so such a
-			// value is the entry's own: the pooled one is the next entry's,
-			// and another call's.
-			val = reflect.New(val.Type()).Elem()
-		}
-		err = d.decode(val, path, f.mapValue, values, nil, grow, false)
-	}
-	if err == nil {
-		if v.IsNil() {
-			v.Set(reflect.MakeMap(v.Type()))
-		}
-		// The key may alias the caller's buffer.
-		e.key.SetString(strings.Clone(path[keyStart:]))
-		v.SetMapIndex(e.key, val)
-	}
-	// The map holds copies; zero the pair so the pool keeps none of the request's data.
-	e.val.SetZero()
-	e.key.SetZero()
-	f.entries.Put(e)
-	return err
 }
 
 // decodeValue decodes values into v, which is the field that part ends at, or
