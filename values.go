@@ -3,8 +3,6 @@ package schema
 import (
 	"errors"
 	"hash/maphash"
-	"mime/multipart"
-	"slices"
 )
 
 // errValuesLength is returned by DecodeValues for keys and values of
@@ -12,76 +10,44 @@ import (
 var errValuesLength = errors.New("schema: keys and values differ in length")
 
 const (
-	// maxInlinePairs is how many pairs DecodeValues groups in arrays on its own
-	// stack. More pairs are grouped in an array of indexPool or, past
-	// maxPooledPairs, in one allocated for the call.
+	// maxInlinePairs is how many pairs DecodeValues resolves, or groups, in
+	// arrays on its own stack. More pairs take an array of indexPool or, past
+	// maxPooledPairs, one allocated for the call.
 	maxInlinePairs = 32
 	// maxScanPairs is how many pairs are grouped by comparing each key with the
 	// keys before it. For so few, hashing the keys for a table costs more than
-	// comparing them.
+	// comparing them. So few pairs also have smaller arrays of their own.
 	maxScanPairs = 8
 )
 
-// source is what a decode reads the values of a key from. It holds the map
-// Decode was given, or the pairs DecodeValues was given, grouped by key, and
-// the files whose keys come first among the pairs. It is a struct because the
-// compiler cannot see into a method call on an interface, and a DecodeValues
-// call's index, held on its stack, would escape through one.
-type source struct {
-	m     map[string][]string
-	pairs *pairIndex
-	files map[string][]*multipart.FileHeader
-}
-
-// lookup returns the values of key as far as the required-key checks read them,
-// which is whether there are any and what the last one is. From a map it
-// returns all of them, and from pairs only the last, which saves gathering
-// them. It reports whether src has the key.
-func (src *source) lookup(key string) ([]string, bool) {
-	if src.pairs != nil {
-		if i := src.pairs.find(key); i >= src.pairs.files {
-			l := src.pairs.last[i]
-			return src.pairs.values[l : l+1 : l+1], true
-		} else if i >= 0 {
-			return valuesOfFileKey(src.files[key]), true
-		}
-		return nil, false
-	}
-	v, ok := src.m[key]
-	return v, ok
-}
-
-// pairIndex groups key/value pairs by key without building a map. It hashes the
-// keys into an open-addressing table that holds the first pair of each key, or
-// for a few pairs compares each key with the keys before it. Each pair links to
-// the next with the same key. A key's values are the values of its pairs. For a
-// single pair or a run of adjacent ones they are a subslice of values, and for
-// any other pattern they are gathered into a buffer of the caller's.
+// pairIndex links the pairs with the same key without building a map. Only the
+// pairs of a call that gives a key more than once, with others in between, need
+// that (see cache.resolve).
 //
-// The keys come from the request, so the table hashes them as a Go map would,
-// with a seed drawn per process (see pairSeed). It hashes them exactly, as they
-// are grouped. No choice of keys can then pile them onto one slot.
+// The fields that keys name tell most of them apart, see recent. The pairs before
+// with the same key as another are found through an open-addressing table, or among
+// a few pairs by comparing the keys. The keys come from the request, so the table
+// hashes them as a Go map would, with a seed drawn per process (see pairSeed). It
+// hashes them exactly, as they are grouped. No choice of keys can then pile them
+// onto one slot.
 //
-// DecodeValues sets the slices on the pairIndex where it lies, and the methods
-// store only integers, into those slices and mask. If a method stored a slice
+// decodeGrouped sets the slices on the pairIndex where it lies, and the methods
+// store no slices, only what goes into those, and mask. If one stored a slice
 // through its pointer, the compiler would count that as a store to the heap and
-// move the arrays DecodeValues keeps on its stack there too.
+// move the arrays decodeGrouped keeps on its stack there too.
 type pairIndex struct {
-	keys, values []string
-	// table holds, for each key, its first pair plus one, so that 0 marks a
-	// free slot. It is a power of two long and at most half full, and nil for
-	// maxScanPairs pairs or fewer.
+	keys []string
+	// table holds, for each key, the last of its pairs that find was asked for,
+	// plus one, so that 0 marks a free slot. It is a power of two long and at most
+	// half full, and nil for maxScanPairs pairs or fewer.
 	table []int32
 	// next holds, for each pair, the next pair with the same key plus one, or 0
 	// for its key's last pair.
 	next []int32
-	// last holds, for a key's first pair, the key's last pair, and -1 for every
-	// other pair.
-	last []int32
 	mask uint64
-	// files is how many pairs, from the first, are the keys of multipart files.
-	// Their values are those valuesOfFileKey gives; see withFileKeys.
-	files int
+	// recent holds the last pair that earlier was asked for whose key names a certain
+	// direct path, plus one. Paths that many places apart share one.
+	recent [64]int32
 }
 
 // pairSeed seeds the hash of pairIndex. Without it, an attacker could predict
@@ -91,11 +57,8 @@ type pairIndex struct {
 // case-folding one does for keys that differ only in case.
 var pairSeed = maphash.MakeSeed()
 
-// pairHash is the hash pairIndex keeps key under, and pairHashBytes is the same
-// hash of a key held in a byte slice.
+// pairHash is the hash pairIndex keeps key under.
 func pairHash(key string) uint64 { return maphash.String(pairSeed, key) }
-
-func pairHashBytes(key []byte) uint64 { return maphash.Bytes(pairSeed, key) }
 
 // indexSize returns the table length that indexes n pairs.
 func indexSize(n int) int {
@@ -106,121 +69,158 @@ func indexSize(n int) int {
 	return size
 }
 
-// index fills in the index of the pairs p.keys[i]=p.values[i], kept in p.table,
-// p.next and p.last. All three must be zeroed. p.table must be
-// indexSize(len(p.keys)) long, or nil for maxScanPairs pairs or fewer, and the
-// other two len(p.keys) long.
-func (p *pairIndex) index() {
-	if p.table == nil {
-		p.scan()
-		return
+// index links the pairs with the same key through p.next. That and p.table must be
+// zeroed. p.table must be indexSize(len(p.keys)) long, or nil for maxScanPairs pairs
+// or fewer, and p.next len(p.keys) long.
+//
+// slots has what the first resolved keys name in the struct info describes, and
+// index adds the others, see cache.find. It marks all but the first pair of a key
+// as keyAgain or keyTaken, and that, if other pairs lie between them, as one whose
+// values are to be gathered. The pairs of keys that name nothing it does not link.
+//
+// Keys that come more than once are mostly the columns of a table, row after row
+// in the same order. So each key is first compared with the one that came after the
+// earlier pair of the key before it, which saves looking it up.
+func (p *pairIndex) index(c *cache, info *structMeta, slots []int32, resolved int) {
+	if p.table != nil {
+		p.mask = uint64(len(p.table) - 1)
 	}
-	p.mask = uint64(len(p.table) - 1)
-	p.build()
-}
-
-// scan fills in the index of p's pairs by comparing each key with the first
-// pairs before it, which suits only a few pairs.
-func (p *pairIndex) scan() {
-	keys := p.keys
+	keys, next, slots := p.keys, p.next[:len(p.keys)], slots[:len(p.keys)]
+	like := 0 // the pair to compare the next key with
 	for i, key := range keys {
-		p.last[i] = int32(i) //nolint:gosec // G115 - bounded by the number of pairs
-		for first := range i {
-			if p.last[first] >= 0 && keys[first] == key {
-				p.next[p.last[first]] = int32(i + 1) //nolint:gosec // G115 - bounded by the number of pairs
-				p.last[first] = int32(i)             //nolint:gosec // G115 - bounded by the number of pairs
-				p.last[i] = -1
-				break
+		if i < resolved && slots[i] >= 0 {
+			// For the keys to come. None is earlier, as resolve stops at such a one.
+			p.earlier(i, slots[i])
+			continue
+		}
+		var before int // the last pair with the same key
+		if like < i && keys[like] == key {
+			before = like
+			like++
+			if next[before] != 0 {
+				before = p.last(c, info, before, i)
 			}
+		} else if i > 0 && keys[i-1] == key {
+			before = i - 1
+		} else {
+			if i > resolved { // resolve found what the key names that it stopped at
+				slots[i] = c.find(info, key)
+			}
+			if slots[i] == keyUnknown {
+				continue
+			}
+			found := p.earlier(i, slots[i])
+			if found == i {
+				continue
+			}
+			before, like = p.tail(found), found+1
+		}
+		slot := slots[before]
+		if slot == keyUnknown {
+			slots[i] = keyUnknown
+			continue
+		}
+		next[before] = int32(i + 1) //nolint:gosec // G115 - bounded by the number of pairs
+		switch {
+		case slot == keyTaken:
+			slots[i] = keyTaken
+		case before == i-1:
+			slots[i] = keyAgain
+		default:
+			slots[i] = keyTaken
+			for ; slot == keyAgain; slot = slots[before] {
+				before--
+			}
+			slots[before] = apartSlot(slot) // the first pair of the key
 		}
 	}
 }
 
-// build fills in the index of p's pairs through the hash table.
-func (p *pairIndex) build() {
-	keys := p.keys
-	for i, key := range keys {
-		for j := pairHash(key) & p.mask; ; j = (j + 1) & p.mask {
-			e := p.table[j]
-			if e == 0 {
-				p.table[j] = int32(i + 1) //nolint:gosec // G115 - bounded by the number of pairs
-				p.last[i] = int32(i)      //nolint:gosec // G115 - bounded by the number of pairs
-				break
-			}
-			if first := e - 1; keys[first] == key {
-				p.next[p.last[first]] = int32(i + 1) //nolint:gosec // G115 - bounded by the number of pairs
-				p.last[first] = int32(i)             //nolint:gosec // G115 - bounded by the number of pairs
-				p.last[i] = -1
-				break
-			}
+// last returns the last pair before i with the same key, which pair j has, too, and
+// others after it.
+func (p *pairIndex) last(c *cache, info *structMeta, j, i int) int {
+	// They are close if each row has a few.
+	for range 4 {
+		if j = int(p.next[j]) - 1; p.next[j] == 0 {
+			return j
 		}
 	}
+	return p.tail(p.earlier(i, c.find(info, p.keys[i])))
 }
 
-// first reports whether pair i is the first pair of its key.
-func (p *pairIndex) first(i int) bool {
-	return p.last[i] >= 0
+// tail returns the last pair linked to pair j, which is one that earlier returned.
+// That has put a later one in its place, so no link is followed twice from there.
+func (p *pairIndex) tail(j int) int {
+	for p.next[j] != 0 {
+		j = int(p.next[j]) - 1
+	}
+	return j
 }
 
-// find returns the first pair of key, or -1 when no pair has it.
-func (p *pairIndex) find(key string) int {
+// earlier returns a pair before i with the same key, or i if there is none. slot is
+// what the key names. It has to be asked for the first pair of each key.
+func (p *pairIndex) earlier(i int, slot int32) int {
+	if slot < 0 {
+		return p.find(i)
+	}
+	recent := &p.recent[int(slot)%len(p.recent)]
+	j := int(*recent) - 1
+	*recent = int32(i + 1) //nolint:gosec // G115 - bounded by the number of pairs
+	switch {
+	case j < 0:
+		return i
+	case p.keys[j] == p.keys[i]:
+		return j
+	}
+	// The keys spell a field differently, or name two that share the place. The table
+	// is to hold every key that had it.
+	p.find(j)
+	return p.find(i)
+}
+
+// find is earlier for the keys that recent does not tell apart. It finds only pairs
+// that it was asked for, but for a few pairs, of which it finds any.
+func (p *pairIndex) find(i int) int {
+	key := p.keys[i]
 	if p.table == nil {
-		for first, k := range p.keys {
-			if p.last[first] >= 0 && k == key {
-				return first
+		for j := i - 1; j >= 0; j-- {
+			if p.keys[j] == key {
+				return j
 			}
 		}
-		return -1
+		return i
 	}
-	for j := pairHash(key) & p.mask; ; j = (j + 1) & p.mask {
-		e := p.table[j]
-		if e == 0 {
-			return -1
-		}
-		if first := int(e - 1); p.keys[first] == key {
-			return first
+	for h := pairHash(key) & p.mask; ; h = (h + 1) & p.mask {
+		j := int(p.table[h]) - 1
+		if j < 0 || p.keys[j] == key {
+			p.table[h] = int32(i + 1) //nolint:gosec // G115 - bounded by the number of pairs
+			if j < 0 {
+				return i
+			}
+			return j
 		}
 	}
 }
 
-// findBytes is find for a key held in a byte slice.
-func (p *pairIndex) findBytes(key []byte) int {
-	if p.table == nil {
-		for first, k := range p.keys {
-			if p.last[first] >= 0 && k == string(key) {
-				return first
+// gather returns the values of the key whose first pair is i, if apartSlot gave that
+// its slot. They are good until the next call.
+func (p *pairs) gather(i int) []string {
+	from, next, buf := p.values, p.next, p.buf
+	for n := 0; ; {
+		if n == len(buf) {
+			size := n + 1
+			for j := next[i]; j != 0; j = next[j-1] {
+				size++
 			}
+			longer := make([]string, size)
+			copy(longer, buf)
+			// Never buf itself: the compiler would move what it lay in to the heap.
+			p.buf, buf = longer, longer
 		}
-		return -1
+		buf[n] = from[i]
+		n++
+		if i = int(next[i]) - 1; i < 0 {
+			return buf[:n:n]
+		}
 	}
-	for j := pairHashBytes(key) & p.mask; ; j = (j + 1) & p.mask {
-		e := p.table[j]
-		if e == 0 {
-			return -1
-		}
-		if first := int(e - 1); p.keys[first] == string(key) {
-			return first
-		}
-	}
-}
-
-// group returns the values of the key whose first pair is i, capped at their
-// length. They are a subslice of values when the key's pairs are adjacent, and
-// otherwise appended to scratch.
-func (p *pairIndex) group(i int, scratch []string) []string {
-	end := i
-	for n := p.next[end]; n != 0; n = p.next[end] {
-		if int(n-1) != end+1 {
-			for {
-				scratch = append(scratch, p.values[i])
-				n := p.next[i]
-				if n == 0 {
-					return slices.Clip(scratch)
-				}
-				i = int(n - 1)
-			}
-		}
-		end++
-	}
-	return p.values[i : end+1 : end+1]
 }

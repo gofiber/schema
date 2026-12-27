@@ -191,7 +191,7 @@ A key past a limit is not decoded. It is reported under its own name in the retu
 * The values behind nil pointers on a key's path.
 * Slices grown by index. Each growth counts the capacity it reserves or, for an array the call grew before, the capacity it adds.
 * Slices of a plain built-in type (a string, bool or number) decoded from values. Each value counts as an element, and so does each comma in one, except in strings. Empty items are dropped unless `ZeroEmpty` is set. If that leaves at least half of the elements and more than 4 KiB unfilled, the items kept are copied to a slice of their own and count again.
-* Any other slice decoded from values. It grows as values are accepted, and each growth counts. The value behind each pointer element counts too.
+* Any other slice decoded from values. It grows as values are accepted, and each growth counts. The value behind each pointer element counts too. Up to 512 pointers to a plain built-in type, if no value is empty or has a comma, are allocated at once, and all of them count even if a value fails to convert. Numbers and bools then share one array.
 * What a map value allocates (the value behind a pointer or a slice's array), as it would for a field.
 * Defaults in structs reached through a pointer, since keys choose how many of those there are. This covers the value behind a nil embedded pointer and the slice or pointer that a `default` sets.
 * Defaults in the slice elements the decoder makes. Each allocation counts as at least 64 bytes toward the key that names the element, and the key is refused if they do not fit. A slice that holds such elements by value also counts about 210 bytes, once, when a call grows it.

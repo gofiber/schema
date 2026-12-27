@@ -2,7 +2,10 @@ package schema
 
 import (
 	"errors"
+	"math"
+	"math/rand/v2"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -596,6 +599,125 @@ func BenchmarkMixedCaseKeyDecode(b *testing.B) {
 	for b.Loop() {
 		if err := decoder.Decode(s, data); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+// numbersOf has the type T in each place that a number can fill.
+type numbersOf[T any] struct {
+	V  T            `schema:"v"`
+	P  *T           `schema:"p"`
+	L  []T          `schema:"l"`
+	PL []*T         `schema:"pl"`
+	M  map[string]T `schema:"m"`
+}
+
+// Numbers of every kind come out as strconv parses them, up to the limits of their type and no
+// further. Lists of integers are read in one pass if they hold what most do. Whatever else is in
+// one, it comes out as if each item were parsed alone.
+func TestNumbersAsStrconvParsesThem(t *testing.T) {
+	t.Parallel()
+
+	checkNumbers[int](t)
+	checkNumbers[int8](t)
+	checkNumbers[int16](t)
+	checkNumbers[int32](t)
+	checkNumbers[int64](t)
+	checkNumbers[uint](t)
+	checkNumbers[uint8](t)
+	checkNumbers[uint16](t)
+	checkNumbers[uint32](t)
+	checkNumbers[uint64](t)
+	checkNumbers[float32](t)
+	checkNumbers[float64](t)
+}
+
+func checkNumbers[T any](t *testing.T) {
+	t.Helper()
+
+	typ := reflect.TypeFor[T]()
+	parse := func(text string) (n T, ok bool) {
+		v, err := reflect.ValueOf(&n).Elem(), error(nil)
+		switch {
+		case v.CanInt():
+			var i int64
+			i, err = strconv.ParseInt(text, 10, typ.Bits())
+			v.SetInt(i)
+		case v.CanUint():
+			var u uint64
+			u, err = strconv.ParseUint(text, 10, typ.Bits())
+			v.SetUint(u)
+		default:
+			var f float64
+			f, err = strconv.ParseFloat(text, typ.Bits())
+			v.SetFloat(f)
+		}
+		return n, err == nil
+	}
+	plain := strings.Fields("0 7 42 -7 007 100 -0")
+	odd := append(strings.Fields("+7 - --7 7- x 1: /1 1.5 000000000000000007 0000000000000000007 999999999999999999 -999999999999999999 18446744073709551616 184467440737095516160000000000000000007 3.4028235e38 3.5e38 -1e-45 1.7976931348623157e308 1.8e308 5e-324 -1e309"), "- 7", " 7")
+	for bits := 7; bits <= 64; bits++ { // the numbers around each limit
+		if limit := uint64(1)<<(bits-1) - 1 + uint64(1)<<(bits-1); bits%8 == 0 || bits%8 == 7 {
+			odd = append(odd, strconv.FormatUint(limit, 10), "-"+strconv.FormatUint(limit, 10))
+			if limit < math.MaxUint64 {
+				odd = append(odd, strconv.FormatUint(limit+1, 10), "-"+strconv.FormatUint(limit+1, 10), "-"+strconv.FormatUint(limit+2, 10))
+			}
+		}
+	}
+	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // G404 - the same numbers each time
+	item := func() string {
+		if r.IntN(10) == 0 {
+			return odd[r.IntN(len(odd))]
+		}
+		return plain[r.IntN(len(plain))]
+	}
+	for range 1000 {
+		zeroEmpty, one := r.IntN(2) == 0, item()
+		want, wantErrs := numbersOf[T]{P: new(T), L: []T{}}, MultiError{}
+		if n, ok := parse(one); ok {
+			want.V, want.P, want.PL, want.M = n, &n, []*T{&n, &n}, map[string]T{"k": n}
+		} else {
+			for key, index := range map[string]int{"v": -1, "p": -1, "m.k": -1, "pl": 0} {
+				wantErrs[key] = ConversionError{Key: key, Type: typ, Index: index}
+			}
+		}
+		lists, room := make([]string, 1+r.IntN(4)), 0
+		for i := range lists {
+			items := make([]string, 1+r.IntN(4))
+			for j := range items {
+				if room++; r.IntN(20) == 0 {
+					if zeroEmpty {
+						want.L = append(want.L, *new(T))
+					}
+					continue
+				}
+				items[j] = item()
+				n, ok := parse(items[j])
+				if want.L = append(want.L, n); !ok && wantErrs["l"] == nil {
+					wantErrs["l"] = ConversionError{Key: "l", Type: typ, Index: i}
+				}
+			}
+			lists[i] = strings.Join(items, ",")
+		}
+		var wantErr error
+		if len(wantErrs) > 0 {
+			wantErr = wantErrs
+		}
+		if wantErrs["l"] != nil {
+			want.L = nil
+		}
+		d := NewDecoder()
+		d.ZeroEmpty(zeroEmpty)
+		var got numbersOf[T]
+		err := d.Decode(&got, map[string][]string{"v": {one}, "p": {one}, "pl": {one, one}, "m.k": {one}, "l": lists})
+		if !reflect.DeepEqual(err, wantErr) || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%v from %q and %q: got %+v and error %v, want %+v and error %v", typ, one, lists, got, err, want, wantErr)
+		}
+		if len(want.L) > 0 && cap(got.L) != room {
+			t.Fatalf("%v from %q: got room for %d, want %d", typ, lists, cap(got.L), room)
+		}
+		if spare := reflect.ValueOf(got.L[len(got.L):cap(got.L)]); spare.Len() > 0 && !spare.Index(spare.Len()-1).IsZero() {
+			t.Fatalf("%v from %q: the room to spare holds %v", typ, lists, spare)
 		}
 	}
 }

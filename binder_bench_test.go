@@ -119,6 +119,66 @@ func BenchmarkBinderShapes(b *testing.B) {
 	})
 }
 
+// BenchmarkMapOfRows decodes the rows of a list from a map, which gives their keys in
+// another order each time.
+func BenchmarkMapOfRows(b *testing.B) {
+	type plain struct {
+		Name  string  `schema:"name"`
+		Qty   int     `schema:"qty"`
+		Price float64 `schema:"price"`
+	}
+	type checked struct {
+		Name  string  `schema:"name,required"`
+		Qty   int     `schema:"qty,required"`
+		Price float64 `schema:"price"`
+	}
+	for _, rows := range []int{4, 40} {
+		src := map[string][]string{}
+		for i := range rows {
+			at := "rows." + strconv.Itoa(i)
+			src[at+".name"], src[at+".qty"], src[at+".price"] = []string{"chair"}, []string{"3"}, []string{"9.95"}
+		}
+		b.Run("plain"+strconv.Itoa(rows), func(b *testing.B) { benchDecodeRows[plain](b, src) })
+		b.Run("checked"+strconv.Itoa(rows), func(b *testing.B) { benchDecodeRows[checked](b, src) })
+	}
+}
+
+// benchDecodeRows decodes src into a new struct with a list of rows.
+func benchDecodeRows[row any](b *testing.B, src map[string][]string) {
+	b.Helper()
+	type form struct {
+		Rows []row `schema:"rows"`
+	}
+	d := NewDecoder()
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := d.Decode(new(form), src); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkNewDecoder sets up a decoder and decodes one query with it, as fiber
+// does when its pool holds none. Another decoder has seen the struct before.
+func BenchmarkNewDecoder(b *testing.B) {
+	type target struct {
+		ID    string      `query:"id,required"`
+		Sort  string      `query:"sort,default:price"`
+		Page  int         `query:"page,default:1"`
+		Lines []benchLine `query:"lines"`
+	}
+	keys, values := []string{"id", "page", "lines.0.sku", "lines.0.qty"}, []string{"o1", "2", "A1", "3"}
+	if err := binderDecoder("query", false).DecodeValues(&target{}, keys, values); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := binderDecoder("query", false).DecodeValues(&target{}, keys, values); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // benchDecodeValues decodes keys and values with d into the struct fresh points
 // to, zeroed before each decode.
 func benchDecodeValues(b *testing.B, d *Decoder, keys, values []string, fresh func() any) {
@@ -134,5 +194,23 @@ func benchDecodeValues(b *testing.B, d *Decoder, keys, values []string, fresh fu
 		if err := d.DecodeValues(dst, keys, values); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkManyTypesDecode decodes into a number of types in turn.
+func BenchmarkManyTypesDecode(b *testing.B) {
+	for _, n := range []int{1, 8, 32, 128} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			d, types := NewDecoder(), slotTypes(n)
+			forms, keys, values := make([]any, n), make([][]string, n), []string{"shoes"}
+			for i, typ := range types {
+				forms[i], keys[i] = reflect.New(typ).Interface(), []string{typ.Field(0).Name}
+			}
+			for i := 0; b.Loop(); i = (i + 7) % n {
+				if err := d.DecodeValues(forms[i], keys[i], values); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
