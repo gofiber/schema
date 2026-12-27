@@ -70,7 +70,7 @@ func leastAllocated(f func()) (times, bytes uint64) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	times, bytes = math.MaxUint64, math.MaxUint64
 	var before, after runtime.MemStats
-	for range 20 {
+	for range 100 { // under the race detector a pool drops every fourth value
 		runtime.ReadMemStats(&before)
 		f()
 		runtime.ReadMemStats(&after)
