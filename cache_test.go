@@ -242,14 +242,20 @@ func TestDirectMapCoversEveryBareAlias(t *testing.T) {
 	}
 }
 
+// fromTextArray is a slice element of a sort whose list no struct keeps, so that each key
+// for one is parsed.
+type fromTextArray [1]struct{ V string }
+
+func (f *fromTextArray) UnmarshalText(text []byte) error {
+	f[0].V = "text " + string(text)
+	return nil
+}
+
 // The path cache seals and spills under concurrent writers. Every path must
 // still resolve to its own index, whichever side of the seal it landed on.
 func TestPathCacheConcurrentSpill(t *testing.T) {
-	type Item struct {
-		Value string `schema:"value"`
-	}
 	type S struct {
-		Items []Item `schema:"items"`
+		Items []fromTextArray `schema:"items"` // each named whole, by a path of its own
 	}
 	const goroutines, per = 8, maxFastPaths/2 + 64 // together well past the seal
 
@@ -262,14 +268,14 @@ func TestPathCacheConcurrentSpill(t *testing.T) {
 			defer wg.Done()
 			for i := range per {
 				idx := (g*per + i) % (maxFastPaths + 128) // overlap between goroutines
-				key := "items." + strconv.Itoa(idx) + ".value"
+				key := "items." + strconv.Itoa(idx)
 				var s S
 				if err := d.Decode(&s, map[string][]string{key: {key}}); err != nil {
 					errs <- err
 					return
 				}
-				if len(s.Items) != idx+1 || s.Items[idx].Value != key {
-					errs <- fmt.Errorf("%s decoded into %d items, [%d]=%q", key, len(s.Items), idx, s.Items[idx].Value)
+				if len(s.Items) != idx+1 || s.Items[idx][0].V != "text "+key {
+					errs <- fmt.Errorf("%s decoded into %d items, [%d]=%q", key, len(s.Items), idx, s.Items[idx][0].V)
 					return
 				}
 			}
@@ -315,7 +321,8 @@ func TestParsePathDetachesCacheKey(t *testing.T) {
 }
 
 // Map keys are chosen by the client, so a path through a map field must not be
-// cached. Otherwise every distinct key ever sent would stay in the cache.
+// cached with them. Otherwise every distinct key ever sent would stay in the
+// cache. What precedes the key is cached once for each map.
 func TestMapKeysAreNotCached(t *testing.T) {
 	t.Parallel()
 
@@ -333,7 +340,7 @@ func TestMapKeysAreNotCached(t *testing.T) {
 
 	d := NewDecoder()
 	var s S
-	// A path through a slice of structs is cached, as before.
+	// The first path through a slice of structs is cached, as before.
 	if err := d.Decode(&s, map[string][]string{"items.0.name": {"x"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -356,8 +363,10 @@ func TestMapKeysAreNotCached(t *testing.T) {
 		}
 	}
 
-	if after := len(cachedPathKeys(paths)); after != before {
-		t.Fatalf("decoding %d distinct map keys grew the path cache from %d to %d entries", n, before, after)
+	keys := cachedPathKeys(paths)
+	slices.Sort(keys)
+	if want := []string{"items.0.name", "nested.attrs."}; !slices.Equal(keys, want) {
+		t.Fatalf("after %d distinct map keys the path cache holds %q, want %q", n, keys, want)
 	}
 	if len(s.Attrs) != n || len(s.Nested.Attrs) != n || len(s.Items[0].Attrs) != n {
 		t.Fatalf("got %d, %d and %d entries, want %d each", len(s.Attrs), len(s.Nested.Attrs), len(s.Items[0].Attrs), n)
@@ -817,6 +826,12 @@ func TestPathCacheKeepsCanonicalSpellings(t *testing.T) {
 	}
 	d := NewDecoder()
 	info := d.cache.get(reflect.TypeFor[S]())
+	// Decode asks the parser only for the first key of a list, see keepList.
+	parse := func(key string) {
+		if _, err := d.cache.parseIndirect(key, info, 0); err != nil {
+			t.Fatalf("%q: %v", key, err)
+		}
+	}
 
 	for _, tc := range []struct {
 		key  string
@@ -841,6 +856,7 @@ func TestPathCacheKeepsCanonicalSpellings(t *testing.T) {
 		if n := len(s.Items); n == 0 || s.Items[n-1].Value != "x" {
 			t.Fatalf("%q decoded to %+v", tc.key, s.Items)
 		}
+		parse(tc.key)
 		if _, kept := info.paths.load(tc.key); kept != tc.kept {
 			t.Errorf("%q kept = %v, want %v", tc.key, kept, tc.kept)
 		}
@@ -853,6 +869,7 @@ func TestPathCacheKeepsCanonicalSpellings(t *testing.T) {
 		if err := d.Decode(&s, map[string][]string{tc.key: {"x"}}); err != nil {
 			t.Fatalf("%q: %v", tc.key, err)
 		}
+		parse(tc.key)
 		if _, kept := info.paths.load(tc.key); kept != tc.kept {
 			t.Errorf("%q kept = %v, want %v", tc.key, kept, tc.kept)
 		}
@@ -1039,16 +1056,13 @@ func TestPathCacheFillDoesNotCopyPerPath(t *testing.T) {
 // bytes. Not parallel, as TotalAlloc counts the allocations of every running
 // test.
 func TestDecodeNewPathsAllocateLinearly(t *testing.T) {
-	type Line struct {
-		SKU string `schema:"sku"`
-	}
 	type Order struct {
-		Lines []Line `schema:"lines"`
+		Lines []fromTextArray `schema:"lines"` // each named whole, by a path of its own
 	}
 	allocated := func(n int) uint64 {
 		src := make(map[string][]string, n)
 		for i := range n {
-			src["lines."+strconv.Itoa(i)+".sku"] = []string{"x"}
+			src["lines."+strconv.Itoa(i)] = []string{"x"}
 		}
 		d := NewDecoder()
 		info := d.cache.get(reflect.TypeFor[Order]())
@@ -1131,11 +1145,8 @@ func TestPathCachePublishesWaitingPaths(t *testing.T) {
 func TestPathCacheConcurrentFill(t *testing.T) {
 	t.Parallel()
 
-	type Item struct {
-		Value string `schema:"value"`
-	}
 	type S struct {
-		Items []Item `schema:"items"`
+		Items []fromTextArray `schema:"items"` // each named whole, by a path of its own
 	}
 	const goroutines, paths, rounds = 8, maxFastPaths / 2, 4
 
@@ -1148,13 +1159,13 @@ func TestPathCacheConcurrentFill(t *testing.T) {
 			defer wg.Done()
 			for i := range paths * rounds {
 				idx := (g*paths/goroutines + i) % paths
-				key := "items." + strconv.Itoa(idx) + ".value"
+				key := "items." + strconv.Itoa(idx)
 				var s S
 				if err := d.Decode(&s, map[string][]string{key: {key}}); err != nil {
 					errs <- err
 					return
 				}
-				if len(s.Items) != idx+1 || s.Items[idx].Value != key {
+				if len(s.Items) != idx+1 || s.Items[idx][0].V != "text "+key {
 					errs <- fmt.Errorf("%s decoded into %d items", key, len(s.Items))
 					return
 				}
@@ -1173,7 +1184,7 @@ func TestPathCacheConcurrentFill(t *testing.T) {
 	// Whatever still waits is published by the lookups that follow.
 	for range paths {
 		for idx := range paths {
-			if _, ok := c.load("items." + strconv.Itoa(idx) + ".value"); !ok {
+			if _, ok := c.load("items." + strconv.Itoa(idx)); !ok {
 				t.Fatalf("path %d is not cached", idx)
 			}
 		}
@@ -1346,6 +1357,58 @@ func BenchmarkConverterMiss(b *testing.B) {
 	for b.Loop() {
 		if c.converter(typ) != nil {
 			b.Fatal("unexpected converter")
+		}
+	}
+}
+
+// The parts and hops of a path get arrays that fit them, since the cache keeps both. It weighs
+// those, and what it takes to follow the pointers that the path leads along, unless that is the
+// field's, which all its paths share.
+func TestPathsWeighWhatTheyTake(t *testing.T) {
+	t.Parallel()
+
+	type Row struct {
+		V     int            `schema:"v"`
+		Next  *Row           `schema:"next"`
+		Rows  []Row          `schema:"rows"`
+		Attrs map[string]int `schema:"attrs"`
+	}
+	type Emb struct {
+		Slots []Row `schema:"slots"`
+	}
+	type form struct {
+		Row
+		List []Row `schema:"list"`
+	}
+	type promoted struct{ *Emb }
+	far := func(steps int) int {
+		return int(unsafe.Sizeof(farPart{})) + steps*int(unsafe.Sizeof(farStep{}))
+	}
+	for _, test := range []struct {
+		key         string
+		parts, hops int
+		far         int
+	}{
+		{"list.0.v", 2, 2, 0},
+		{"slots.0.v", 2, 2, 0}, // the way through the embedded pointer is the field's
+		{"list.0.next.v", 2, 3, far(1)},
+		{"list.12.next.next.next.v", 2, 5, far(3)},
+		{"next.rows.0.v", 2, 3, far(1)},
+		{"next.next.rows.0.next.next.v", 2, 6, far(2) + far(2)},
+		{"next.next.attrs.", 1, 4, far(2)}, // there is room for a hop to the entry
+	} {
+		d := NewDecoder()
+		info := d.cache.get(reflect.TypeFor[form]())
+		if strings.HasPrefix(test.key, "slots") {
+			info = d.cache.get(reflect.TypeFor[promoted]())
+		}
+		parts, err := d.cache.parsePathInfo(test.key+strings.Repeat("k", strings.Count(test.key, "attrs")), info)
+		if err != nil {
+			t.Fatalf("%s: %v", test.key, err)
+		}
+		want := len(test.key) + test.parts*int(unsafe.Sizeof(pathPart{})) + test.hops*int(unsafe.Sizeof(pathHop{})) + test.far
+		if got := int(info.paths.bytes.Load()); got != want || len(parts) != test.parts || cap(parts) != test.parts {
+			t.Errorf("%s weighs %d bytes with room for %d parts, want %d and %d", test.key, got, cap(parts), want, test.parts)
 		}
 	}
 }

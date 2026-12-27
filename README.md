@@ -139,7 +139,7 @@ The field name matches case-insensitively, like any other field. Everything afte
 
 Each value is decoded as a field of the map's value type would be, so a map of single values takes the last of several values. An empty value adds no entry if the value type is a plain built-in type (a string, bool or number) and `ZeroEmpty` is not set. With any other value type, such as a slice, a pointer or a type with a converter or `encoding.TextUnmarshaler`, it adds an entry, decoded as such a field would be.
 
-A nil map is allocated on first use, and entries are added to an existing one. A map type with a registered converter or an `encoding.TextUnmarshaler` implementation is decoded as a whole from the field's own key instead.
+A nil map is allocated on first use, and entries are added to an existing one. `DecodeValues` copies the keys of entries that follow one another into shared texts of up to 512 bytes, so a key that you keep longer than its map keeps up to that much memory. A map type with a registered converter or an `encoding.TextUnmarshaler` implementation is decoded as a whole from the field's own key instead.
 
 ## Decoding key/value pairs
 
@@ -191,7 +191,7 @@ A key past a limit is not decoded. It is reported under its own name in the retu
 * The values behind nil pointers on a key's path.
 * Slices grown by index. Each growth counts the capacity it reserves or, for an array the call grew before, the capacity it adds.
 * Slices of a plain built-in type (a string, bool or number) decoded from values. Each value counts as an element, and so does each comma in one, except in strings. Empty items are dropped unless `ZeroEmpty` is set. If that leaves at least half of the elements and more than 4 KiB unfilled, the items kept are copied to a slice of their own and count again.
-* Any other slice decoded from values. It grows as values are accepted, and each growth counts. The value behind each pointer element counts too. Up to 512 pointers to a plain built-in type, if no value is empty or has a comma, are allocated at once, and all of them count even if a value fails to convert. Numbers and bools then share one array.
+* Any other slice decoded from values. It grows as values are accepted, and each growth counts. The value behind each pointer element counts too. Up to 512 pointers (1,024 on 32-bit systems) to a plain built-in type, if no value is empty or has a comma, are allocated at once, and all of them count even if a value fails to convert. Numbers and bools then share one array.
 * What a map value allocates (the value behind a pointer or a slice's array), as it would for a field.
 * Defaults in structs reached through a pointer, since keys choose how many of those there are. This covers the value behind a nil embedded pointer and the slice or pointer that a `default` sets.
 * Defaults in the slice elements the decoder makes. Each allocation counts as at least 64 bytes toward the key that names the element, and the key is refused if they do not fit. A slice that holds such elements by value also counts about 210 bytes, once, when a call grows it.
@@ -208,6 +208,8 @@ The first default that the budget refuses is reported as `default-<field>`. From
 ### How slices grow
 
 A slice that a call grows by index grows geometrically where the budget allows, including one in a slice element. A field of the destination does so from its first growth. Any other slice first grows to exactly the index plus one, and geometrically from its second growth on.
+
+`DecodeValues` knows the keys to come. Where they tell the highest index of a slice, it gets just the room for that. If that is a large part of the budget, the slice still gets there in geometric steps. For a slice in a nested struct or a slice element, only the keys that follow with no other between them count. A slice that a pointer field leads to grows as it does with `Decode`.
 
 ## Setting defaults
 
