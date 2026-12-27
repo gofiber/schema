@@ -2,11 +2,14 @@ package schema
 
 import (
 	"errors"
+	"math/rand/v2"
 	"mime/multipart"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 // A required field of a struct in a slice is required of each element that a
@@ -352,8 +355,9 @@ func TestRequiredInSliceElementsCountTowardBudget(t *testing.T) {
 
 // The state of the elements is reused from call to call, and each call sees
 // only the elements its own keys name. The call before it may have named fewer,
-// more than the state holds inline, or as many with other checks provided.
-// Calls running at once do not share the state.
+// more than the state holds inline or than it keeps room for, as many with other
+// checks provided, or them in another order. Calls running at once do not share
+// the state.
 func TestRequiredInSliceElementsReused(t *testing.T) {
 	t.Parallel()
 
@@ -364,21 +368,34 @@ func TestRequiredInSliceElementsReused(t *testing.T) {
 	type order struct {
 		Lines []line `schema:"lines"`
 	}
-	many := make([]string, 0, 40)
-	var manyMissing []string
-	for i := range 20 {
-		many = append(many, "lines."+strconv.Itoa(i)+".sku=s")
-		manyMissing = append(manyMissing, "lines."+strconv.Itoa(i)+".qty")
-	}
-	calls := []struct {
+	type call struct {
 		pairs   string
 		missing []string
-	}{
+	}
+	many := func(n int, backwards bool) call {
+		var pairs, missing []string
+		for i := range n {
+			if backwards {
+				i = n - 1 - i
+			}
+			at := "lines." + strconv.Itoa(i)
+			pairs, missing = append(pairs, at+".sku=s"), append(missing, at+".qty")
+		}
+		return call{strings.Join(pairs, "&"), missing}
+	}
+	calls := []call{
 		{"lines.0.sku=a&lines.1.qty=2", []string{"lines.0.qty", "lines.1.sku"}},
 		{"lines.0.qty=1", []string{"lines.0.sku"}},
-		{strings.Join(many, "&"), manyMissing},
+		many(20, false),
 		{"lines.1.sku=a&lines.1.qty=1", nil},
+		many(3, true),
 		{"lines.2.sku=b", []string{"lines.2.qty"}},
+		many(maxPooledElements, false),
+		{"lines.1.sku=a&lines.0.qty=1", []string{"lines.1.qty", "lines.0.sku"}},
+		many(20, true),
+		{"lines.0.sku=b&lines.3.qty=1&lines.0.qty=2", []string{"lines.3.sku"}},
+		many(2*maxPooledElements, false),
+		{"lines.4.sku=a", []string{"lines.4.qty"}},
 	}
 	d := NewDecoder()
 	run := func(t *testing.T) {
@@ -423,22 +440,42 @@ func TestRequiredInSliceElementsAllocations(t *testing.T) { //nolint:paralleltes
 	type plainOrder struct {
 		Lines []plainLine `schema:"lines"`
 	}
-	keys, values := splitPairs("lines.0.sku=a&lines.0.qty=1&lines.1.sku=b&lines.1.qty=2&lines.2.sku=c&lines.2.qty=3")
+	// What a call records goes to a pool, which can lose it, and does so at random
+	// under the race detector. So the least of several calls counts.
+	least := func(decode func()) float64 {
+		n := testing.AllocsPerRun(1, decode)
+		for range 20 {
+			n = min(n, testing.AllocsPerRun(1, decode))
+		}
+		return n
+	}
+	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // G404 - test data
 	d := NewDecoder()
-	plain := testing.AllocsPerRun(100, func() {
-		var o plainOrder
-		if err := d.DecodeValues(&o, keys, values); err != nil {
-			t.Fatal(err)
+	for i := range 12 {
+		n := []int{3, 20, maxPooledElements}[i%3]
+		var keys, values []string
+		for i := range n {
+			at := "lines." + strconv.Itoa(i)
+			keys, values = append(keys, at+".sku", at+".qty"), append(values, "1", "1")
 		}
-	})
-	checked := testing.AllocsPerRun(100, func() {
-		var o order
-		if err := d.DecodeValues(&o, keys, values); err != nil {
-			t.Fatal(err)
+		if i >= 3 { // or in no order
+			r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
 		}
-	})
-	if checked > plain+1 {
-		t.Fatalf("%v allocations with required fields in the elements, %v without: want at most one more", checked, plain)
+		plain := least(func() {
+			var o plainOrder
+			if err := d.DecodeValues(&o, keys, values); err != nil {
+				t.Fatal(err)
+			}
+		})
+		checked := least(func() {
+			var o order
+			if err := d.DecodeValues(&o, keys, values); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if checked > plain {
+			t.Fatalf("%d elements: %v allocations with required fields in them, %v without: want no more", n, checked, plain)
+		}
 	}
 }
 
@@ -517,11 +554,18 @@ func TestRequiredInSliceElementsPastMaxSize(t *testing.T) {
 	}
 	d := NewDecoder()
 	d.MaxSize(5)
-	var o order
-	err := d.Decode(&o, map[string][]string{"lines.50.qty": {"1"}})
-	var errs MultiError
-	if !errors.As(err, &errs) || len(errs) != 1 || errs["lines.50.qty"] == nil {
-		t.Fatalf("got %v, want the index error of lines.50.qty alone", err)
+	for _, there := range []int{0, 60} { // so many elements the destination has already
+		for _, keys := range [][]string{{"lines.50.qty"}, {"lines.0.sku", "lines.50.qty"}, {"lines.0.sku", "lines.50.qty", "lines.50.qty", "lines.1.sku", "lines.1.qty", "lines.0.qty"}} {
+			values := slices.Repeat([]string{"1"}, len(keys))
+			for name, err := range map[string]error{
+				"Decode":       d.Decode(&order{Lines: make([]line, there)}, pairsMap(keys, values)),
+				"DecodeValues": d.DecodeValues(&order{Lines: make([]line, there)}, keys, values),
+			} {
+				if errs, _ := errors.AsType[MultiError](err); len(errs) != 1 || errs["lines.50.qty"] == nil {
+					t.Errorf("%s of %q into %d elements: got %v, want the index error of lines.50.qty alone", name, keys, there, err)
+				}
+			}
+		}
 	}
 }
 
@@ -692,6 +736,8 @@ func TestRequiredInSliceElementsIdentity(t *testing.T) {
 		{id(0, 0), true}, // a string is no slice: not shown missing
 		{id(7, 0), true}, // no such field: not shown missing
 		{"\x00\x00", true},
+		{"\x00", true},
+		{id(1, 300)[:3], false}, // cut off within the index
 	} {
 		if got := elementMade(v, tc.id); got != tc.made {
 			t.Errorf("elementMade(%q) = %v, want %v", tc.id, got, tc.made)
@@ -699,8 +745,19 @@ func TestRequiredInSliceElementsIdentity(t *testing.T) {
 	}
 	c := NewDecoder().cache
 	info := c.get(v.Type())
-	if got := elementName(c, info, id(1, 300)); got != "rows.300" {
-		t.Errorf("got %q, want rows.300", got)
+	before := ""
+	for index := range maxParserIndex + 1 {
+		one := id(1, index)
+		if one <= before {
+			t.Errorf("the identity of element %d does not come after that of the one before", index)
+		}
+		before = one
+		if got, want := elementName(c, info, one), "rows."+strconv.Itoa(index); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+	if got := elementName(c, info, id(1, 300)[:3]); got != "rows.129" { // cut off, it leads somewhere else
+		t.Errorf("got %q for an identity cut off", got)
 	}
 	if got := elementName(c, info, id(2, 0)); got != "Hidden.0" {
 		t.Errorf("got %q, want the Go name of a field the metadata leaves out", got)
@@ -766,6 +823,133 @@ func TestRequiredInSliceElementsBareKey(t *testing.T) {
 		requireMissing(t, d.DecodeValues(&f, keys, values), "outer.0.rows.1.id")
 		if len(f.Outer) != 1 || len(f.Outer[0].Rows) != 2 || f.Outer[0].Rows[1].Qty != 1 {
 			t.Fatalf("ZeroEmpty %v: got %+v, want the inner element kept", zeroEmpty, f.Outer)
+		}
+	}
+}
+
+// A converter may reconfigure the decoder that runs it. The keys after that can name elements
+// by other metadata than those before, and the elements on both sides miss what they would by
+// the one configuration or the other.
+func TestRequiredInSliceElementsReconfigured(t *testing.T) {
+	t.Parallel()
+
+	type trigger struct{ S string }
+	type row struct {
+		Forms, Alone, Have, These string `schema:"-"` //nolint:unused // so that the others are further on
+
+		On trigger `schema:"on" form:"on"`
+		B  string  `schema:"b" form:"b,required"`
+		A  string  `schema:"a,required" form:"a,required"`
+		C  string  `schema:"c,required" form:"c,required"`
+	}
+	type request struct {
+		On   trigger `schema:"on" form:"on"`
+		Rows []row   `schema:"rows" form:"rows"`
+	}
+	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // G404 - test data
+	for round := range 2000 {
+		tags := []string{"schema", "form"}
+		if r.IntN(2) == 0 {
+			slices.Reverse(tags)
+		}
+		d := NewDecoder()
+		d.RegisterConverter(trigger{}, func(s string) reflect.Value {
+			d.SetAliasTag(tags[1])
+			return reflect.ValueOf(trigger{S: s})
+		})
+		keys, rows := []string(nil), 1+r.IntN(4)
+		for i := range rows {
+			for _, field := range r.Perm(4)[:1+r.IntN(4)] {
+				keys = append(keys, "rows."+strconv.Itoa(i)+"."+[]string{"on", "a", "b", "c"}[field])
+			}
+		}
+		if r.IntN(2) == 0 {
+			r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
+		}
+		if r.IntN(2) == 0 {
+			keys = slices.Insert(keys, r.IntN(len(keys)+1), "on")
+		}
+		d.SetAliasTag(tags[0])
+		if r.IntN(2) == 0 { // the call starts with a list that it knows
+			_ = d.Decode(new(request), map[string][]string{"rows.0.a": {"1"}}) //nolint:errcheck // others are missing
+		}
+		values := slices.Repeat([]string{"1"}, len(keys))
+		var err error
+		if round%2 == 0 {
+			err = d.DecodeValues(new(request), keys, values)
+		} else {
+			err = d.Decode(new(request), pairsMap(keys, values))
+		}
+		errs, _ := errors.AsType[MultiError](err)
+		for i := range rows {
+			for _, field := range []string{"a", "b", "c"} {
+				key := "rows." + strconv.Itoa(i) + "." + field
+				if sent := slices.Contains(keys, key); sent && errs[key] != nil || !sent && errs[key] == nil && field != "b" {
+					t.Fatalf("%q, %q: got error %v, which is wrong for %s", tags, keys, err, key)
+				}
+			}
+		}
+	}
+}
+
+// A key that the budget has no room to record leaves its field alone, in the first row of a
+// list as in others. The rows are there already, so the keys take room for nothing else.
+func TestRequiredInSliceElementsPastTheBudget(t *testing.T) {
+	t.Parallel()
+
+	keys := []string{"rows.0.qty", "rows.1.qty", "rows.1.id", "rows.2.id", "rows.2.qty", "rows.0.id"}
+	recorded := map[int]bool{} // how many of the rows
+	for left := range 1000 {
+		dst, n := checkedTree{Rows: make([]checkedLeaf, 3)}, 0
+		errs, _ := errors.AsType[MultiError](decodeWithin(NewDecoder(), &dst, left, keys, slices.Repeat([]string{"1"}, len(keys)), nil))
+		for i, row := range dst.Rows {
+			at := "rows." + strconv.Itoa(i)
+			if n += row.Qty; (row.Qty == 1) != (errs[at+".qty"] == nil) || (row.ID == "1") != (errs[at+".id"] == nil) {
+				t.Fatalf("%d bytes left: row %d is %+v with the errors %v", left, i, row, errs)
+			}
+		}
+		recorded[n] = true
+	}
+	if len(recorded) != 4 {
+		t.Errorf("the budget had room for these numbers of rows: %v, want 0 to 3", recorded)
+	}
+}
+
+// With ZeroEmpty, a key without a value for a struct on the way to a list takes back what the
+// keys before it provided, but not what those after it do. The keys of a map can come in any
+// order.
+func TestRequiredListsTakenBack(t *testing.T) {
+	t.Parallel()
+
+	type box struct {
+		Lines []checkedTree `schema:"lines"`
+	}
+	type order struct {
+		Box *box `schema:"box,required"`
+	}
+	type orders struct {
+		Items []order `schema:"items"`
+	}
+	d := NewDecoder()
+	d.ZeroEmpty(true)
+	src := map[string][]string{"items.0.box.lines.0.rows.0.id": {"1"}, "items.0.box.lines.1.rows.0.id": {"1"}, "items.0.box": nil}
+	for _, keys := range [][]string{
+		{"items.0.box", "items.0.box.lines.0.rows.0.id", "items.0.box.lines.1.rows.0.id"},
+		{"items.0.box.lines.0.rows.0.id", "items.0.box", "items.0.box.lines.1.rows.0.id"},
+		{"items.0.box.lines.0.rows.0.id", "items.0.box.lines.1.rows.0.id", "items.0.box"},
+	} {
+		for range 2 { // the second time with the lists known
+			var dst orders
+			c := decodeCall{dst: &dst, base: unsafe.Pointer(&dst), info: d.cache.get(reflect.TypeFor[orders]())}
+			var grow growTracker
+			for _, key := range keys {
+				_ = d.decodeMap(&c, &grow, map[string][]string{key: src[key]}, nil) //nolint:errcheck // there is none
+			}
+			errs := c.elems.missing(d.cache, c.info, c.v(), nil, &grow)
+			if got, want := errs["items.0.box"] != nil, keys[2] == "items.0.box"; got != want {
+				t.Errorf("%q: the box is missing: %v, want %v (%v)", keys, got, want, errs)
+			}
+			c.elems.release()
 		}
 	}
 }

@@ -12,12 +12,15 @@ import (
 // of the fields.
 type placedDefaults struct {
 	fields []placedDefault
-	// pointers holds the offsets of the named struct pointers that the walk goes through
-	// where they are set.
-	pointers []uintptr
+	// pointers holds the named struct pointers that the walk goes through where they
+	// are set.
+	pointers []placedPointer
 	// ok is set if this is all of the walk. It is not if the walk has an embedded
 	// pointer to allocate, or an error to report.
 	ok bool
+	// follows is set if the walk can go on by offsets through the pointers. It cannot
+	// through an unexported one, below which nothing can be set.
+	follows bool
 }
 
 // placedDefault is a field that takes its default when it is zero.
@@ -25,7 +28,16 @@ type placedDefault struct {
 	offset uintptr
 	typ    uintptr // the field's type, as typeAddr gives it
 	names  uint64  // the bits of the direct paths to the field, see finishDirect
+	name   string
+	size   uintptr // what a pointer or slice allocates for the default
 	fieldValue
+}
+
+// placedPointer is a pointer to a struct with something to default.
+type placedPointer struct {
+	offset uintptr
+	elem   reflect.Type
+	after  int // how many of the fields the walk gets to before it
 }
 
 // fieldValue is a value that a default option gives a field.
@@ -54,6 +66,7 @@ func (p *defaultsPlan) place(c *cache, t reflect.Type, tag string) (placed place
 	if len(p.allocs) > 0 {
 		return placed
 	}
+	placed.follows = true
 	for i := range p.steps {
 		s := &p.steps[i]
 		offset, settable, ok := fieldPlace(t, s.index)
@@ -65,12 +78,13 @@ func (p *defaultsPlan) place(c *cache, t reflect.Type, tag string) (placed place
 		case def == nil:
 			// One to a struct that has nothing to default leads the walk nowhere.
 			if elem := f.typ.Elem(); c.needsDefaultsWalk(elem, tag, map[reflect.Type]bool{}) {
-				placed.pointers = append(placed.pointers, offset)
+				placed.pointers = append(placed.pointers, placedPointer{offset: offset, elem: elem, after: len(placed.fields)})
+				placed.follows = placed.follows && settable
 			}
 		case f.isRequired || def.unsupported || def.err != nil:
 			return placedDefaults{}
 		case settable && def.value.at != nil:
-			placed.fields = append(placed.fields, placedDefault{offset: offset, typ: typeAddr(f.typ), fieldValue: def.value})
+			placed.fields = append(placed.fields, placedDefault{offset: offset, typ: typeAddr(f.typ), name: f.name, size: def.size(f.typ), fieldValue: def.value})
 		}
 	}
 	placed.ok = true
@@ -109,6 +123,10 @@ func (info *structMeta) finishDirect() (enough bool) {
 		p.settable = p.part.settable()
 		info.custom = info.custom || p.part.runsCode()
 		if !p.settable || !p.defaulted {
+			continue
+		}
+		if p.part.way == wayFar {
+			p.settable = false // no bit stands for a field elsewhere
 			continue
 		}
 		if bit == 0 {
@@ -152,7 +170,7 @@ func (p *placedDefaults) set(base unsafe.Pointer, provided *providedFields, name
 		return false
 	}
 	for i := range p.pointers {
-		if *(*unsafe.Pointer)(unsafe.Add(base, p.pointers[i])) != nil {
+		if *(*unsafe.Pointer)(unsafe.Add(base, p.pointers[i].offset)) != nil {
 			return false
 		}
 	}
@@ -164,6 +182,61 @@ func (p *placedDefaults) set(base unsafe.Pointer, provided *providedFields, name
 		}
 	}
 	return true
+}
+
+// byOffset reports whether walkPlaced can walk a struct that plan is for. It does not claim
+// the structs that this holds.
+func (w *defaultsWalk) byOffset(c *cache, plan *defaultsPlan) bool {
+	return plan.placed.ok && plan.placed.follows && (plan.types == 0 || !w.claims(c, plan))
+}
+
+// walkPlaced is setDefaults for the struct at base, if byOffset allows that. A zero field
+// that named has the bit of keeps its zero, as one in provided does.
+func (d *Decoder) walkPlaced(struc *structInfo, base unsafe.Pointer, named uint64, w *defaultsWalk, provided *providedFields) (errs MultiError) {
+	placed := &struc.defaults.placed
+	done := 0
+	for i := range placed.pointers {
+		p := &placed.pointers[i]
+		to := *(*unsafe.Pointer)(unsafe.Add(base, p.offset))
+		if to == nil {
+			continue
+		}
+		errs = w.setPlaced(errs, placed.fields[done:p.after], base, named, provided)
+		done = p.after
+		if w.refused {
+			continue
+		}
+		w.tracking = true
+		if !w.enter(structAt(to, p.elem)) {
+			continue
+		}
+		w.depth++
+		if next := d.cache.get(p.elem); w.byOffset(d.cache, &next.defaults) {
+			errs = mergeErrors(errs, d.walkPlaced(next, to, 0, w, provided))
+		} else {
+			errs = mergeErrors(errs, d.setDefaults(next, reflect.NewAt(p.elem, to).Elem(), w, provided))
+		}
+		w.depth--
+	}
+	return w.setPlaced(errs, placed.fields[done:], base, named, provided)
+}
+
+// setPlaced sets the defaults of fields, some of those of the struct at base, as
+// setDefaults does. It returns errs with the error it met added.
+func (w *defaultsWalk) setPlaced(errs MultiError, fields []placedDefault, base unsafe.Pointer, named uint64, provided *providedFields) MultiError {
+	for i := range fields {
+		f := &fields[i]
+		at := unsafe.Add(base, f.offset)
+		if named&f.names != 0 || !f.zero(at) || provided.has(walkedStruct{p: at, t: f.typ}) {
+			continue
+		}
+		if f.shape != shapeScalar && w.tracker().charge(1, f.size) != nil {
+			errs = w.refuse(errs, f.name)
+			continue
+		}
+		f.set(at)
+	}
+	return errs
 }
 
 // zero reports whether the field at p is zero, as reflect.Value.IsZero does.
