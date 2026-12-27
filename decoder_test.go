@@ -8366,6 +8366,20 @@ func TestDecodeMapFieldWholeValueConverter(t *testing.T) {
 	}
 }
 
+func TestDecodeMapFieldStringConverter(t *testing.T) {
+	var s struct {
+		M map[string]string `schema:"m"`
+	}
+	d := NewDecoder()
+	d.RegisterConverter("", func(v string) reflect.Value { return reflect.ValueOf(strings.ToUpper(v)) })
+	if err := d.Decode(&s, map[string][]string{"m.a": {"x"}, "m.b": {"y"}}); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]string{"a": "X", "b": "Y"}; !reflect.DeepEqual(s.M, want) {
+		t.Errorf("got %v, want %v", s.M, want)
+	}
+}
+
 func TestDecodeValuesMapField(t *testing.T) {
 	t.Parallel()
 

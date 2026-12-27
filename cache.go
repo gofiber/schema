@@ -1644,12 +1644,11 @@ func (c *cache) createMapField(field reflect.StructField, alias, canonicalAlias 
 		isRequired:     options.Contains("required"),
 		defaultValue:   options.getDefaultOptionValue(),
 		mapValue:       []pathPart{startPlace.part(value)},
-		entryLayout:    layoutOf(t.Elem()),
 		entries:        newMapEntryPool(t),
 	}
 	if field.IsExported() && f.defaultValue == "" {
 		f.ptr = reflect.Zero(reflect.PointerTo(t)).Interface()
-		f.stringMap = value.fastKind == reflect.String
+		f.stringMap = value.fastKind == reflect.String && t.Key() == reflect.TypeFor[string]() && t.Elem() == reflect.TypeFor[string]()
 		f.entriesAlike = value.fastKind|value.pointee|value.elems != reflect.Invalid
 	}
 	f.resolveDefault()
@@ -2062,8 +2061,6 @@ type fieldInfo struct {
 	// keys go on below it to an index or a map key.
 	far     *farPart
 	entries *sync.Pool
-	// entryLayout is the layout of the values of a map field, see layoutOf.
-	entryLayout uint8
 	// stringMap is set for an exported map field without a default option whose values are
 	// plain strings.
 	stringMap bool
