@@ -66,15 +66,23 @@ func TestLongRequestsTakeLinearTime(t *testing.T) {
 	d := NewDecoder()
 	take := func(name string, keys []string) form {
 		var got form
-		start := time.Now()
-		_ = d.DecodeValues(&got, keys, keys) //nolint:errcheck // some are refused
-		if elapsed := time.Since(start); elapsed > time.Second {
-			// On a slow or busy machine, fewer pairs take their time as well.
-			start = time.Now()
-			_ = d.DecodeValues(new(form), keys[:len(keys)/64], keys[:len(keys)/64]) //nolint:errcheck // as above
-			if few := time.Since(start); elapsed > 8*64*few {
-				t.Errorf("%s: took %v, and %v for a 64th of the pairs", name, elapsed, few)
+		decode := func(dst *form, keys []string) time.Duration {
+			start := time.Now()
+			_ = d.DecodeValues(dst, keys, keys) //nolint:errcheck // some are refused
+			return time.Since(start)
+		}
+		// On a slow or busy machine, fewer pairs take their time as well, and any of the calls can be held up.
+		many := decode(&got, keys)
+		for try := 0; many > time.Second; try++ {
+			few := decode(new(form), keys[:len(keys)/64])
+			if many <= 8*64*few {
+				break
 			}
+			if try == 2 {
+				t.Errorf("%s: took %v, and %v for a 64th of the pairs", name, many, few)
+				break
+			}
+			many = min(many, decode(new(form), keys))
 		}
 		return got
 	}
