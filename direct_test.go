@@ -207,3 +207,24 @@ func TestLongRequestsTakeLinearTime(t *testing.T) {
 		}
 	}
 }
+
+// A part has no room for an offset past 4 GiB. A list that lies so far behind a pointer is
+// reached field by field.
+func TestFarListPastTheLargestOffset(t *testing.T) {
+	t.Parallel()
+	if strconv.IntSize < 64 {
+		t.Skip("no type is that large")
+	}
+	type near struct{ Rows []struct{ V int } }
+	rows := NewDecoder().cache.get(reflect.TypeFor[near]()).fields[0]
+	for size, far := range map[int]bool{8: true, 1 << (strconv.IntSize / 2): false} {
+		big := reflect.StructOf([]reflect.StructField{
+			{Name: "Pad", Type: reflect.ArrayOf(size, reflect.TypeFor[byte]())}, {Name: "Rows", Type: rows.typ},
+		})
+		form := reflect.StructOf([]reflect.StructField{{Name: "P", Type: reflect.PointerTo(big)}})
+		p := pathPart{field: rows, hops: []pathHop{{index: []int{0}}, {index: []int{1}}}}
+		if got := p.goFar(form, nil) != nil; got != far {
+			t.Errorf("%d bytes into the struct: the list is reached by its offset: %v, want %v", size, got, far)
+		}
+	}
+}

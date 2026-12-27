@@ -338,7 +338,7 @@ func (p *pathPart) goFar(t reflect.Type, steps []farStep) *farPart {
 	if list {
 		part.stride = p.field.elemStride
 	}
-	if len(own) == 0 || !part.settable() && !part.namesEntry() && part.stride == 0 {
+	if len(own) == 0 || !part.placed || !part.settable() && !part.namesEntry() && part.stride == 0 {
 		return nil
 	}
 	if slices.Equal(own, steps) {
