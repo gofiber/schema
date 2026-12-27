@@ -101,6 +101,9 @@ func (c *cache) buildDirectPaths(info *structMeta) {
 		leads |= below
 	}
 	info.leads = leads
+	if total < flat+nested {
+		hopCount, keyLen = 0, 0 // they are for all paths, and append makes room for those that fit
+	}
 
 	paths := make([]directPath, 0, total)
 	hops := make([]pathHop, 0, hopCount)
@@ -132,6 +135,9 @@ func (c *cache) buildDirectPaths(info *structMeta) {
 		at := startPlace.to(info, f).into(f)
 		for i := range child.direct[:min(len(child.direct), total-len(paths))] {
 			p := &child.direct[i]
+			if len(p.part.hops) >= maxPathDepth {
+				continue // too deep with f, which the parser reports
+			}
 			from := len(hops)
 			hops = append(append(hops, info.hopTo(f)), p.part.hops...)
 			start := len(keys)

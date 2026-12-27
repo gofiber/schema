@@ -3001,12 +3001,10 @@ func (d *Decoder) setSlice(at unsafe.Pointer, t reflect.Type, k reflect.Kind, pa
 			n, split = n+commas+commasBetween(values), true
 		}
 	}
-	before := *used
+	if err := charge(used, n, builtinKindSize[k]); err != nil {
+		return err
+	}
 	for {
-		if err := charge(used, n, builtinKindSize[k]); err != nil {
-			return err
-		}
-
 		// The budget and the field stay out of the loops, which measured slower
 		// for every parameter they carried.
 		z, bad := d.zeroEmpty, 0
@@ -3092,7 +3090,11 @@ func (d *Decoder) setSlice(at unsafe.Pointer, t reflect.Type, k reflect.Kind, pa
 		}
 		if !split {
 			if commas := commasBetween(values); commas > 0 {
-				n, split, *used = n+commas, true, before
+				// What the first try allocated stays counted, also if there is no room for the rest.
+				if err := charge(used, commas, builtinKindSize[k]); err != nil {
+					return err
+				}
+				n, split = n+commas, true
 				continue
 			}
 		}

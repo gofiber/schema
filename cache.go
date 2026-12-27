@@ -100,7 +100,7 @@ type metaStore struct {
 	mu     sync.RWMutex
 	caches map[metaConfig]*cache
 	// types is how many types the caches hold, and max the number from which on
-	// no more go in.
+	// no more go in. The last one to go in still brings the types below it.
 	types atomic.Int32
 	max   int32
 }

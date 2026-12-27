@@ -5055,6 +5055,24 @@ func TestDecodePathDepthLimit(t *testing.T) {
 	}
 }
 
+// The fields of these structs are few enough for direct paths, which have to stop where the parser does.
+func TestDecodeDirectPathDepthLimit(t *testing.T) {
+	t.Parallel()
+	typ := reflect.TypeFor[struct{ Name string }]()
+	for fields := 2; fields <= maxPathDepth+1; fields++ {
+		typ = reflect.StructOf([]reflect.StructField{{Name: "P", Type: reflect.PointerTo(typ)}})
+		key := strings.Repeat("P.", fields-1) + "Name"
+		err := NewDecoder().Decode(reflect.New(typ).Interface(), map[string][]string{key: {"x"}})
+		var want error
+		if fields > maxPathDepth {
+			want = MultiError{key: errPathTooDeep}
+		}
+		if !reflect.DeepEqual(err, want) {
+			t.Fatalf("%d fields: got %v, want %v", fields, err, want)
+		}
+	}
+}
+
 func TestDecodeNestedSliceLimit(t *testing.T) {
 	t.Parallel()
 	type node struct {
@@ -5664,6 +5682,15 @@ func TestDecodeValueSlicesShareTheBudget(t *testing.T) {
 	s = S{}
 	err = d.DecodeValues(&s, []string{"a", "b"}, []string{strings.Repeat("1,", fit-1) + "x", "1"})
 	if want := (MultiError{"a": ConversionError{Key: "a", Type: reflect.TypeFor[int](), Index: 0}, "b": errAllocLimit}); !reflect.DeepEqual(err, want) {
+		t.Fatalf("got %v, want %v", err, want)
+	}
+	// Here a finds the comma of its second value only after it has reserved the whole budget. There
+	// is no room for one more item, and what it reserved stays counted.
+	s = S{}
+	keys, values = append(slices.Repeat([]string{"a"}, fit), "b"), slices.Repeat([]string{"1"}, fit+1)
+	values[1] = "1,1"
+	err = d.DecodeValues(&s, keys, values)
+	if want := (MultiError{"a": errAllocLimit, "b": errAllocLimit}); !reflect.DeepEqual(err, want) {
 		t.Fatalf("got %v, want %v", err, want)
 	}
 }
