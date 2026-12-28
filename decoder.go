@@ -622,6 +622,14 @@ func acquireIndex() *[3 * maxPooledPairs]int32 {
 	return a
 }
 
+// maxPooledValues is the most values of a key that gather collects in an array of
+// valuesPool. For more it allocates one.
+const maxPooledValues = 64
+
+// valuesPool holds arrays for the values of keys whose pairs lie apart, in calls with more
+// than maxInlinePairs pairs. They hold nothing, as it would keep the texts of a request.
+var valuesPool = sync.Pool{New: func() any { return new([maxPooledValues]string) }}
+
 // maxInlineFilePairs is how many pairs, files' keys included, DecodeValues lays
 // out for files in arrays on its own stack. More go in slices allocated for the
 // call.
@@ -1011,13 +1019,17 @@ func (d *Decoder) setOther(path *directPath, elem unsafe.Pointer, provided *uint
 func (d *Decoder) decodeGrouped(c *decodeCall, grow *growTracker, p *pairs, files map[string][]*multipart.FileHeader) MultiError {
 	var x pairIndex // set up field by field, see decodePairs
 	x.keys = p.keys
-	if n := len(p.keys); n <= maxScanPairs {
+	grouped := *p // storing the arrays through p would move them to the heap
+	n := len(p.keys)
+	if n <= maxScanPairs {
 		var next [maxScanPairs]int32
-		x.next = next[:n]
+		var buf [maxScanPairs]string
+		x.next, grouped.buf = next[:n], buf[:n]
 	} else if n <= maxInlinePairs {
 		var table [2 * maxInlinePairs]int32
 		var next [maxInlinePairs]int32
-		x.table, x.next = table[:indexSize(n)], next[:n]
+		var buf [maxInlinePairs]string
+		x.table, x.next, grouped.buf = table[:indexSize(n)], next[:n], buf[:n]
 	} else {
 		// One array holds both, a pooled one for up to maxPooledPairs:
 		// the request chooses how many pairs there are.
@@ -1034,12 +1046,16 @@ func (d *Decoder) decodeGrouped(c *decodeCall, grow *growTracker, p *pairs, file
 		x.table, x.next = index[:size:size], index[size:]
 	}
 	x.index(d.cache, c.info.structMeta, p.slots, p.resolved)
-
-	// Set in a copy, as storing them through p would move the arrays to the heap.
-	var buf [8]string
-	grouped := *p
-	grouped.next, grouped.buf = x.next, buf[:]
-	return d.decodeInOrder(c, grow, &grouped, files, nil)
+	grouped.next = x.next
+	if n <= maxInlinePairs {
+		return d.decodeInOrder(c, grow, &grouped, files, nil)
+	}
+	buf, _ := valuesPool.Get().(*[maxPooledValues]string)
+	grouped.buf = buf[:]
+	errs := d.decodeInOrder(c, grow, &grouped, files, nil)
+	clear(buf[:min(n, len(buf))]) // no key has more values than there are pairs
+	valuesPool.Put(buf)
+	return errs
 }
 
 // decodeKey decodes the values, or the files, of one key, which resolved to
