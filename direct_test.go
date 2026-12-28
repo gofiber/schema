@@ -13,7 +13,7 @@ import (
 	utilstrings "github.com/gofiber/utils/v2/strings"
 )
 
-// foldIndex finds a key in any case, and no other.
+// foldIndex finds a key in any case, and no other. So does the shortcut that resolve takes.
 func TestFoldIndex(t *testing.T) {
 	t.Parallel()
 
@@ -50,6 +50,11 @@ func TestFoldIndex(t *testing.T) {
 				}
 				if got := x.lookup(paths, key); got != want {
 					t.Fatalf("%d keys: %q is found at %d, want %d", count, key, got, want)
+				}
+				// resolveRun finds the same, or leaves the key to lookup.
+				info, slots := structMeta{direct: paths, directIndex: x}, []int32{0}
+				if n := info.resolveRun([]string{key}, slots, new(resolution), 0); n == 1 && slots[0] != want {
+					t.Fatalf("%d keys: %q resolves to %d, want %d", count, key, slots[0], want)
 				}
 			}
 		}

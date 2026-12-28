@@ -449,37 +449,22 @@ func (c *cache) refusesPath(info *structMeta, key string, p *directPath) bool {
 // grouping them settles. It can stop at such a key, once it has stored what that
 // names. n is how many keys it got through.
 func (c *cache) resolve(info *structMeta, keys []string, slots []int32) (n int, apart bool) {
-	x, paths := &info.directIndex, info.direct
-	lens, complete := x.lens, info.leads == 0
-	parsed := 0
-	dot := 0 // where the last key that missed says is parsed has its first dot
-	var seen [maxDirectPaths / 64]uint64
-	slots = slots[:len(keys)]
-	for i := 0; i < len(slots); i++ {
+	var r resolution
+	if n = info.resolveRun(keys, slots, &r, 0); n < len(keys) {
+		return c.resolveRest(info, keys, slots, &r, n)
+	}
+	return n, r.parsed > 1 && c.parsedApart(keys, slots)
+}
+
+// resolveRest is resolve from the i-th key on, which resolveRun left. Few calls have such a
+// key, and the others do not have to keep what this needs.
+func (c *cache) resolveRest(info *structMeta, keys []string, slots []int32, r *resolution, i int) (n int, apart bool) {
+	for ; i < len(keys); i = info.resolveRun(keys, slots, r, i+1) {
 		k := keys[i]
-		found := int32(-1)
-		// Most of a request's headers name no field, for a struct that binds a
-		// few, and their length alone tells it of most of those.
-		if lens&lenBit(len(k)) != 0 {
-			found = x.lookup(paths, k)
-		}
+		found := info.directIndex.lookup(info.direct, k)
 		if found < 0 {
-			switch {
-			case complete:
-				slots[i] = keyUnknown
-			case parsed > 0 && dot < len(k) && k[dot] == '.':
-				slots[i] = keyParsed // like every key with a dot
-				parsed++
-			default:
-				// As missed tells, which would not say where the dot is.
-				slots[i] = keyUnknown
-				if k != "" && info.leads&firstBit(k) != 0 {
-					if at := strings.IndexByte(k, '.'); at >= 0 || info.caseTwins {
-						slots[i] = keyParsed
-						parsed++
-						dot = max(at, 0)
-					}
-				}
+			if slots[i] = info.missed(k); slots[i] == keyParsed {
+				r.parsed++
 			}
 			continue
 		}
@@ -488,22 +473,133 @@ func (c *cache) resolve(info *structMeta, keys []string, slots []int32) (n int, 
 			continue
 		}
 		slots[i] = found
-		// Paths 512 apart share a bit, as they do for a struct with more fields
-		// than the cap. That can only ask for a grouping that is not needed.
-		word, bit := &seen[found>>6&(maxDirectPaths/64-1)], uint64(1)<<(found&63)
-		if *word&bit != 0 {
-			if k != keys[i-1] {
-				return i, true
-			}
-			// The values of a list mostly come one after the other.
-			for slots[i] = keyAgain; i+1 < len(slots) && keys[i+1] == k; i++ {
-				slots[i+1] = keyAgain
-			}
+		if r.add(found) {
 			continue
 		}
-		*word |= bit
+		if k != keys[i-1] {
+			return i, true
+		}
+		// The values of a list mostly come one after the other.
+		for slots[i] = keyAgain; i+1 < len(keys) && keys[i+1] == k; i++ {
+			slots[i+1] = keyAgain
+		}
 	}
-	return len(keys), parsed > 1 && c.parsedApart(keys, slots)
+	return len(keys), r.parsed > 1 && c.parsedApart(keys, slots)
+}
+
+// resolution is what resolve keeps from key to key.
+type resolution struct {
+	// seen has a bit for each direct path that a key named. Paths 512 apart share one, as
+	// they do for a struct with more fields than the cap. That can only ask for a grouping
+	// that is not needed.
+	seen [maxDirectPaths / 64]uint64
+	// parsed is how many keys are keyParsed, and dot where the last one that resolveRun
+	// told of has its first dot.
+	parsed, dot int
+}
+
+// add adds a direct path to seen, and reports whether it was not there.
+func (r *resolution) add(path int32) bool {
+	word, bit := &r.seen[path>>6&(maxDirectPaths/64-1)], uint64(1)<<(path&63)
+	was := *word
+	*word = was | bit
+	return was&bit == 0
+}
+
+// maxDotScan is how far into a key resolveRun looks for a dot, a byte at a time. The names
+// of lists are shorter.
+const maxDotScan = 32
+
+// resolveRun is resolve for the keys from i on, up to the first that takes more than a look at
+// the slot that foldIndex.lookup starts from. Few do. It returns the place of that key, or how
+// many keys there are.
+//
+// It calls no other function, so that all it needs stays in registers.
+func (info *structMeta) resolveRun(keys []string, slots []int32, r *resolution, i int) int {
+	x := &info.directIndex
+	slots = slots[:len(keys)]
+	last := int32(-1) // the path of the key before, if that is written as the path's own
+	for ; i < len(keys); i++ {
+		k := keys[i]
+		n := len(k)
+		// Most of a request's headers name no field, for a struct that binds a few, and
+		// their length alone tells it of most of those.
+		if x.lens&lenBit(n) != 0 && n <= int(x.longest) {
+			var a, b uint64 // as keyWords gives them
+			if n >= 8 {
+				a, b = swar.Load8(k, 0), swar.Load8(k, n-8)
+			} else if n >= 4 {
+				a = load4(k, 0) | load4(k, n-4)<<32
+			} else if n > 0 {
+				a = uint64(k[0]) | uint64(k[n>>1])<<8 | uint64(k[n-1])<<16
+			}
+			h := foldHash(a, b, n, x.mult)
+			if n > 16 {
+				for j := 8; j < n-8; j += 8 { // as foldMiddle does
+					h = (bits.RotateLeft64(h, 29) ^ (swar.Load8(k, j) | caseBits)) * hashMult
+				}
+			}
+			s := &x.slots[h>>(x.shift&63)]
+			differ := (a ^ s.a) | (b ^ s.b)
+			if int(s.n) == n && differ&^caseBits == 0 {
+				found := s.path
+				if n > 16 {
+					key := info.direct[found].key
+					for j := 8; j < n-8; j += 8 {
+						differ |= swar.Load8(k, j) ^ swar.Load8(key, j)
+					}
+				}
+				if differ == 0 {
+					if found == last {
+						if slots[i-1] == keyAgain {
+							break // a long list, which resolveRest goes through for less
+						}
+						slots[i] = keyAgain
+						continue
+					}
+					last = found
+				} else {
+					if n > 16 || !sameLetters(a, a^s.a) || !sameLetters(b, b^s.b) {
+						break
+					}
+					last = -1
+				}
+				if info.exact && (differ != 0 || info.direct[found].refused) || !r.add(found) {
+					break
+				}
+				slots[i] = found
+				continue
+			}
+			if s.n >= 0 && !x.home {
+				break
+			}
+		}
+		slots[i], last = keyUnknown, -1
+		if n > 0 && info.leads&firstBit(k) != 0 {
+			// As missedAhead tells. Mostly, the key before had its dot at the same place.
+			dot := r.dot
+			if uint(dot) >= uint(n) || k[dot] != '.' {
+				for dot = 0; dot < n && dot < maxDotScan && k[dot] != '.'; dot++ {
+				}
+				if dot == maxDotScan || info.caseTwins {
+					break
+				}
+				if dot == n {
+					continue
+				}
+				r.dot = dot
+			}
+			slots[i] = keyParsed
+			r.parsed++
+		}
+	}
+	return i
+}
+
+// sameLetters reports whether the bits in differ, which are all in caseBits, only change the
+// case of letters in w.
+func sameLetters(w, differ uint64) bool {
+	return differ&^(swar.MatchRangeMask(w|caseBits, 'a', 'z')>>2) == 0
 }
 
 // partsOf returns the path of key, which info.missed says is keyParsed, or the error for

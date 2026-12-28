@@ -357,7 +357,7 @@ func (t *tally) complete(info *structMeta, base unsafe.Pointer) bool {
 // from there.
 func (d *Decoder) decodeDirect(info *structMeta, base unsafe.Pointer, p *pairs, errs MultiError) (_ MultiError, all bool) {
 	paths, slots, values := info.direct, p.slots, p.values
-	i := p.done
+	i, provided, named := p.done, p.provided, p.named
 	for i < len(slots) {
 		slot := slots[i]
 		if slot < 0 {
@@ -375,20 +375,24 @@ func (d *Decoder) decodeDirect(info *structMeta, base unsafe.Pointer, p *pairs, 
 			next++
 		}
 		path := &paths[slot]
-		if path.part.setScalar(base, values[next-1]) { // a scalar takes the last value
-			p.provided |= path.provides
+		val := values[next-1] // a scalar takes the last value
+		if val != "" && path.part.kind == uint8(reflect.String) {
+			*(*string)(unsafe.Add(base, path.part.offset)) = val // as setScalar does, for most fields
+			provided |= path.provides
+		} else if path.part.setScalar(base, val) {
+			provided |= path.provides
 		} else {
 			if !path.settable {
 				break
 			}
 			err := d.setDirect(&path.part, base, p.keys[i], values[i:next:next], &p.used)
 			errs = appendError(errs, p.keys[i], err)
-			path.settle(&p.provided, values[i:next], d.zeroEmpty)
+			path.settle(&provided, values[i:next], d.zeroEmpty)
 		}
-		p.named |= path.names
+		named |= path.names
 		i = next
 	}
-	p.done = i
+	p.done, p.provided, p.named = i, provided, named
 	return errs, i == len(slots)
 }
 
