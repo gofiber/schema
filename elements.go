@@ -521,6 +521,19 @@ func (e *elementChecks) ofRow(l *listPath, index int) *uint64 {
 	return e.provided(int(e.rows[index])-1, l.elem.structMeta)
 }
 
+// addRow is ofRow for an element that need not have been named before. It returns nil as well
+// if the budget has no room for that one, which the next to record it reports.
+func (e *elementChecks) addRow(l *listPath, index int, grow *growTracker) *uint64 {
+	if provided := e.ofRow(l, index); provided != nil || e == nil || e.list != l.part.field {
+		return provided
+	}
+	i, err := e.row(index, grow)
+	if err != nil {
+		return nil
+	}
+	return e.provided(i, l.elem.structMeta)
+}
+
 // find returns the place of the element whose identity is id, or -1 if no key named it.
 func (e *elementChecks) find(id []byte) int {
 	if e.mixed {
