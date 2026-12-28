@@ -7675,38 +7675,6 @@ func TestUnexportedEmbeddedPointerSkipped(t *testing.T) {
 	}
 }
 
-// A structInfo stored by a build that raced a reconfiguration carries the old
-// generation. It must never be served after the reconfiguration returned, even
-// if it lands in the cache.
-func TestDecoderStaleCacheEntryIgnored(t *testing.T) {
-	type T1 struct {
-		A string `schema:"schemaname" url:"urlname"`
-	}
-	d := NewDecoder()
-	typ := reflect.TypeFor[T1]()
-
-	var dst T1
-	if err := d.Decode(&dst, map[string][]string{"schemaname": {"x"}}); err != nil {
-		t.Fatal(err)
-	}
-	staleEntry, ok := d.cache.m.Load(typ)
-	if !ok {
-		t.Fatal("expected cached structInfo")
-	}
-
-	d.SetAliasTag("url")
-	// Simulate a delayed store from a build that raced the reconfiguration.
-	d.cache.m.Store(typ, staleEntry)
-
-	dst = T1{}
-	if err := d.Decode(&dst, map[string][]string{"urlname": {"y"}}); err != nil {
-		t.Fatalf("stale entry served: %v", err)
-	}
-	if dst.A != "y" {
-		t.Fatalf("stale entry served: %+v", dst)
-	}
-}
-
 // Registering converters concurrently with decoding must be safe and take
 // effect once registration returns.
 func TestDecoderRegisterConverterDuringDecode(t *testing.T) {

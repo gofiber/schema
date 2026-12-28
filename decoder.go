@@ -575,14 +575,14 @@ func (d *Decoder) destination(dst any) (*structInfo, *structMeta, unsafe.Pointer
 	// getRoot has left out the type.
 	word := (*[2]unsafe.Pointer)(unsafe.Pointer(&dst))
 	if d != nil && d.cache != nil {
-		if r := d.cache.roots.find(uintptr(word[0])); r != nil && word[1] != nil {
+		if r := d.cache.types.find(uintptr(word[0])); r != nil && r.meta != nil && word[1] != nil {
 			return r.info, r.meta, word[1], nil
 		}
 	}
 	return d.newDestination(dst)
 }
 
-// newDestination is destination for a type that is not in cache.roots. It
+// newDestination is destination for a type that is not in cache.types. It
 // builds the metadata if need be. A Decoder that NewDecoder did not make has no
 // cache, which becomes an error here.
 func (d *Decoder) newDestination(dst any) (info *structInfo, meta *structMeta, base unsafe.Pointer, err error) {

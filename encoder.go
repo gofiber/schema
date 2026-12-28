@@ -43,7 +43,8 @@ type Encoder struct {
 	// stale plan back after the clear.
 	encGen atomic.Uint64
 	// encSlots is a cache in front of encCache in which a type takes one of two
-	// slots, indexed like cache.slots.
+	// slots, both indexed by the address of its type's descriptor (addrSlot and
+	// addrSlot2). A hit costs a few loads and compares.
 	encSlots [typeCacheSlots]atomic.Pointer[encPlan]
 }
 
@@ -53,8 +54,8 @@ type Encoder struct {
 // even if a racing build stored a stale plan after the clear.
 type encPlan struct {
 	typ reflect.Type
-	// addr is typeAddr(typ), which a lookup compares in one word, as for
-	// cacheEntry.
+	// addr is typeAddr(typ). A lookup compares it in one word, where comparing
+	// typ, an interface, would go through the runtime.
 	addr   uintptr
 	fields []encField
 	gen    uint64
@@ -242,9 +243,9 @@ func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 }
 
 // claimPlanSlot stores p in slot, unless cur, the plan it held, is a live one
-// of another type. In that case it tries slot2 and cur2 in the same way. As
-// with claimSlot, types sharing a slot don't evict each other, and a type
-// racing itself takes one slot.
+// of another type. In that case it tries slot2 and cur2 in the same way. If
+// types took slots from each other, two sharing one would do so on every call.
+// A type racing itself takes one slot.
 func claimPlanSlot(slot *atomic.Pointer[encPlan], cur *encPlan, slot2 *atomic.Pointer[encPlan], cur2, p *encPlan) {
 	if cur == nil || cur.gen < p.gen {
 		slot.CompareAndSwap(cur, p)

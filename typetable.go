@@ -16,12 +16,13 @@ type typeTable[T any] struct {
 // to, that is not another's.
 type typeSlots[T any] struct {
 	// entries has a power of two slots. At least half are free, so a search ends.
-	entries []atomic.Pointer[typeEntry[T]]
+	entries []typeEntry[T]
 	taken   int
 }
 
+// typeEntry is a slot. Once a type has it, it does not change.
 type typeEntry[T any] struct {
-	addr  uintptr // typeAddr of the type
+	addr  atomic.Uintptr // typeAddr of the type, stored after what is known of it, or 0
 	known T
 }
 
@@ -34,47 +35,52 @@ func (t *typeTable[T]) find(addr uintptr) *T {
 	}
 	// Descriptors are aligned, so the last bits of their addresses are mostly the same.
 	for i := addr >> 4; ; i++ {
-		e := s.entries[i&uintptr(len(s.entries)-1)].Load()
-		if e == nil {
-			return nil
-		}
-		if e.addr == addr {
+		e := &s.entries[i&uintptr(len(s.entries)-1)]
+		switch e.addr.Load() {
+		case addr:
 			return &e.known
+		case 0:
+			return nil
 		}
 	}
 }
 
-// add puts in what is known of the type at addr, if the type is not in t yet. No other call
-// of add or clear may run meanwhile.
-func (t *typeTable[T]) add(addr uintptr, known T) {
-	if t.find(addr) != nil {
-		return
+// add puts in what is known of the type at addr, if the type is not in t yet. It returns
+// what t has for the type, and whether that is new. No other call of add or clear may run
+// meanwhile.
+func (t *typeTable[T]) add(addr uintptr, known T) (has *T, added bool) {
+	if has := t.find(addr); has != nil {
+		return has, false
 	}
 	s := t.slots.Load()
 	switch {
 	case s == nil:
-		s = &typeSlots[T]{entries: make([]atomic.Pointer[typeEntry[T]], minTypeSlots)}
+		s = &typeSlots[T]{entries: make([]typeEntry[T], minTypeSlots)}
 	case s.taken == len(s.entries)/2:
-		grown := &typeSlots[T]{entries: make([]atomic.Pointer[typeEntry[T]], 2*len(s.entries))}
+		grown := &typeSlots[T]{entries: make([]typeEntry[T], 2*len(s.entries))}
 		for i := range s.entries {
-			if e := s.entries[i].Load(); e != nil {
-				grown.put(e)
+			if e := &s.entries[i]; e.addr.Load() != 0 {
+				grown.put(e.addr.Load(), e.known)
 			}
 		}
 		s = grown
 	}
-	s.put(&typeEntry[T]{addr: addr, known: known})
+	has = s.put(addr, known)
 	t.slots.Store(s)
+	return has, true
 }
 
-// put gives e, whose type has none, a slot.
-func (s *typeSlots[T]) put(e *typeEntry[T]) {
-	i, last := e.addr>>4, uintptr(len(s.entries)-1)
-	for s.entries[i&last].Load() != nil {
+// put gives the type at addr, which has none, a slot.
+func (s *typeSlots[T]) put(addr uintptr, known T) *T {
+	i, last := addr>>4, uintptr(len(s.entries)-1)
+	for s.entries[i&last].addr.Load() != 0 {
 		i++
 	}
-	s.entries[i&last].Store(e)
+	e := &s.entries[i&last]
+	e.known = known
+	e.addr.Store(addr)
 	s.taken++
+	return &e.known
 }
 
 // clear empties t.

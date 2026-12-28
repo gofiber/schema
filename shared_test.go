@@ -209,14 +209,15 @@ func TestFirstCallsAtTheSameTime(t *testing.T) {
 }
 
 // After the first call with a type of destination, what is known of it is found by the address of
-// that type alone, until the decoder is reconfigured. A nil pointer is refused all the same.
+// that type alone, until the decoder is reconfigured. A nil pointer is refused all the same, and
+// so is the struct itself, whose type the decoder knows as well.
 func TestDestinationsFoundByTheirType(t *testing.T) {
 	t.Parallel()
 
 	type S struct{ A int }
 	d, typ := NewDecoder(), reflect.TypeFor[*S]()
 	for _, tag := range []string{"schema", "form"} {
-		if d.SetAliasTag(tag); d.cache.roots.find(typeAddr(typ)) != nil {
+		if d.SetAliasTag(tag); d.cache.types.find(typeAddr(typ)) != nil {
 			t.Fatal("found before the first call")
 		}
 		for range 2 {
@@ -227,14 +228,15 @@ func TestDestinationsFoundByTheirType(t *testing.T) {
 			for name, err := range map[string]error{
 				"Decode":       d.Decode((*S)(nil), map[string][]string{"A": {"1"}}),
 				"DecodeValues": d.DecodeValues((*S)(nil), []string{"A"}, []string{"1"}),
+				"by value":     d.Decode(got, map[string][]string{"A": {"1"}}),
 			} {
 				if !errors.Is(err, errNotPointerToStruct) {
-					t.Errorf("%s of a nil pointer: got error %v", name, err)
+					t.Errorf("%s of no pointer to a struct: got error %v", name, err)
 				}
 			}
 		}
 		info := d.cache.get(typ.Elem())
-		if got := d.cache.roots.find(typeAddr(typ)); got == nil || *got != (rootInfo{info: info, meta: info.structMeta}) {
+		if got := d.cache.types.find(typeAddr(typ)); got == nil || *got != (typeInfo{info: info, meta: info.structMeta}) {
 			t.Errorf("tag %q: the destination's type leads to %v", tag, got)
 		}
 	}
@@ -253,9 +255,13 @@ func TestReconfiguredWhileACallFindsOut(t *testing.T) {
 	t.Parallel()
 
 	c, typ := newCache(), reflect.TypeFor[*struct{ A int }]()
+	whileItWaits(t, &c.l, func() { c.get(typ.Elem()) }, c.reset)
+	if c.types.find(typeAddr(typ.Elem())) != nil {
+		t.Error("a later call finds the struct that the one before built")
+	}
 	c.get(typ.Elem())
 	whileItWaits(t, &c.l, func() { c.getRoot(typ) }, c.reset)
-	if c.roots.find(typeAddr(typ)) != nil {
+	if c.types.find(typeAddr(typ)) != nil {
 		t.Error("a later call finds what the one before found out")
 	}
 }
