@@ -299,9 +299,15 @@ type pairs struct {
 // decodes any, because only then is it known whether the pairs have to be
 // grouped by key.
 func (d *Decoder) decodeResolved(dst any, info *structInfo, meta *structMeta, base unsafe.Pointer, p *pairs, files map[string][]*multipart.FileHeader) error {
+	if len(p.keys) == 0 { // as of a request without a query
+		if meta.plain && p.complete(meta, base) {
+			return nil
+		}
+		return d.decodeSource(dst, info, base, nil, p, files, nil)
+	}
 	p.resolved, p.apart = d.cache.resolve(meta, p.keys, p.slots)
 	var errs MultiError
-	if meta.plain && !p.apart && p.files == 0 && (len(p.slots) == 0 || p.slots[0] > keyParsed) {
+	if meta.plain && !p.apart && p.files == 0 && p.slots[0] > keyParsed {
 		var all bool
 		if meta.custom {
 			var err error
