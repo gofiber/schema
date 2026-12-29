@@ -37,10 +37,10 @@ func (t *typeTable[T]) find(addr uintptr) *T {
 	for i := addr >> 4; ; i++ {
 		e := &s.entries[i&uintptr(len(s.entries)-1)]
 		switch e.addr.Load() {
+		case 0: // first, as addr is 0 for a nil interface, which has no slot
+			return nil
 		case addr:
 			return &e.known
-		case 0:
-			return nil
 		}
 	}
 }

@@ -7,7 +7,8 @@ import (
 )
 
 // Whatever the addresses and their number, each type is found with what was added for it
-// first, no other type is, and at least half of the slots stay free. Lookups can run meanwhile.
+// first, no other type is, nor a free slot for a nil interface, whose address is 0, and at
+// least half of the slots stay free. Lookups can run meanwhile.
 func TestTypeTable(t *testing.T) {
 	t.Parallel()
 
@@ -53,6 +54,9 @@ func TestTypeTable(t *testing.T) {
 			if got := table.find(addr); got == nil || *got != addr {
 				t.Errorf("stride %d: found %v for %#x", stride, got, addr)
 			}
+		}
+		if table.find(0) != nil {
+			t.Errorf("stride %d: found a free slot for the address 0", stride)
 		}
 		if table.clear(); table.find(addrs[0]) != nil {
 			t.Errorf("stride %d: found a type in the empty table", stride)
