@@ -251,10 +251,10 @@ func TestAllocations(t *testing.T) { //nolint:paralleltest // leastAllocated cou
 		{"ptrs", sliceBudget / 8, "1", 2 + 1, 0}, // and what so many keys name
 		{"names", 3, "1", 1 + 3, 0},
 		{"tags more ints", 2, "1", 3, 0},
-		{"tags more ints", 8, "1", 3, 0},
-		{"tags more ints", 9, "1", 3 + 1, 0}, // to collect the values
-		{"tags more ints", 80, "1", 3 + 1, 0},
-		{"tags more ints", 300, "1", 3 + 3, 0}, // and to link the pairs
+		{"tags more ints", 10, "1", 3, 0},
+		{"tags more ints", maxPooledValues, "1", 3, 0},
+		{"tags more ints", maxPooledValues + 1, "1", 3 + 1, 0}, // to collect the values
+		{"tags more ints", 300, "1", 3 + 3, 0},                 // and to link the pairs
 		{"rows.#.attrs.a rows.#.attrs.b", 3, "1", 6, 0},
 		{"attrs.a#", 3, "1", 3, 0}, // too few to look for more
 		{"attrs.a#", 4, "1", 1, 16},
@@ -280,6 +280,10 @@ func TestAllocations(t *testing.T) { //nolint:paralleltest // leastAllocated cou
 		})
 		if allocs != tt.allocs || tt.bytes > 0 && strconv.IntSize == 64 && bytes > tt.bytes {
 			t.Errorf("%d times %.60s: %d allocations of %d bytes, want %d of %d", tt.rows, tt.keys, allocs, bytes, tt.allocs, tt.bytes)
+		}
+		// No array in the pool holds a value, whose text it would keep.
+		if buf, _ := valuesPool.Get().(*[maxPooledValues]string); *buf != [maxPooledValues]string{} {
+			t.Errorf("%d times %.60s: values %q are left in the pool", tt.rows, tt.keys, *buf)
 		}
 	}
 

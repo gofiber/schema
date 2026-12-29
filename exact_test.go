@@ -582,14 +582,9 @@ func TestExactNamesRequiredWithTwoBuildsOfOneType(t *testing.T) {
 	if err := d.Decode(&form{}, map[string][]string{"Items.0.name": {"a"}, "Owner.name": {"b"}}); err != nil {
 		t.Fatalf("first Decode: %v", err)
 	}
-	// Drop Item's metadata, as if the build the cached paths hold had lost the race.
+	// Replace Item's metadata, as if the build the cached paths hold had lost the race.
 	typ := reflect.TypeFor[Item]()
-	d.cache.m.Delete(typ)
-	for i := range d.cache.slots {
-		if e := d.cache.slots[i].Load(); e != nil && e.typ == typ {
-			d.cache.slots[i].Store(nil)
-		}
-	}
+	d.cache.types.find(typeAddr(typ)).info = &structInfo{structMeta: d.cache.create(typ, "")}
 
 	keys, values := splitPairs("items.0.name=c&owner.name=d")
 	var got form

@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	utils "github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/swar"
 )
 
 const (
@@ -298,9 +299,15 @@ type pairs struct {
 // decodes any, because only then is it known whether the pairs have to be
 // grouped by key.
 func (d *Decoder) decodeResolved(dst any, info *structInfo, meta *structMeta, base unsafe.Pointer, p *pairs, files map[string][]*multipart.FileHeader) error {
+	if len(p.keys) == 0 { // as of a request without a query
+		if meta.plain && p.complete(meta, base) {
+			return nil
+		}
+		return d.decodeSource(dst, info, base, nil, p, files, nil)
+	}
 	p.resolved, p.apart = d.cache.resolve(meta, p.keys, p.slots)
 	var errs MultiError
-	if meta.plain && !p.apart && p.files == 0 && (len(p.slots) == 0 || p.slots[0] > keyParsed) {
+	if meta.plain && !p.apart && p.files == 0 && p.slots[0] > keyParsed {
 		var all bool
 		if meta.custom {
 			var err error
@@ -357,7 +364,7 @@ func (t *tally) complete(info *structMeta, base unsafe.Pointer) bool {
 // from there.
 func (d *Decoder) decodeDirect(info *structMeta, base unsafe.Pointer, p *pairs, errs MultiError) (_ MultiError, all bool) {
 	paths, slots, values := info.direct, p.slots, p.values
-	i := p.done
+	i, provided, named := p.done, p.provided, p.named
 	for i < len(slots) {
 		slot := slots[i]
 		if slot < 0 {
@@ -375,20 +382,24 @@ func (d *Decoder) decodeDirect(info *structMeta, base unsafe.Pointer, p *pairs, 
 			next++
 		}
 		path := &paths[slot]
-		if path.part.setScalar(base, values[next-1]) { // a scalar takes the last value
-			p.provided |= path.provides
+		val := values[next-1] // a scalar takes the last value
+		if val != "" && path.part.kind == uint8(reflect.String) {
+			*(*string)(unsafe.Add(base, path.part.offset)) = val // as setScalar does, for most fields
+			provided |= path.provides
+		} else if path.part.setScalar(base, val) {
+			provided |= path.provides
 		} else {
 			if !path.settable {
 				break
 			}
 			err := d.setDirect(&path.part, base, p.keys[i], values[i:next:next], &p.used)
 			errs = appendError(errs, p.keys[i], err)
-			path.settle(&p.provided, values[i:next], d.zeroEmpty)
+			path.settle(&provided, values[i:next], d.zeroEmpty)
 		}
-		p.named |= path.names
+		named |= path.names
 		i = next
 	}
-	p.done = i
+	p.done, p.provided, p.named = i, provided, named
 	return errs, i == len(slots)
 }
 
@@ -570,14 +581,14 @@ func (d *Decoder) destination(dst any) (*structInfo, *structMeta, unsafe.Pointer
 	// getRoot has left out the type.
 	word := (*[2]unsafe.Pointer)(unsafe.Pointer(&dst))
 	if d != nil && d.cache != nil {
-		if r := d.cache.roots.find(uintptr(word[0])); r != nil && word[1] != nil {
+		if r := d.cache.types.find(uintptr(word[0])); r != nil && r.meta != nil && word[1] != nil {
 			return r.info, r.meta, word[1], nil
 		}
 	}
 	return d.newDestination(dst)
 }
 
-// newDestination is destination for a type that is not in cache.roots. It
+// newDestination is destination for a type that is not in cache.types. It
 // builds the metadata if need be. A Decoder that NewDecoder did not make has no
 // cache, which becomes an error here.
 func (d *Decoder) newDestination(dst any) (info *structInfo, meta *structMeta, base unsafe.Pointer, err error) {
@@ -616,6 +627,14 @@ func acquireIndex() *[3 * maxPooledPairs]int32 {
 	a, _ := indexPool.Get().(*[3 * maxPooledPairs]int32)
 	return a
 }
+
+// maxPooledValues is the most values of a key that gather collects in an array of
+// valuesPool. For more it allocates one.
+const maxPooledValues = 64
+
+// valuesPool holds arrays for the values of keys whose pairs lie apart, in calls with more
+// than maxInlinePairs pairs. They hold nothing, as it would keep the texts of a request.
+var valuesPool = sync.Pool{New: func() any { return new([maxPooledValues]string) }}
 
 // maxInlineFilePairs is how many pairs, files' keys included, DecodeValues lays
 // out for files in arrays on its own stack. More go in slices allocated for the
@@ -745,8 +764,7 @@ func (d *Decoder) decodeMap(c *decodeCall, grow *growTracker, m map[string][]str
 			} else if e := &c.entries; e.has(key) {
 				errs = appendError(errs, key, d.setEntry(e.part, e.base, key, len(e.name), values, grow))
 				continue
-			} else if l, index, at := c.info.findList(key); l != nil {
-				path := l.elem.pathOf(key[at:])
+			} else if l, index, at, path := c.info.findList(key); l != nil {
 				if path == nil {
 					if !l.elem.leadsOn(key[at:]) && l.depth <= maxPathDepth {
 						errs = d.unresolved(key, errInvalidPath, errs)
@@ -820,8 +838,8 @@ func (d *Decoder) decodeInOrder(c *decodeCall, grow *growTracker, p *pairs, file
 			fhs = files[key]
 			values = valuesOfFileKey(fhs)
 			if slot == keyParsed {
-				if l, index, at := c.info.findList(key); l != nil {
-					_, errs = d.decodeThrough(c, grow, nil, 0, l, index, at, l.elem.pathOf(key[at:]), key, values, files, errs)
+				if l, index, at, path := c.info.findList(key); l != nil {
+					_, errs = d.decodeThrough(c, grow, nil, 0, l, index, at, path, key, values, files, errs)
 					continue
 				}
 			}
@@ -838,12 +856,18 @@ func (d *Decoder) decodeInOrder(c *decodeCall, grow *growTracker, p *pairs, file
 // errs with the errors it met added.
 func (d *Decoder) decodeNested(c *decodeCall, grow *growTracker, p *pairs, i int, errs MultiError) (int, MultiError) {
 	slots := p.slots
+	var l *listPath
+	var index, at int // at is 0 for a key that findList has yet to look at
+	var path *directPath
 	for i < len(slots) && (slots[i] == keyParsed || slots[i] == keyApart) {
 		first, key := i, p.keys[i]
-		l, index, at := c.info.findList(key)
-		var path *directPath
-		if l != nil {
-			path = l.elem.pathOf(key[at:])
+		if at == 0 {
+			l, index, at, path = c.info.findList(key)
+		}
+		if path != nil && (l.plain || l.checked) {
+			if i, index, at, path = d.setRows(c, grow, p, l, index, at, path, i); i > first {
+				continue
+			}
 		}
 		values, next := p.values[i:i+1:i+1], i+1
 		if !p.oneValue(i) {
@@ -853,17 +877,15 @@ func (d *Decoder) decodeNested(c *decodeCall, grow *growTracker, p *pairs, i int
 		if l != nil { // as in decodeMap
 			if path == nil {
 				if !l.elem.leadsOn(key[at:]) && l.depth <= maxPathDepth {
-					errs = d.unresolved(key, errInvalidPath, errs)
+					errs, at = d.unresolved(key, errInvalidPath, errs), 0
 					continue
 				}
-			} else if path.settable && l.plain && index <= d.maxSize {
-				elem := l.element(c.base, index)
-				if elem == nil {
-					elem = l.extend(c.base, index, grow)
-				}
-				if elem != nil {
-					if !path.part.setScalar(elem, lastOf(values)) {
-						errs = appendError(errs, key, d.setDirect(&path.part, elem, key, values, &grow.used))
+			} else if path.settable {
+				if elem, provided := d.rowOf(c, l, index, grow); elem != nil {
+					if at = 0; !path.part.setScalar(elem, lastOf(values)) {
+						errs = d.setOther(path, elem, provided, key, values, grow, errs)
+					} else if provided != nil {
+						*provided |= path.provides
 					}
 					continue
 				}
@@ -875,11 +897,72 @@ func (d *Decoder) decodeNested(c *decodeCall, grow *growTracker, p *pairs, i int
 		} else {
 			errs = d.decodeParsed(c, grow, p, next, key, values, nil, errs)
 		}
-		if c.entries.part != nil {
+		if at = 0; c.entries.part != nil {
 			i, errs = d.decodeEntries(c, grow, p, first, i, errs)
 		}
 	}
 	return i, errs
+}
+
+// setRows sets the fields that the pairs from the i-th on name in elements of l, a plain or
+// checked list, for as long as each is a scalar that takes the one value of its key, and the
+// element is there or has room. So it is for most keys of a table, and with no more to do
+// than that, this takes less for each than decodeNested. index, at and path are what
+// findList returns for the i-th key. setRows returns the place of the first pair that it
+// leaves, and the like for that, with 0 for at if its key goes through another list.
+func (d *Decoder) setRows(c *decodeCall, grow *growTracker, p *pairs, l *listPath, index, at int, path *directPath, i int) (int, int, int, *directPath) {
+	row := -1 // the index of the element at elem
+	var elem unsafe.Pointer
+	var provided *uint64 // as in element
+	for {
+		if path == nil {
+			if !d.ignoreUnknownKeys || l.elem.leadsOn(p.keys[i][at:]) || !p.oneValue(i) {
+				break
+			} // else it is a column that the struct leaves out
+		} else {
+			if index != row {
+				if elem, provided = d.rowOf(c, l, index, grow); elem == nil {
+					break
+				}
+				row = index
+			}
+			if !p.oneValue(i) || !path.part.setScalar(elem, p.values[i]) {
+				break
+			}
+			if provided != nil {
+				*provided |= path.provides
+			}
+		}
+		if i++; i == len(p.slots) {
+			break
+		}
+		key := p.keys[i]
+		if p.slots[i] != keyParsed && p.slots[i] != keyApart || len(key) < swar.WordLen || swar.Load8(key, 0)&l.mask != l.start {
+			return i, 0, 0, nil
+		}
+		if index, at, path = l.find(key); at == 0 {
+			break
+		}
+	}
+	return i, index, at, path
+}
+
+// rowOf returns the address of the element with the index of l, and what holds its required
+// checks, as in element, if l is plain or checked and the element is there or has room. Or
+// else it returns nil.
+func (d *Decoder) rowOf(c *decodeCall, l *listPath, index int, grow *growTracker) (elem unsafe.Pointer, provided *uint64) {
+	if !l.plain && !l.checked || index > d.maxSize {
+		return nil, nil
+	}
+	if l.checked {
+		if provided = c.elems.addRow(l, index, grow); provided == nil {
+			return nil, nil
+		}
+	}
+	if elem = l.element(c.base, index); elem == nil {
+		elem = l.extend(c.base, index, grow)
+	}
+	return elem, provided
 }
 
 // decodeElement decodes the pairs from the i-th on for as long as they name fields of
@@ -942,13 +1025,17 @@ func (d *Decoder) setOther(path *directPath, elem unsafe.Pointer, provided *uint
 func (d *Decoder) decodeGrouped(c *decodeCall, grow *growTracker, p *pairs, files map[string][]*multipart.FileHeader) MultiError {
 	var x pairIndex // set up field by field, see decodePairs
 	x.keys = p.keys
-	if n := len(p.keys); n <= maxScanPairs {
+	grouped := *p // storing the arrays through p would move them to the heap
+	n := len(p.keys)
+	if n <= maxScanPairs {
 		var next [maxScanPairs]int32
-		x.next = next[:n]
+		var buf [maxScanPairs]string
+		x.next, grouped.buf = next[:n], buf[:n]
 	} else if n <= maxInlinePairs {
 		var table [2 * maxInlinePairs]int32
 		var next [maxInlinePairs]int32
-		x.table, x.next = table[:indexSize(n)], next[:n]
+		var buf [maxInlinePairs]string
+		x.table, x.next, grouped.buf = table[:indexSize(n)], next[:n], buf[:n]
 	} else {
 		// One array holds both, a pooled one for up to maxPooledPairs:
 		// the request chooses how many pairs there are.
@@ -965,12 +1052,16 @@ func (d *Decoder) decodeGrouped(c *decodeCall, grow *growTracker, p *pairs, file
 		x.table, x.next = index[:size:size], index[size:]
 	}
 	x.index(d.cache, c.info.structMeta, p.slots, p.resolved)
-
-	// Set in a copy, as storing them through p would move the arrays to the heap.
-	var buf [8]string
-	grouped := *p
-	grouped.next, grouped.buf = x.next, buf[:]
-	return d.decodeInOrder(c, grow, &grouped, files, nil)
+	grouped.next = x.next
+	if n <= maxInlinePairs {
+		return d.decodeInOrder(c, grow, &grouped, files, nil)
+	}
+	buf, _ := valuesPool.Get().(*[maxPooledValues]string)
+	grouped.buf = buf[:]
+	errs := d.decodeInOrder(c, grow, &grouped, files, nil)
+	clear(buf[:min(n, len(buf))]) // no key has more values than there are pairs
+	valuesPool.Put(buf)
+	return errs
 }
 
 // decodeKey decodes the values, or the files, of one key, which resolved to
@@ -1107,7 +1198,7 @@ func (d *Decoder) decodeThrough(c *decodeCall, grow *growTracker, p *pairs, next
 	var last *pathPart
 	for known && path == nil {
 		rest := key[at:]
-		sub, index, start := l.elem.findList(rest)
+		sub, index, start, found := l.elem.findList(rest)
 		if sub == nil {
 			if entered == len(steps) {
 				if entries, start := d.cache.entriesOf(l.elem.structMeta, rest); entries != nil {
@@ -1139,8 +1230,7 @@ func (d *Decoder) decodeThrough(c *decodeCall, grow *growTracker, p *pairs, next
 				}
 			}
 			steps = append(steps, step{part: &sub.part, index: index, at: at + len(sub.name)})
-			l, depth, at = sub, depth+len(sub.part.hops), at+start
-			path = l.elem.pathOf(key[at:])
+			l, depth, at, path = sub, depth+len(sub.part.hops), at+start, found
 		}
 	}
 	if !known {

@@ -50,13 +50,14 @@ func wholeElement(f *fieldInfo) *structInfo {
 }
 
 // findList returns the list that key goes through, of those the struct keeps, the index in
-// it, and where in key the name of a field of the element starts. If the elements are
-// decoded as a whole, that is the end of the key. It returns no list if key goes through
-// none of them, or if the parser has to judge the rest.
-func (info *structInfo) findList(key string) (l *listPath, index, field int) {
+// it, and where in key the name of a field of the element starts, with the direct path that
+// this has in the element, or nil if it has none. If the elements are decoded as a whole,
+// that is the end of the key. It returns no list if key goes through none of them, or if the
+// parser has to judge the rest.
+func (info *structInfo) findList(key string) (l *listPath, index, field int, path *directPath) {
 	lists := info.keptLists()
 	if len(lists) == 0 {
-		return nil, 0, 0
+		return nil, 0, 0, nil
 	}
 	var start uint64
 	if len(key) >= swar.WordLen {
@@ -66,47 +67,77 @@ func (info *structInfo) findList(key string) (l *listPath, index, field int) {
 			start = start<<8 | uint64(key[i])
 		}
 	}
-next:
 	for i := range lists {
-		l = &lists[i]
-		at := len(l.name)
-		if start&l.mask != l.start || len(key) <= at {
-			continue
-		}
-		for from := swar.WordLen; from < at; from += swar.WordLen {
-			if from := min(from, at-swar.WordLen); swar.Load8(key, from) != swar.Load8(l.name, from) {
-				continue next
+		if l = &lists[i]; start&l.mask == l.start {
+			if index, field, path = l.find(key); field > 0 {
+				return l, index, field, path
 			}
 		}
-		index = int(key[at] - '0')
-		if index > 9 {
-			return nil, 0, 0
-		}
-		for at++; at < len(key); at++ {
-			if key[at] == '.' {
-				if at+1 < len(key) || !l.whole { // else the dot stays, as a key with one names nothing
-					at++
-				}
-				return l, index, at
-			}
-			digit := int(key[at] - '0')
-			if digit > 9 || index == 0 {
-				return nil, 0, 0
-			}
-			if index = 10*index + digit; index > maxParserIndex {
-				return nil, 0, 0
-			}
-		}
-		if l.whole {
-			return l, index, at
-		}
-		return nil, 0, 0
 	}
-	return nil, 0, 0
+	return nil, 0, 0, nil
 }
 
-// extend returns the address of the element with the index of the list l, which is plain,
-// in the struct at base, if element does not find it but this call gave the list the room
+// find is findList for one list, if key starts as start and mask tell. It returns 0 for field
+// if key goes through another.
+func (l *listPath) find(key string) (index, field int, path *directPath) {
+	at := len(l.name)
+	if len(key) <= at {
+		return 0, 0, nil
+	}
+	for from := swar.WordLen; from < at; from += swar.WordLen {
+		if from := min(from, at-swar.WordLen); swar.Load8(key, from) != swar.Load8(l.name, from) {
+			return 0, 0, nil
+		}
+	}
+	if index = int(key[at] - '0'); index > 9 {
+		return 0, 0, nil
+	}
+	for at++; ; at++ {
+		if at == len(key) {
+			if l.whole {
+				break
+			}
+			return 0, 0, nil
+		}
+		if key[at] == '.' {
+			if at+1 < len(key) || !l.whole { // else the dot stays, as a key with one names nothing
+				at++
+			}
+			break
+		}
+		digit := int(key[at] - '0')
+		if digit > 9 || index == 0 {
+			return 0, 0, nil
+		}
+		if index = 10*index + digit; index > maxParserIndex {
+			return 0, 0, nil
+		}
+	}
+	// The slot that foldIndex.lookup starts from settles most names, without a call of it.
+	info, name := l.elem.structMeta, key[at:]
+	x, n := &info.directIndex, len(name)
+	if x.lens&lenBit(n) == 0 {
+		return index, at, nil
+	}
+	if n <= 16 {
+		var a, b uint64 // as keyWords gives them
+		if n >= 8 {
+			a, b = swar.Load8(name, 0), swar.Load8(name, n-8)
+		} else if n >= 4 {
+			a = load4(name, 0) | load4(name, n-4)<<32
+		} else if n > 0 {
+			a = uint64(name[0]) | uint64(name[n>>1])<<8 | uint64(name[n-1])<<16
+		}
+		s := &x.slots[foldHash(a, b, n, x.mult)>>(x.shift&63)]
+		if s.a == a && s.b == b && int(s.n) == n {
+			return index, at, &info.direct[s.path]
+		}
+	}
+	return index, at, info.pathOf(name)
+}
+
+// extend returns the address of the element with the index of the list l, which is plain or
+// checked, in the struct at base, if element does not find it but this call gave the list the room
 // for it. It returns nil if there is more to do.
 func (l *listPath) extend(base unsafe.Pointer, index int, grow *growTracker) unsafe.Pointer {
 	elems := (*[]byte)(unsafe.Add(base, l.part.offset)) // as in enter

@@ -57,34 +57,21 @@ func newCache() *cache {
 
 // cache caches meta-data about a struct.
 type cache struct {
-	l sync.RWMutex // serializes configuration writes (tag, regconv)
-	m sync.Map     // map[reflect.Type]cacheEntry
+	l sync.RWMutex // serializes configuration writes (tag, regconv), and those to types
 	// regconv holds the registered converters as an immutable map published
 	// atomically. registerConverter replaces the whole map (copy-on-write under
 	// l), so readers never touch a map that is being written.
 	regconv atomic.Pointer[converterRegistry]
 	tag     string
 	exact   bool // ExactNames, written under l like tag
-	// stored is set before an entry goes in m. Clearing m allocates, which a new
-	// decoder that is being configured has no need for.
-	stored atomic.Bool
-	// gen is incremented (under l) before a configuration change clears m.
-	// Cached entries are tagged with the generation they were built under and
-	// ignored on a mismatch. Any call that starts after a reconfiguration
-	// returns therefore sees the new configuration, even if a racing build
-	// stored a stale entry after the clear.
+	// gen is incremented (under l) as a configuration change clears types. What a call
+	// has built it adds, also under l, only if gen is still what it was before. So types
+	// holds nothing but what was built under the current configuration, and any call that
+	// starts after a reconfiguration returns sees the new one.
 	gen atomic.Uint64
-	// slots is a cache in front of m in which a type takes one of two slots,
-	// both indexed by the address of its type's descriptor (addrSlot and
-	// addrSlot2). A hit costs a few loads and compares. Hashing m's interface
-	// keys was the largest part of what Decode paid to find a type's metadata.
-	// Entries are m's own, generation included, so a stale entry only falls
-	// through to m, and so does a type whose two slots other types hold.
-	slots [typeCacheSlots]atomic.Pointer[cacheEntry]
-	// roots finds what is known of the structs decoded into by the type that
-	// points to them, which is all that Decode is given. It is written under l,
-	// and holds only what was built under the current configuration.
-	roots typeTable[rootInfo]
+	// types finds what is known of a struct by its type, or by that of pointers to it,
+	// which is all that Decode is given.
+	types typeTable[typeInfo]
 	// store is where a decoder's cache looks for metadata before it builds any.
 	// It is nil for a cache that a store holds, whose configuration never
 	// changes. That one counts its types in kept.
@@ -137,7 +124,7 @@ func (m *metaStore) meta(c *cache, t reflect.Type) *structMeta {
 		if shared == nil {
 			return nil
 		}
-		if _, ok := shared.m.Load(t); !ok {
+		if shared.types.find(typeAddr(t)) == nil {
 			return nil
 		}
 	}
@@ -167,11 +154,11 @@ func (m *metaStore) add(config metaConfig, reg *converterRegistry) *cache {
 	return c
 }
 
-// typeCacheSlots is the size of cache.slots, a power of two so that a mask
+// typeCacheSlots is the size of Encoder.encSlots, a power of two so that a mask
 // finds a slot without a division.
 const typeCacheSlots = 32
 
-// typeSlot returns the first cache.slots index t may take. The converter
+// typeSlot returns the first Encoder.encSlots index t may take. The converter
 // registry's filter uses it too.
 func typeSlot(t reflect.Type) uintptr {
 	return addrSlot(typeAddr(t))
@@ -217,22 +204,12 @@ func typeBit(addr uintptr) uint64 {
 	return 1 << (addr >> 4 & 63)
 }
 
-// cacheEntry tags a structInfo with its type and the configuration generation
-// it was built under. Entries are stored by pointer in c.m, as the encoder does
-// with encPlan, and in c.slots.
-type cacheEntry struct {
+// typeInfo is what cache.types knows of a type.
+type typeInfo struct {
 	info *structInfo
-	typ  reflect.Type
-	// addr is typeAddr(typ). A lookup compares it in one word, where comparing
-	// typ, an interface, would go through the runtime.
-	addr uintptr
-	gen  uint64
-}
-
-// rootInfo is what cache.roots knows of a type that points to a struct.
-type rootInfo struct {
-	info *structInfo
-	meta *structMeta // info's, which is thus found with one load less
+	// meta is info's, which Decode thus finds with one load less, for a type of pointers
+	// to the struct, and nil for that of the struct itself.
+	meta *structMeta
 }
 
 type converterRegistry struct {
@@ -913,114 +890,48 @@ func nextPathSegment(path string, start int) (int, string, error) {
 }
 
 // getRoot returns the structInfo of the struct type that t points to, creating
-// it if necessary, and puts it in c.roots. It leaves out a type of which an
+// it if necessary, and puts it in c.types for t. It leaves out a type of which an
 // interface holds pointers in another way than others (see heldAsItself).
 func (c *cache) getRoot(t reflect.Type) *structInfo {
 	gen := c.gen.Load()
 	info := c.get(t.Elem())
 	if heldAsItself(t) {
-		c.l.Lock()
-		if c.gen.Load() == gen {
-			c.roots.add(typeAddr(t), rootInfo{info: info, meta: info.structMeta})
-		}
-		c.l.Unlock()
+		c.keep(gen, t, typeInfo{info: info, meta: info.structMeta})
 	}
 	return info
 }
 
 // get returns a cached structInfo, creating it if necessary.
 func (c *cache) get(t reflect.Type) *structInfo {
+	if known := c.types.find(typeAddr(t)); known != nil {
+		return known.info
+	}
 	gen := c.gen.Load()
-	addr := typeAddr(t)
-	slot := &c.slots[addrSlot(addr)]
-	// Ignore entries built under an older configuration: a build racing a
-	// reconfiguration may store one after the clear. Hit-validation
-	// guarantees that any call starting after the reconfiguration returned
-	// observes the new configuration (a call already in flight during the
-	// reconfiguration may still briefly use old metadata, which is inherent
-	// to concurrent reconfiguration).
-	cur := slot.Load()
-	if cur != nil && cur.addr == addr && cur.gen == gen {
-		return cur.info
-	}
-	slot2 := &c.slots[addrSlot2(addr)]
-	cur2 := slot2.Load()
-	if cur2 != nil && cur2.addr == addr && cur2.gen == gen {
-		return cur2.info
-	}
-	if v, ok := c.m.Load(t); ok {
-		if e := v.(*cacheEntry); e.gen == gen {
-			claimSlot(slot, cur, slot2, cur2, e)
-			return e.info
-		}
-	}
-	info := c.build(t)
-	if c.gen.Load() == gen {
-		e := c.publish(&cacheEntry{info: info, typ: t, addr: addr, gen: gen})
-		claimSlot(slot, cur, slot2, cur2, e)
-		info = e.info // the build that won, if another call stored its own first
-	}
-	// If the configuration changed while building, serve the result once
-	// without caching it (or with a stale tag that hit-validation ignores);
-	// the next call rebuilds fresh.
-	return info
+	return c.keep(gen, t, typeInfo{info: c.build(t)})
 }
 
-// publish stores e in c.m and returns it. If a call that built the same type at
-// the same time stored its entry first, publish returns that one and drops e,
-// so that every call of a generation gets the same structInfo for a type, and
-// cached paths hold the fieldInfos that later parses find. An entry of an older
-// generation, which a build racing a reconfiguration stored after the clear, is
-// replaced.
-func (c *cache) publish(e *cacheEntry) *cacheEntry {
-	c.stored.Store(true)
-	for {
-		v, loaded := c.m.LoadOrStore(e.typ, e)
-		if !loaded {
-			if c.kept != nil {
-				c.kept.Add(1)
-			}
-			return e
-		}
-		if won := v.(*cacheEntry); won.gen >= e.gen {
-			return won
-		}
-		if c.m.CompareAndSwap(e.typ, v, e) {
-			return e
-		}
+// keep adds what is known of t to c.types, unless the configuration has changed since gen.
+// Then it serves only the call that found it out. If another call did so first, keep returns
+// what that has built, so that every call of a generation gets the same structInfo for a type,
+// and cached paths hold the fieldInfos that later parses find.
+func (c *cache) keep(gen uint64, t reflect.Type, known typeInfo) *structInfo {
+	c.l.Lock()
+	defer c.l.Unlock()
+	if c.gen.Load() != gen {
+		return known.info
 	}
-}
-
-// claimSlot stores e in slot, which held cur when get read it, unless cur is
-// the live entry of another type. In that case it stores e in slot2, its type's
-// second slot, which held cur2, unless that is another type's too. If types
-// took slots from each other, two sharing one would do so on every call, and
-// each store would invalidate the slots' cache line on every core reading it.
-//
-// A store that loses a race leaves what the other call stored, so a type racing
-// itself takes only one slot. A type that finds both slots taken finds its
-// metadata in c.m, as every type did before the slots.
-func claimSlot(slot *atomic.Pointer[cacheEntry], cur *cacheEntry, slot2 *atomic.Pointer[cacheEntry], cur2, e *cacheEntry) {
-	if cur == nil || cur.gen < e.gen {
-		slot.CompareAndSwap(cur, e)
-	} else if cur2 == nil || cur2.gen < e.gen {
-		slot2.CompareAndSwap(cur2, e)
+	has, added := c.types.add(typeAddr(t), known)
+	if added && c.kept != nil {
+		c.kept.Add(1)
 	}
+	return has.info
 }
 
 // reset clears cached metadata. It must be called with c.l held. Parsed path
 // caches live on the structInfos, so dropping them drops those too.
 func (c *cache) reset() {
 	c.gen.Add(1)
-	if c.stored.Load() {
-		c.m.Clear()
-	}
-	// The generation already turns the slots' entries away; dropping them
-	// lets their metadata go.
-	for i := range c.slots {
-		c.slots[i].Store(nil)
-	}
-	c.roots.clear()
+	c.types.clear()
 }
 
 // config returns the configured tag name and ExactNames under the

@@ -895,6 +895,8 @@ func TestOddFormsDecodeAsKeyByKey(t *testing.T) {
 		// The first row is in another list of the same field.
 		{checkedTree{}, "left.rows.1.id=1&rows.1.id=1&left.rows.1.qty=1&rows.1.qty=1"},
 		{checkedTree{}, "trees.0.rows.1.id=1&rows.1.id=1&trees.0.rows.1.qty=1&rows.1.qty=1"},
+		// A column that the rows have no field for has several values, or comes again.
+		{listForm{}, "items.0.name=1&items.0.nosuch=2&items.0.nosuch=3&items.0.qty=4&items.1.nosuch=5&items.1.name=6&items.1.nosuch=7"},
 		// A name of which only a letter in the middle differs, and an index that is too large.
 		{listForm{}, "items.0.of_17_characters_=1&items.0.of_17_chXracters_=2&item.of_17_chXracters_=3&item.name=4"},
 		{twinsForm{}, "info.lines.1001.extra=1&INFO.lines.1001.extra=2&rows.0.info.lines.1001.extra=3&rows.0.INFO.lines.1001.nosuch=4&INFO.note=5"},
