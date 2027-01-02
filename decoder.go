@@ -154,6 +154,32 @@ func (d *Decoder) RegisterConverterE(value any, converterFunc ConverterE) {
 	d.cache.registerConverterE(value, converterFunc)
 }
 
+// KeyType returns the type of the value that key names in t, a struct type or a pointer to
+// one, by the rules that Decode finds the field by, those of ExactNames included. For a key
+// of a map field's entry that is the map's value type, and for one that ends in a slice index
+// the element type. It returns nil if key names nothing Decode could fill, or t is no struct.
+//
+// Like Decode, it remembers the path of a key with several parts, so a caller that limits
+// the keys it decodes has to limit those it asks for too.
+func (d *Decoder) KeyType(t reflect.Type, key string) reflect.Type {
+	if d.cache == nil || t == nil || indirectType(t).Kind() != reflect.Struct {
+		return nil
+	}
+	info := d.cache.getRoot(reflect.PointerTo(indirectType(t)))
+	parts, err := d.cache.parsePathInfo(key, info)
+	if err != nil || info.exact && d.cache.spelledOther(key, parts, info.structMeta) {
+		return nil
+	}
+	last := &parts[len(parts)-1]
+	switch {
+	case last.field.mapValue != nil:
+		return last.field.mapValue[0].field.typ
+	case last.elem:
+		return indirectType(last.field.typ).Elem()
+	}
+	return last.field.typ
+}
+
 // Decode decodes a map[string][]string to a struct.
 //
 // The first parameter must be a pointer to a struct.

@@ -176,6 +176,18 @@ A field of the struct itself shadows promoted fields in any case. With a field `
 
 A key in another spelling, such as `Token` for a field tagged `token`, is an unknown key. It is reported unless `IgnoreUnknownKeys` is set, and it fills no required field.
 
+## The type of a key
+
+`KeyType` returns the type of the field that a key names, found by the same rules as in a decode, or nil if it names none. A caller can use it to treat a value by where it goes, such as to split `1,2` only for a slice:
+
+```go
+if t := decoder.KeyType(reflect.TypeFor[Filter](), "ids"); t != nil && t.Kind() == reflect.Slice {
+    values = strings.Split(value, ",")
+}
+```
+
+For an entry of a map field, such as `attributes.colour`, it is the type of the map's values.
+
 ## Limits
 
 Keys usually come from a client, so the decoder limits what they can make it allocate:
