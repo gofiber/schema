@@ -265,3 +265,32 @@ func TestReconfiguredWhileACallFindsOut(t *testing.T) {
 		t.Error("a later call finds what the one before found out")
 	}
 }
+
+// With ExactNames, the spelling of a key is looked at after the key is parsed. If the decoder was
+// reconfigured in between, the names in it can lead to fields of other types than before, or to none.
+func TestReconfiguredBeforeTheSpellingIsLookedAt(t *testing.T) {
+	t.Parallel()
+
+	type inner struct {
+		Name  string    `schema:"name" other:"sub"`
+		Lines []TailEmb `schema:"lines" other:"name"`
+		Sub   TailEmb   `schema:"sub" other:"lines"`
+	}
+	type form struct {
+		In inner `schema:"in" other:"in"`
+	}
+	for _, key := range []string{"in.name", "in.lines.0.extra", "in.sub.extra"} {
+		c := newCache()
+		c.exact = true
+		info := c.get(reflect.TypeFor[form]())
+		parts, err := c.parsePathInfo(key, info)
+		if err != nil || c.spelledOther(key, parts, info.structMeta) {
+			t.Fatalf("%s names no field: %v", key, err)
+		}
+		c.tag = "other"
+		c.reset()
+		if !c.spelledOther(key, parts, info.structMeta) {
+			t.Errorf("%s still names a field as it is spelled", key)
+		}
+	}
+}

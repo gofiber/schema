@@ -604,7 +604,9 @@ func (c *cache) spelledOther(key string, parts []pathPart, info *structMeta) boo
 
 // spelledExactly reports whether p, a path parsePathInfo resolves, names each
 // field as ExactNames wants. That is by its tag as written, never by the name
-// of an embedded struct, and with each index in plain digits.
+// of an embedded struct, and with each index in plain digits. If the decoder was
+// reconfigured since p was parsed, the names in p can lead elsewhere now. Then
+// spelledExactly reports false for a path that no longer leads to a field.
 func (c *cache) spelledExactly(p string, info *structMeta) bool {
 	for keyStart := 0; ; {
 		keyEnd, segment, _ := nextPathSegment(p, keyStart) //nolint:errcheck // p parsed already
@@ -617,14 +619,18 @@ func (c *cache) spelledExactly(p string, info *structMeta) bool {
 		}
 		t := indirectType(f.typ)
 		if f.takesIndex() {
-			keyEnd, segment, _ = nextPathSegment(p, keyEnd+1) //nolint:errcheck // p parsed already
-			if c := segment[0]; c == '+' || c == '-' || (c == '0' && len(segment) > 1) {
+			var err error
+			keyEnd, segment, err = nextPathSegment(p, keyEnd+1)
+			if err != nil || segment[0] == '+' || segment[0] == '-' || segment[0] == '0' && len(segment) > 1 {
 				return false
 			}
 			t = indirectType(t.Elem())
 		}
 		if keyEnd == len(p) {
 			return true
+		}
+		if t.Kind() != reflect.Struct {
+			return false
 		}
 		keyStart, info = keyEnd+1, c.get(t).structMeta
 	}

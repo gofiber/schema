@@ -165,7 +165,7 @@ func (d *Decoder) RegisterConverterE(value any, converterFunc ConverterE) {
 // Like Decode, it remembers the path of a key with several parts, so a caller that limits
 // the keys it decodes has to limit those it asks for too.
 func (d *Decoder) KeyType(t reflect.Type, key string) reflect.Type {
-	if d.cache == nil || t == nil || indirectType(t).Kind() != reflect.Struct {
+	if d == nil || d.cache == nil || t == nil || indirectType(t).Kind() != reflect.Struct {
 		return nil
 	}
 	t = indirectType(t)
