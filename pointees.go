@@ -22,6 +22,18 @@ type pointee struct {
 	id       string // as that of an element, but it ends with the pointer's field
 	checks   []requiredGroup
 	provided []uint64 // bit i&63 of word i>>6 is for checks[i]
+	emptied  []uint64 // the same for those that a key without a value zeroed, with ZeroEmpty
+}
+
+// settle records what a key with values settles of the check at g. A map has no order, so if one key provides a field
+// that another one zeroes, the field itself tells which of them came last.
+func (p *pointee) settle(g int, hit requiredHit, values []string, zeroEmpty bool) {
+	bit := uint64(1) << (g & 63)
+	hit.settle(&p.provided[g>>6], bit, values, false)
+	if kept := bit; zeroEmpty {
+		hit.settle(&kept, bit, values, true)
+		p.emptied[g>>6] |= bit &^ kept
+	}
 }
 
 // pointsTo returns the struct that f, a named pointer, points to, or nil for any other field,
@@ -102,8 +114,8 @@ func (c *cache) requiresPointee(f *fieldInfo, to reflect.Type, seen map[reflect.
 
 // missingInPointees returns err, which the decode of the keys into dst came to, with an error
 // added for each required field that no key provides in a struct behind a named pointer that
-// a key names a field of. keys are in the order they were decoded in.
-func (d *Decoder) missingInPointees(info *structInfo, dst any, keys []string, values map[string][]string, err error) (joined error) {
+// a key names a field of.
+func (d *Decoder) missingInPointees(info *structInfo, dst any, values map[string][]string, err error) (joined error) {
 	var errs MultiError
 	if err != nil && !errors.As(err, &errs) {
 		return err
@@ -114,7 +126,7 @@ func (d *Decoder) missingInPointees(info *structInfo, dst any, keys []string, va
 	var order []*pointee
 	byID := map[string]*pointee{}
 	checks := map[reflect.Type][]requiredGroup{}
-	for _, key := range keys {
+	for key, sent := range values {
 		parts, err := d.cache.partsOf(key, info, 0)
 		if err != nil {
 			continue // the decode reported it
@@ -124,26 +136,33 @@ func (d *Decoder) missingInPointees(info *structInfo, dst any, keys []string, va
 		for i := range parts {
 			hops := parts[i].hops
 			for n := range hops {
-				field := t.FieldByIndex(hops[n].index)
+				var field *fieldInfo
+				for _, x := range hops[n].index {
+					field = ownField(d.cache.get(t), x)
+					t = indirectType(field.typ)
+				}
 				id = appendFieldID(id, hops[n].index)
-				t = indirectType(field.Type)
-				if n == len(hops)-1 || field.Anonymous || field.Type.Kind() != reflect.Pointer {
+				if n == len(hops)-1 || field.pointsTo() == nil {
+					continue
+				}
+				if _, ok := checks[t]; !ok {
+					checks[t] = d.cache.get(t).pointeeChecks()
+				}
+				if len(checks[t]) == 0 {
 					continue
 				}
 				p := byID[string(id)]
 				if p == nil {
-					if _, ok := checks[t]; !ok {
-						checks[t] = d.cache.get(t).pointeeChecks()
-					}
-					p = &pointee{id: string(id), checks: checks[t], provided: make([]uint64, (len(checks[t])+63)>>6)}
-					if err := grow.charge(1, pointeeBytes+2*uintptr(len(id))+8*uintptr(len(p.provided))); err != nil {
+					words := (len(checks[t]) + 63) >> 6
+					p = &pointee{id: string(id), checks: checks[t], provided: make([]uint64, words), emptied: make([]uint64, words)}
+					if err := grow.charge(1, pointeeBytes+2*uintptr(len(id))+16*uintptr(words)); err != nil {
 						return appendError(errs, key, err)
 					}
 					byID[p.id], order = p, append(order, p)
 				}
 				for g := range p.checks {
 					if leads, _, whole := hopsLeadTo(hops[n+1:], p.checks[g].index); leads {
-						p.checks[g].settledBy(whole && i == len(parts)-1).settle(&p.provided[g>>6], 1<<(g&63), values[key], d.zeroEmpty)
+						p.settle(g, p.checks[g].settledBy(whole && i == len(parts)-1), sent, d.zeroEmpty)
 					}
 				}
 			}
@@ -163,7 +182,8 @@ func (d *Decoder) missingInPointees(info *structInfo, dst any, keys []string, va
 		}
 		for g := range p.checks {
 			check := &p.checks[g]
-			if p.provided[g>>6]&(1<<(g&63)) != 0 && fieldReachable(v, check.index, check.field.whole) {
+			if p.provided[g>>6]&(1<<(g&63)) != 0 && fieldReachable(v, check.index, check.field.whole) &&
+				(p.emptied[g>>6]&(1<<(g&63)) == 0 || !v.FieldByIndex(check.index).IsZero()) {
 				continue
 			}
 			key := elementName(d.cache, info, p.id) + "." + check.key
@@ -179,15 +199,11 @@ func (d *Decoder) missingInPointees(info *structInfo, dst any, keys []string, va
 	return nil
 }
 
-// groupValues returns the distinct keys in their order, and the values of each.
-func groupValues(keys, values []string) ([]string, map[string][]string) {
+// groupValues returns the values of each key.
+func groupValues(keys, values []string) map[string][]string {
 	grouped := make(map[string][]string, len(keys))
-	distinct := make([]string, 0, len(keys))
 	for i, key := range keys {
-		if _, ok := grouped[key]; !ok {
-			distinct = append(distinct, key)
-		}
 		grouped[key] = append(grouped[key], values[i])
 	}
-	return distinct, grouped
+	return grouped
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"maps"
 	"mime/multipart"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -137,28 +138,116 @@ func TestRequiredPointerLeadingBack(t *testing.T) {
 	}
 }
 
-// The structs that a few long keys name must not cost more than what they lead to may.
+func TestRequiredPointersInACircle(t *testing.T) {
+	t.Parallel()
+	type last struct {
+		Name string `schema:"name"`
+	}
+	type second struct {
+		Last *last   `schema:"last,required"`
+		Same *second `schema:"same,required"`
+	}
+	type first struct {
+		Second *second `schema:"second,required"`
+	}
+	type form struct {
+		First *first `schema:"first"`
+	}
+	d := NewDecoder()
+	if err := d.DecodeValues(&form{}, []string{"first.second.last.name"}, []string{"a"}); err != nil {
+		t.Errorf("a struct that requires one that requires itself: %v", err)
+	}
+	if err := d.DecodeValues(&form{}, []string{"first.second.same.last.name"}, []string{"a"}); err == nil || err.Error() != "first.second.last is empty" {
+		t.Errorf("the required struct left out: %v", err)
+	}
+}
+
+// Ancestor embeds itself, so that the decoder takes the embedded pointer as a named one.
+type Ancestor struct {
+	*Ancestor `schema:"parent"`
+	Name      string `schema:"name,required"`
+	Note      string `schema:"note"`
+}
+
+func TestRequiredBehindEmbeddedPointerToItself(t *testing.T) {
+	t.Parallel()
+	if err := NewDecoder().DecodeValues(&Ancestor{}, []string{"name", "parent.note"}, []string{"a", "x"}); err == nil || err.Error() != "parent.name is empty" {
+		t.Errorf("the name of the parent left out: %v", err)
+	}
+}
+
+func TestRequiredBehindNamedPointerWithZeroEmpty(t *testing.T) {
+	t.Parallel()
+	type person struct {
+		Name string `schema:"name,required"`
+	}
+	type form struct {
+		Owner *person `schema:"owner"`
+	}
+	d := NewDecoder()
+	d.ZeroEmpty(true)
+	for range 50 { // the map yields the keys in any order
+		var f form
+		err := d.Decode(&f, map[string][]string{"owner.name": {"Alice"}, "owner.NAME": {""}})
+		if (err == nil) != (f.Owner.Name != "") {
+			t.Fatalf("name %q with error %v", f.Owner.Name, err)
+		}
+	}
+}
+
+// A key that Decode does not get to the struct by asks for nothing in it, and an error that ends
+// the decode is returned as it is.
+func TestRequiredBehindNamedPointerNotReached(t *testing.T) {
+	t.Parallel()
+	type custom [1]int
+	type person struct {
+		Name string `schema:"name,required"`
+		Note custom `schema:"note"`
+	}
+	type form struct {
+		Owner  *person `schema:"owner"`
+		hidden *person
+	}
+	d := NewDecoder()
+	d.RegisterConverter(custom{}, func(string) reflect.Value { panic(errors.ErrUnsupported) })
+	f := form{}
+	if err := d.DecodeValues(&f, []string{"hidden.name"}, []string{""}); err != nil || f.hidden != nil {
+		t.Errorf("a field that cannot be set: %v", err)
+	}
+	if err := d.DecodeValues(&f, []string{"owner.note"}, []string{"x"}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("a converter that panics: %v", err)
+	}
+}
+
+// The structs that many keys name must not cost more than what they lead to may.
 //
 // Not parallel, as TotalAlloc counts the allocations of every running test.
 func TestRequiredBehindNamedPointerIsBounded(t *testing.T) {
 	type node struct {
-		Name string `schema:"n"`
-		Need string `schema:"r,required"`
-		Next *node  `schema:"x"`
+		Name  string `schema:"n"`
+		Need  string `schema:"r,required"`
+		Left  *node  `schema:"l"`
+		Right *node  `schema:"x"`
 	}
-	d := NewDecoder()
-	keys, values := make([]string, 200), make([]string, 200)
-	for i := range keys {
-		keys[i], values[i] = strings.Repeat("x.", 100+i)+"n", "v"
-	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	err := d.DecodeValues(&node{}, keys, values)
-	runtime.ReadMemStats(&after)
-	if err == nil {
-		t.Error("no error for the fields left out")
-	}
-	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 3*maxAllocBytes {
-		t.Errorf("allocated %d bytes, want at most %d", allocated, 3*maxAllocBytes)
+	for _, count := range []int{300, 2000} {
+		keys, values := make([]string, count), make([]string, count)
+		for i := range keys {
+			for bit := range 11 {
+				keys[i] += []string{"l.", "x."}[i>>bit&1]
+			}
+			keys[i], values[i] = keys[i]+strings.Repeat("l.", 50)+"n", "v"
+		}
+		d := NewDecoder()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		err := d.DecodeValues(&node{}, keys, values)
+		runtime.ReadMemStats(&after)
+		var empty EmptyFieldError
+		if multi := (MultiError{}); !errors.As(err, &multi) || !errors.As(multi["l.r"], &empty) && count == 300 {
+			t.Errorf("%d keys: no error for a field left out", count)
+		}
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 6*maxAllocBytes {
+			t.Errorf("%d keys allocated %d bytes, want at most %d", count, allocated, 6*maxAllocBytes)
+		}
 	}
 }

@@ -188,7 +188,7 @@ func (d *Decoder) Decode(dst any, src map[string][]string, files ...map[string][
 	}
 	err = d.decodeMapInto(dst, info, meta, base, src, multipartFiles)
 	if meta.checksPointees() {
-		return d.missingInPointees(info, dst, slices.Collect(maps.Keys(src)), src, err)
+		return d.missingInPointees(info, dst, src, err)
 	}
 	return err
 }
@@ -257,11 +257,11 @@ func (d *Decoder) decodePairs(dst any, keys, values []string, files map[string][
 	}
 	err = d.decodePairsInto(dst, info, meta, base, keys, values, files)
 	if meta.checksPointees() {
-		distinct, grouped := groupValues(keys, values)
+		grouped := groupValues(keys, values)
 		for key, fhs := range files {
 			grouped[key] = valuesOfFileKey(fhs)
 		}
-		return d.missingInPointees(info, dst, distinct, grouped, err)
+		return d.missingInPointees(info, dst, grouped, err)
 	}
 	return err
 }
