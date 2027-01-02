@@ -79,8 +79,6 @@ In a slice of structs, a `required` field applies to every element that a key na
 
 A required slice can lead back to its element's own struct, such as `Kids []Tree` in `Tree`. Requiring it of every element would never end, so it is required only of the destination.
 
-A struct behind a pointer works the same way: its `required` fields apply once a key names a field in it. Given `Owner *Person`, sending only `owner.phone=555` fails because `owner.name` is missing, while `Owner` stays nil, and nothing is required of it, if no key names it. As in the destination, only keys count: what the struct held before the call does not. A required pointer that leads back to its own struct, such as `Next *Node` in `Node`, is not required of a struct behind a pointer.
-
 The supported field types in the struct are:
 
 * bool
@@ -137,7 +135,7 @@ type Filter struct {
 }
 ```
 
-The field name matches case-insensitively, like any other field. Everything after it is the map key, kept exactly as sent, so `attributes.a.b` gives the key `a.b`. A key type of your own with a registered converter or an `encoding.TextUnmarshaler` implementation decodes that text instead, and a key it refuses is a `ConversionError` and adds no entry.
+The field name matches case-insensitively, like any other field. Everything after it is the map key, kept exactly as sent, so `attributes.a.b` gives the key `a.b`. A key type of your own with a registered converter or an `encoding.TextUnmarshaler` implementation decodes that text instead, and a key it refuses is a `ConversionError` and adds no entry. If two keys decode to the same one, the last decoded wins, which with `Decode` depends on the order that the map yields them in.
 
 Each value is decoded as a field of the map's value type would be, so a map of single values takes the last of several values. An empty value adds no entry if the value type is a plain built-in type (a string, bool or number) and `ZeroEmpty` is not set. With any other value type, such as a slice, a pointer or a type with a converter or `encoding.TextUnmarshaler`, it adds an entry, decoded as such a field would be.
 
@@ -197,7 +195,7 @@ A key past a limit is not decoded. It is reported under its own name in the retu
 * What a map value allocates (the value behind a pointer or a slice's array), as it would for a field.
 * Defaults in structs reached through a pointer, since keys choose how many of those there are. This covers the value behind a nil embedded pointer and the slice or pointer that a `default` sets.
 * Defaults in the slice elements the decoder makes. Each allocation counts as at least 64 bytes toward the key that names the element, and the key is refused if they do not fit. A slice that holds such elements by value also counts about 210 bytes, once, when a call grows it.
-* Required fields in slice elements, and, in a budget of the same size, those in structs behind pointers. An element or struct that has them counts about 120 bytes more once a key names it, and each required key reported missing in one counts about 130 bytes beyond its length. Past the budget, the rest of those go unreported, but a call that misses one still returns an error.
+* Required fields in slice elements. An element whose struct has them counts about 120 bytes more once a key names it, and each required key reported missing in one counts about 130 bytes beyond its length. Past the budget, the rest of those go unreported, but a call that misses one still returns an error.
 
 File fields are not counted, nor is a map's own storage, which holds its keys and the values themselves. The defaults of the destination's own fields are never counted either.
 

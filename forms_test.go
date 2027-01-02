@@ -504,30 +504,8 @@ func decodeByPaths(d *Decoder, dst any, left int, keys, values []string, files m
 			err = errInvalidPath
 		}
 		var id []byte // of the element that a part starts in
-		t := v.Type()
 		for n := 0; err == nil && n < len(parts); n++ {
 			at, part := state[string(id)], &parts[n]
-			pointee := id
-			for h, hop := range part.hops {
-				field := t.FieldByIndex(hop.index)
-				pointee, t = appendFieldID(slices.Clone(pointee), hop.index), indirectType(field.Type)
-				if h == len(part.hops)-1 || field.Anonymous || field.Type.Kind() != reflect.Pointer || left < maxAllocBytes {
-					continue // decodeWithin leaves them out
-				}
-				if state[string(pointee)] == nil {
-					groups := d.cache.get(t).pointeeChecks()
-					state[string(pointee)] = &checks{groups, make([]uint64, len(groups))}
-				}
-				at := state[string(pointee)]
-				for g := range at.groups {
-					if leads, _, whole := hopsLeadTo(part.hops[h+1:], at.groups[g].index); leads {
-						at.groups[g].settledBy(whole && n == len(parts)-1).settle(&at.there[g], 1, src[key], d.zeroEmpty)
-					}
-				}
-			}
-			if n < len(parts)-1 {
-				t = indirectType(t.Elem())
-			}
 			for g := range at.groups {
 				if leads, named, whole := hopsLeadTo(part.hops, at.groups[g].index); leads && (named || n > 0) {
 					at.groups[g].settledBy(whole && n == len(parts)-1).settle(&at.there[g], 1, src[key], d.zeroEmpty)

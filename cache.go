@@ -1685,8 +1685,6 @@ type structMeta struct {
 	// elementsChecked caches checksElements: 0 until asked, then 1 for no
 	// and 2 for yes.
 	elementsChecked atomic.Int32
-	// pointeesChecked caches checksPointees in the same way.
-	pointeesChecked atomic.Int32
 	// needsDefaultsWalk reports whether the setDefaults walk can have any
 	// effect on this struct tree. It is set when a default tag option, or an
 	// anonymous embedded pointer field for the walk to allocate, exists
