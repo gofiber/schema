@@ -186,11 +186,12 @@ func (d *Decoder) Decode(dst any, src map[string][]string, files ...map[string][
 	if info == nil {
 		return err
 	}
-	err = d.decodeMapInto(dst, info, meta, base, src, multipartFiles)
 	if meta.checksPointees() {
-		return d.missingInPointees(info, dst, src, err)
+		order := make([]string, 0, len(src))
+		err = d.decodeSource(dst, info, base, src, &order, nil, multipartFiles, nil)
+		return d.missingInPointees(info, dst, order, src, err)
 	}
-	return err
+	return d.decodeMapInto(dst, info, meta, base, src, multipartFiles)
 }
 
 // decodeMapInto is Decode for the struct at base, which dst points to and info, with its
@@ -211,9 +212,9 @@ func (d *Decoder) decodeMapInto(dst any, info *structInfo, meta *structMeta, bas
 		if errs == nil && p.complete(meta, base) {
 			return nil
 		}
-		return d.decodeSource(dst, info, base, nil, &p, nil, errs)
+		return d.decodeSource(dst, info, base, nil, nil, &p, nil, errs)
 	}
-	return d.decodeSource(dst, info, base, src, nil, multipartFiles, nil)
+	return d.decodeSource(dst, info, base, src, nil, nil, multipartFiles, nil)
 }
 
 // DecodeValues decodes key/value pairs to a struct, as Decode decodes the map
@@ -257,11 +258,11 @@ func (d *Decoder) decodePairs(dst any, keys, values []string, files map[string][
 	}
 	err = d.decodePairsInto(dst, info, meta, base, keys, values, files)
 	if meta.checksPointees() {
-		grouped := groupValues(keys, values)
+		distinct, grouped := groupValues(keys, values)
 		for key, fhs := range files {
 			grouped[key] = valuesOfFileKey(fhs)
 		}
-		return d.missingInPointees(info, dst, grouped, err)
+		return d.missingInPointees(info, dst, distinct, grouped, err)
 	}
 	return err
 }
@@ -328,7 +329,7 @@ func (d *Decoder) decodeResolved(dst any, info *structInfo, meta *structMeta, ba
 		if meta.plain && p.complete(meta, base) {
 			return nil
 		}
-		return d.decodeSource(dst, info, base, nil, p, files, nil)
+		return d.decodeSource(dst, info, base, nil, nil, p, files, nil)
 	}
 	p.resolved, p.apart = d.cache.resolve(meta, p.keys, p.slots)
 	var errs MultiError
@@ -347,7 +348,7 @@ func (d *Decoder) decodeResolved(dst any, info *structInfo, meta *structMeta, ba
 			return nil
 		}
 	}
-	return d.decodeSource(dst, info, base, nil, p, files, errs)
+	return d.decodeSource(dst, info, base, nil, nil, p, files, errs)
 }
 
 // decodeGuarded is decodeDirectMap for src if that is not nil, and decodeDirect
@@ -686,8 +687,9 @@ func withFileKeys(files map[string][]*multipart.FileHeader, keys, values, keyBuf
 
 // decodeSource decodes the map Decode was given, or the pairs DecodeValues was
 // given if p is not nil, with the files, into the struct at base, which dst points
-// to and info describes. errs holds the errors of the pairs decoded already.
-func (d *Decoder) decodeSource(dst any, info *structInfo, base unsafe.Pointer, m map[string][]string, p *pairs, files map[string][]*multipart.FileHeader, errs MultiError) (err error) {
+// to and info describes. errs holds the errors of the pairs decoded already. The keys
+// of the map are added to order, if it is not nil, as they are decoded.
+func (d *Decoder) decodeSource(dst any, info *structInfo, base unsafe.Pointer, m map[string][]string, order *[]string, p *pairs, files map[string][]*multipart.FileHeader, errs MultiError) (err error) {
 	defer recoverError(&err)
 
 	c := decodeCall{dst: dst, base: base, info: info}
@@ -704,6 +706,7 @@ func (d *Decoder) decodeSource(dst any, info *structInfo, base unsafe.Pointer, m
 	}
 	switch {
 	case p == nil:
+		c.order = order
 		errs = d.decodeMap(&c, &grow, m, files)
 	case p.apart:
 		errs = d.decodeGrouped(&c, &grow, p, files)
@@ -754,6 +757,8 @@ type decodeCall struct {
 	dst  any            // the destination, a pointer to a struct
 	base unsafe.Pointer // the address of that
 	info *structInfo
+	// order, if not nil, takes the keys of the map in the order they are decoded in.
+	order *[]string
 	// provided holds the required groups the keys provided.
 	provided requiredSet
 	// named is tally.named. The other fields with a default option that keys
@@ -779,6 +784,9 @@ func (d *Decoder) decodeMap(c *decodeCall, grow *growTracker, m map[string][]str
 	info := c.info.structMeta
 	x := &info.directIndex
 	for key, values := range m {
+		if c.order != nil {
+			*c.order = append(*c.order, key)
+		}
 		slot := int32(-1)
 		if x.lens&lenBit(len(key)) != 0 { // as in resolve
 			slot = x.lookup(info.direct, key)

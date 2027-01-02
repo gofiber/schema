@@ -3,6 +3,7 @@ package schema
 import (
 	"errors"
 	"maps"
+	"math/rand"
 	"mime/multipart"
 	"reflect"
 	"runtime"
@@ -176,21 +177,69 @@ func TestRequiredBehindEmbeddedPointerToItself(t *testing.T) {
 	}
 }
 
+// With ZeroEmpty a key without a value takes back what an earlier spelling provided, behind a pointer as in a value.
 func TestRequiredBehindNamedPointerWithZeroEmpty(t *testing.T) {
 	t.Parallel()
-	type person struct {
-		Name string `schema:"name,required"`
+	type fields struct {
+		Text   string    `schema:"text,required"`
+		TextP  *string   `schema:"textp,required"`
+		Int    int       `schema:"int,required"`
+		IntP   *int      `schema:"intp,required"`
+		Texts  []string  `schema:"texts,required"`
+		Ints   []int     `schema:"ints,required"`
+		TextsP *[]string `schema:"textsp,required"`
 	}
-	type form struct {
-		Owner *person `schema:"owner"`
+	type byValue struct {
+		Owner fields `schema:"owner"`
 	}
+	type byPointer struct {
+		Owner *fields `schema:"owner"`
+	}
+	r := rand.New(rand.NewSource(1))
+	names := []string{"text", "textp", "int", "intp", "texts", "ints", "textsp"}
+	failed := 0
+	for range 4000 {
+		d := NewDecoder()
+		d.ZeroEmpty(r.Intn(4) > 0)
+		var keys, values []string
+		for _, name := range names {
+			for range 1 + r.Intn(3) {
+				spelling := []string{name, strings.ToUpper(name), strings.ToUpper(name[:1]) + name[1:]}[r.Intn(3)]
+				keys, values = append(keys, "owner."+spelling), append(values, []string{"", "1", "2"}[r.Intn(3)])
+			}
+		}
+		want, got := d.DecodeValues(&byValue{}, keys, values), d.DecodeValues(&byPointer{}, keys, values)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%q = %q: error %v, by value %v", keys, values, got, want)
+		}
+		if want != nil {
+			failed++
+		}
+	}
+	if failed == 0 || failed == 4000 {
+		t.Errorf("%d of 4000 failed", failed)
+	}
+
+	// The map yields its keys in any order, and the field shows which came last. An emptied pointer or list still
+	// counts as provided, in a value too.
 	d := NewDecoder()
 	d.ZeroEmpty(true)
-	for range 50 { // the map yields the keys in any order
-		var f form
-		err := d.Decode(&f, map[string][]string{"owner.name": {"Alice"}, "owner.NAME": {""}})
-		if (err == nil) != (f.Owner.Name != "") {
-			t.Fatalf("name %q with error %v", f.Owner.Name, err)
+	src := map[string][]string{}
+	for _, name := range names {
+		src["owner."+name], src["owner."+strings.ToUpper(name)] = []string{"1"}, []string{""}
+	}
+	for range 200 {
+		var f byPointer
+		want := MultiError{}
+		err := d.Decode(&f, src)
+		if f.Owner.Text == "" {
+			want["owner.text"] = EmptyFieldError{Key: "owner.text"}
+		}
+		if f.Owner.Int == 0 {
+			want["owner.int"] = EmptyFieldError{Key: "owner.int"}
+		}
+		if len(want) == 0 && err != nil || len(want) > 0 && !reflect.DeepEqual(err, error(want)) {
+			t.Fatalf("text %q and int %d with error %v", f.Owner.Text, f.Owner.Int, err)
 		}
 	}
 }
