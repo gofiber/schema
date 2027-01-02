@@ -175,7 +175,7 @@ func (d *Decoder) setEntries(at unsafe.Pointer, f *fieldInfo, p *pairs, i, start
 		}
 		v, err := d.fillEntry(e, f, key, values, grow)
 		if err == nil {
-			f.storeEntry(m, utils.UnsafeString(text.copy(key[start:])), v, e, r.entries)
+			err = d.storeEntry(m, f, key, utils.UnsafeString(text.copy(key[start:])), v, e, r.entries, &grow.used)
 		}
 		e.val.SetZero()
 		errs = appendError(errs, key, err)
@@ -238,8 +238,9 @@ func newMapEntryPool(t reflect.Type) *sync.Pool {
 // key is path from start on, allocating the map on first use. The value
 // is decoded as a field of the map's value type, so it converts, reports errors
 // and takes the last of several values the way such a field does. The key is
-// stored exactly as sent. What decoding the value allocates counts toward grow,
-// as it does for a field, but the map itself does not.
+// stored exactly as sent, unless its type has a converter or an UnmarshalText.
+// What decoding the value allocates counts toward grow, as it does for a field,
+// but the map itself does not.
 func (d *Decoder) decodeMapEntry(v reflect.Value, f *fieldInfo, path string, start int, values []string, grow *growTracker) error {
 	if d.skipsEntry(f, values) {
 		return nil
@@ -247,7 +248,7 @@ func (d *Decoder) decodeMapEntry(v reflect.Value, f *fieldInfo, path string, sta
 	e, _ := f.entries.Get().(*mapEntry)
 	val, err := d.fillEntry(e, f, path, values, grow)
 	if err == nil {
-		f.storeEntry(v, strings.Clone(path[start:]), val, e, 0)
+		err = d.storeEntry(v, f, path, strings.Clone(path[start:]), val, e, 0, &grow.used)
 	}
 	// The map holds copies; zero the pair so the pool keeps none of the request's data.
 	e.val.SetZero()
@@ -278,8 +279,13 @@ func (d *Decoder) fillEntry(e *mapEntry, f *fieldInfo, path string, values []str
 
 // storeEntry sets the entry key of m, the map that f holds, to the value at at. e is what
 // that was decoded into, or would have been. If the map is nil, it makes one for the given
-// number of entries.
-func (f *fieldInfo) storeEntry(m reflect.Value, key string, at unsafe.Pointer, e *mapEntry, entries int) {
+// number of entries. path is the whole key, which an error names.
+func (d *Decoder) storeEntry(m reflect.Value, f *fieldInfo, path, key string, at unsafe.Pointer, e *mapEntry, entries int, used *int) error {
+	if f.mapKey == nil {
+		e.key.SetString(key)
+	} else if err := d.decodeValue(e.key, path, f.mapKey, []string{key}, used); err != nil {
+		return err
+	}
 	val := e.val
 	if at != e.at {
 		val = f.mapValue[0].field.valueAt(at)
@@ -287,7 +293,7 @@ func (f *fieldInfo) storeEntry(m reflect.Value, key string, at unsafe.Pointer, e
 	if m.IsNil() {
 		m.Set(reflect.MakeMapWithSize(f.typ, entries))
 	}
-	e.key.SetString(key)
 	m.SetMapIndex(e.key, val)
 	e.key.SetZero()
+	return nil
 }

@@ -135,7 +135,7 @@ type Filter struct {
 }
 ```
 
-The field name matches case-insensitively, like any other field. Everything after it is the map key, kept exactly as sent, so `attributes.a.b` gives the key `a.b`.
+The field name matches case-insensitively, like any other field. Everything after it is the map key, kept exactly as sent, so `attributes.a.b` gives the key `a.b`. A key type of your own with a registered converter or an `encoding.TextUnmarshaler` implementation decodes that text instead, and a key it refuses is a `ConversionError` and adds no entry.
 
 Each value is decoded as a field of the map's value type would be, so a map of single values takes the last of several values. An empty value adds no entry if the value type is a plain built-in type (a string, bool or number) and `ZeroEmpty` is not set. With any other value type, such as a slice, a pointer or a type with a converter or `encoding.TextUnmarshaler`, it adds an entry, decoded as such a field would be.
 

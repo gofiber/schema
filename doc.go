@@ -138,7 +138,8 @@ form "<field>.<key>". So to fill a Person with arbitrary attributes, like:
 
 ...the source map could have the keys "Name", "Attributes.eyes" and
 "Attributes.hair". Everything after the field name is the map key, kept exactly
-as sent. Map values are decoded like fields of the value type. They can be
+as sent, unless the key's type is one of your own with a converter or a
+TextUnmarshaler, which then decodes it. Map values are decoded like fields of the value type. They can be
 scalars, types with a converter or a TextUnmarshaler, and pointers to or slices
 of those.
 
