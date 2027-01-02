@@ -154,6 +154,85 @@ func (d *Decoder) RegisterConverterE(value any, converterFunc ConverterE) {
 	d.cache.registerConverterE(value, converterFunc)
 }
 
+// KeyType returns the type of the value that key names in t, a struct type or a pointer to
+// one, by the rules that Decode finds the field by, those of ExactNames and MaxSize included.
+// For a key of a map field's entry that is the map's value type, and for one that ends in a
+// slice index the element type. The type is the declared one, so it can be a pointer, such as
+// *[]string. KeyType returns nil if key names nothing that Decode can fill, such
+// as an unexported field, or a struct or array that nothing converts a value to, or if t is no
+// struct.
+//
+// Like Decode, it remembers the path of a key with several parts, so a caller that limits
+// the keys it decodes has to limit those it asks for too.
+func (d *Decoder) KeyType(t reflect.Type, key string) reflect.Type {
+	if d.cache == nil || t == nil || indirectType(t).Kind() != reflect.Struct {
+		return nil
+	}
+	t = indirectType(t)
+	info := d.cache.getRoot(reflect.PointerTo(t))
+	parts, err := d.cache.parsePathInfo(key, info)
+	if err != nil || info.exact && d.cache.spelledOther(key, parts, info.structMeta) {
+		return nil
+	}
+	for i := range parts[:len(parts)-1] {
+		list := &parts[i]
+		if t = typeBelow(t, list.hops); t == nil || list.index > d.maxSize {
+			return nil
+		}
+		t = indirectType(t).Elem()
+		if parts[i+1].elem { // the key ends at the index
+			return d.typeFilled(&parts[i+1], t)
+		}
+	}
+	last := &parts[len(parts)-1]
+	t = typeBelow(t, last.hops)
+	if t != nil && last.field.mapValue != nil {
+		last, t = &last.field.mapValue[0], t.Elem()
+	}
+	if t == nil {
+		return nil
+	}
+	return d.typeFilled(last, t)
+}
+
+// typeFilled returns t, the type of what part ends at, or nil if decodeValue finds nothing that
+// converts a value to it.
+func (d *Decoder) typeFilled(part *pathPart, t reflect.Type) reflect.Type {
+	field, value := part.field, indirectType(t)
+	m := field.derefUnmarshaler
+	if part.elem {
+		m = field.elemUnmarshaler
+	}
+	if field.isMultipart || m.IsValid || d.cache.converter(value) != nil {
+		return t
+	}
+	if value.Kind() == reflect.Slice {
+		if value = indirectType(value.Elem()); d.cache.converter(value) != nil {
+			return t
+		}
+	}
+	if getBuiltinConverter(value.Kind()) == nil {
+		return nil
+	}
+	return t
+}
+
+// typeBelow returns the type of the field that hops lead to from the struct t, or nil if that
+// one cannot be set because it, or a field on the way that is not embedded, is unexported.
+func typeBelow(t reflect.Type, hops []pathHop) reflect.Type {
+	for n, hop := range hops {
+		for i, x := range hop.index {
+			field := indirectType(t).Field(x)
+			last := n == len(hops)-1 && i == len(hop.index)-1
+			if !field.IsExported() && (last || !field.Anonymous) {
+				return nil
+			}
+			t = field.Type
+		}
+	}
+	return t
+}
+
 // Decode decodes a map[string][]string to a struct.
 //
 // The first parameter must be a pointer to a struct.
