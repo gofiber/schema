@@ -157,7 +157,8 @@ func (d *Decoder) RegisterConverterE(value any, converterFunc ConverterE) {
 // KeyType returns the type of the value that key names in t, a struct type or a pointer to
 // one, by the rules that Decode finds the field by, those of ExactNames and MaxSize included.
 // For a key of a map field's entry that is the map's value type, and for one that ends in a
-// slice index the element type. It returns nil if key names nothing that Decode can fill, such
+// slice index the element type. The type is the declared one, so it can be a pointer, such as
+// *[]string. KeyType returns nil if key names nothing that Decode can fill, such
 // as an unexported field, or a struct or array that nothing converts a value to, or if t is no
 // struct.
 //

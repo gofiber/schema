@@ -181,7 +181,11 @@ A key in another spelling, such as `Token` for a field tagged `token`, is an unk
 `KeyType` returns the type of the field that a key names, found by the same rules as in a decode, or nil if it names none. A caller can use it to treat a value by where it goes, such as to split `1,2` only for a slice:
 
 ```go
-if t := decoder.KeyType(reflect.TypeFor[Filter](), "ids"); t != nil && t.Kind() == reflect.Slice {
+t := decoder.KeyType(reflect.TypeFor[Filter](), "ids")
+if t != nil && t.Kind() == reflect.Pointer { // such as *[]string
+    t = t.Elem()
+}
+if t != nil && t.Kind() == reflect.Slice {
     values = strings.Split(value, ",")
 }
 ```
