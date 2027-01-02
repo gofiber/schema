@@ -158,7 +158,8 @@ func (d *Decoder) RegisterConverterE(value any, converterFunc ConverterE) {
 // one, by the rules that Decode finds the field by, those of ExactNames and MaxSize included.
 // For a key of a map field's entry that is the map's value type, and for one that ends in a
 // slice index the element type. It returns nil if key names nothing that Decode can fill, such
-// as an unexported field or a struct as a whole, or if t is no struct.
+// as an unexported field, or a struct or array that nothing converts a value to, or if t is no
+// struct.
 //
 // Like Decode, it remembers the path of a key with several parts, so a caller that limits
 // the keys it decodes has to limit those it asks for too.
@@ -178,20 +179,39 @@ func (d *Decoder) KeyType(t reflect.Type, key string) reflect.Type {
 			return nil
 		}
 		t = indirectType(t).Elem()
-		switch {
-		case list.field.elem != nil: // decoded as a whole, so the key ends here
-			return t
-		case parts[i+1].elem:
-			return nil
+		if parts[i+1].elem { // the key ends at the index
+			return d.typeFilled(&parts[i+1], t)
 		}
 	}
 	last := &parts[len(parts)-1]
 	t = typeBelow(t, last.hops)
-	switch {
-	case t == nil || indirectType(t).Kind() == reflect.Struct && !last.field.whole:
+	if t != nil && last.field.mapValue != nil {
+		last, t = &last.field.mapValue[0], t.Elem()
+	}
+	if t == nil {
 		return nil
-	case last.field.mapValue != nil:
-		return t.Elem()
+	}
+	return d.typeFilled(last, t)
+}
+
+// typeFilled returns t, the type of what part ends at, or nil if decodeValue finds nothing that
+// converts a value to it.
+func (d *Decoder) typeFilled(part *pathPart, t reflect.Type) reflect.Type {
+	field, value := part.field, indirectType(t)
+	m := field.derefUnmarshaler
+	if part.elem {
+		m = field.elemUnmarshaler
+	}
+	if field.isMultipart || m.IsValid || d.cache.converter(value) != nil {
+		return t
+	}
+	if value.Kind() == reflect.Slice {
+		if value = indirectType(value.Elem()); d.cache.converter(value) != nil {
+			return t
+		}
+	}
+	if getBuiltinConverter(value.Kind()) == nil {
+		return nil
 	}
 	return t
 }

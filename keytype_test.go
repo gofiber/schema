@@ -103,7 +103,6 @@ func TestDecoderKeyType(t *testing.T) {
 // file, and that is the type of what it fills.
 func TestDecoderKeyTypeAgreesWithDecode(t *testing.T) {
 	t.Parallel()
-	values := []string{"1", "true", "false", "ab", "1,2", "1m", "192.0.2.1", "2026-10-09T10:00:00Z", "file"}
 	for _, test := range formTests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -112,34 +111,116 @@ func TestDecoderKeyTypeAgreesWithDecode(t *testing.T) {
 			for config := range 32 {
 				d := newForms(&metaStore{max: 100}, typ, config).d
 				d.IgnoreUnknownKeys(false)
-				decode := func(key, value string) (reflect.Value, error) {
-					files := map[string][]*multipart.FileHeader{}
-					if value == "file" {
-						files[key], value = []*multipart.FileHeader{{Filename: "f"}}, ""
-					}
-					dst := reflect.New(typ)
-					var errs MultiError
-					errors.As(d.Decode(dst.Interface(), map[string][]string{key: {value}}, files), &errs)
-					return dst.Elem(), errs[key]
-				}
 				keys, _ := formKeys{test.places, test.names}.random(r, 10)
-				for _, key := range keys {
-					var filled []reflect.Type
-					without, _ := decode(key, "") //nolint:errcheck // makes the structs on the way all the same
-					for _, value := range values {
-						if with, err := decode(key, value); err == nil {
-							filled = appendDiffering(filled, with, without)
-						}
+				checkKeyTypes(t, d, typ, keys)
+			}
+		})
+	}
+}
+
+type (
+	keyPair     struct{ A, B string }
+	keyTextPair [2]string
+	keyText     struct{ text string }
+)
+
+func (p *keyTextPair) UnmarshalText(text []byte) error { p[0] = string(text); return nil }
+func (k *keyText) UnmarshalText(text []byte) error     { k.text = string(text); return nil }
+
+// Any type can be a field, an element or an entry, and a converter can be for any of them.
+func TestDecoderKeyTypeAgreesWithDecodeForAnyType(t *testing.T) {
+	t.Parallel()
+	shapes := []func(reflect.Type) reflect.Type{
+		func(t reflect.Type) reflect.Type { return t },
+		reflect.PointerTo,
+		reflect.SliceOf,
+		func(t reflect.Type) reflect.Type { return reflect.ArrayOf(2, t) },
+		func(t reflect.Type) reflect.Type { return reflect.MapOf(reflect.TypeFor[string](), t) },
+	}
+	for _, base := range []reflect.Type{
+		reflect.TypeFor[string](), reflect.TypeFor[int](), reflect.TypeFor[uint8](), reflect.TypeFor[any](),
+		reflect.TypeFor[func()](), reflect.TypeFor[keyPair](), reflect.TypeFor[keyText](), reflect.TypeFor[keyTextPair](),
+		reflect.TypeFor[net.IP](), reflect.TypeFor[time.Time](), reflect.TypeFor[multipart.FileHeader](),
+	} {
+		t.Run(base.String(), func(t *testing.T) {
+			t.Parallel()
+			for i := range len(shapes) * len(shapes) * len(shapes) {
+				inner := shapes[i%5](base)
+				middle := shapes[i/5%5](inner)
+				typ := reflect.StructOf([]reflect.StructField{{Name: "F", Type: shapes[i/25](middle)}})
+				for _, converted := range []reflect.Type{nil, base, inner, middle} {
+					d := NewDecoder()
+					if converted != nil {
+						value := reflect.New(converted).Elem()
+						setAny(value)
+						d.RegisterConverter(value.Interface(), func(text string) reflect.Value {
+							if text == "" {
+								return reflect.Zero(converted)
+							}
+							return value
+						})
 					}
-					got := d.KeyType(typ, key)
-					switch {
-					case got != nil && filled == nil && throughHiddenPointer(d, typ, key): // only the caller can set that
-					case (got != nil) != (filled != nil) || got != nil && !slices.Contains(filled, got):
-						t.Errorf("config %d: KeyType(%q) = %v, but Decode fills %v", config, key, got, filled)
-					}
+					checkKeyTypes(t, d, typ, []string{"F", "F.0", "F.a", "F.0.A", "F.a.A", "F.0.0"})
 				}
 			}
 		})
+	}
+}
+
+// setAny sets v to a value other than zero, if its type is one of those of the test.
+func setAny(v reflect.Value) {
+	switch v.Kind() {
+	case reflect.Pointer:
+		v.Set(reflect.New(v.Type().Elem()))
+	case reflect.Slice:
+		v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+	case reflect.Map:
+		v.Set(reflect.MakeMap(v.Type()))
+		v.SetMapIndex(reflect.ValueOf("a"), reflect.Zero(v.Type().Elem()))
+	case reflect.Array:
+		setAny(v.Index(0))
+	case reflect.Struct:
+		if v.Type() == reflect.TypeFor[keyText]() {
+			v.Set(reflect.ValueOf(keyText{"a"}))
+		} else if v.Type() == reflect.TypeFor[time.Time]() {
+			v.Set(reflect.ValueOf(time.Unix(1, 0)))
+		} else {
+			setAny(v.Field(0))
+		}
+	case reflect.Func:
+		v.Set(reflect.ValueOf(func() {}))
+	default:
+		v.Set(reflect.ValueOf(map[bool]any{true: "a", false: 1}[v.Kind() == reflect.String || v.Kind() == reflect.Interface]).Convert(v.Type()))
+	}
+}
+
+// checkKeyTypes compares what KeyType returns for the keys with what Decode fills by them.
+func checkKeyTypes(t *testing.T, d *Decoder, typ reflect.Type, keys []string) {
+	t.Helper()
+	decode := func(key, value string) (reflect.Value, error) {
+		files := map[string][]*multipart.FileHeader{}
+		if value == "file" {
+			files[key], value = []*multipart.FileHeader{{Filename: "f"}}, ""
+		}
+		dst := reflect.New(typ)
+		var errs MultiError
+		errors.As(d.Decode(dst.Interface(), map[string][]string{key: {value}}, files), &errs)
+		return dst.Elem(), errs[key]
+	}
+	for _, key := range keys {
+		var filled []reflect.Type
+		without, _ := decode(key, "") //nolint:errcheck // makes the structs on the way all the same
+		for _, value := range []string{"1", "true", "false", "ab", "1,2", "1m", "192.0.2.1", "2026-10-09T10:00:00Z", "file"} {
+			if with, err := decode(key, value); err == nil {
+				filled = appendDiffering(filled, with, without)
+			}
+		}
+		got := d.KeyType(typ, key)
+		switch {
+		case got != nil && filled == nil && throughHiddenPointer(d, typ, key): // only the caller can set that
+		case (got != nil) != (filled != nil) || got != nil && !slices.Contains(filled, got):
+			t.Errorf("KeyType(%v, %q) = %v, but Decode fills %v", typ, key, got, filled)
+		}
 	}
 }
 
@@ -181,7 +262,11 @@ func appendDiffering(types []reflect.Type, a, b reflect.Value) []reflect.Type {
 		case !a.IsNil():
 			types = appendDiffering(types, a.Elem(), b.Elem())
 		}
-	case reflect.Slice:
+	case reflect.Func:
+		if a.IsNil() != b.IsNil() {
+			types = append(types, a.Type())
+		}
+	case reflect.Slice, reflect.Array:
 		if a.Len() != b.Len() {
 			types = append(types, a.Type(), a.Type().Elem())
 			break
@@ -191,7 +276,8 @@ func appendDiffering(types []reflect.Type, a, b reflect.Value) []reflect.Type {
 		}
 	case reflect.Map:
 		if a.Len() != b.Len() {
-			return append(types, a.Type().Elem())
+			types = append(types, a.Type().Elem())
+			break
 		}
 		for _, key := range a.MapKeys() {
 			types = appendDiffering(types, a.MapIndex(key), b.MapIndex(key))
