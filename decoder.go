@@ -155,9 +155,10 @@ func (d *Decoder) RegisterConverterE(value any, converterFunc ConverterE) {
 }
 
 // KeyType returns the type of the value that key names in t, a struct type or a pointer to
-// one, by the rules that Decode finds the field by, those of ExactNames included. For a key
-// of a map field's entry that is the map's value type, and for one that ends in a slice index
-// the element type. It returns nil if key names nothing Decode could fill, or t is no struct.
+// one, by the rules that Decode finds the field by, those of ExactNames and MaxSize included.
+// For a key of a map field's entry that is the map's value type, and for one that ends in a
+// slice index the element type. It returns nil if key names nothing that Decode can fill, such
+// as an unexported field or a struct as a whole, or if t is no struct.
 //
 // Like Decode, it remembers the path of a key with several parts, so a caller that limits
 // the keys it decodes has to limit those it asks for too.
@@ -165,19 +166,50 @@ func (d *Decoder) KeyType(t reflect.Type, key string) reflect.Type {
 	if d.cache == nil || t == nil || indirectType(t).Kind() != reflect.Struct {
 		return nil
 	}
-	info := d.cache.getRoot(reflect.PointerTo(indirectType(t)))
+	t = indirectType(t)
+	info := d.cache.getRoot(reflect.PointerTo(t))
 	parts, err := d.cache.parsePathInfo(key, info)
 	if err != nil || info.exact && d.cache.spelledOther(key, parts, info.structMeta) {
 		return nil
 	}
-	last := &parts[len(parts)-1]
-	switch {
-	case last.field.mapValue != nil:
-		return last.field.mapValue[0].field.typ
-	case last.elem:
-		return indirectType(last.field.typ).Elem()
+	for i := range parts[:len(parts)-1] {
+		list := &parts[i]
+		if t = typeBelow(t, list.hops); t == nil || list.index > d.maxSize {
+			return nil
+		}
+		t = indirectType(t).Elem()
+		switch {
+		case list.field.elem != nil: // decoded as a whole, so the key ends here
+			return t
+		case parts[i+1].elem:
+			return nil
+		}
 	}
-	return last.field.typ
+	last := &parts[len(parts)-1]
+	t = typeBelow(t, last.hops)
+	switch {
+	case t == nil || indirectType(t).Kind() == reflect.Struct && !last.field.whole:
+		return nil
+	case last.field.mapValue != nil:
+		return t.Elem()
+	}
+	return t
+}
+
+// typeBelow returns the type of the field that hops lead to from the struct t, or nil if that
+// one cannot be set because it, or a field on the way that is not embedded, is unexported.
+func typeBelow(t reflect.Type, hops []pathHop) reflect.Type {
+	for n, hop := range hops {
+		for i, x := range hop.index {
+			field := indirectType(t).Field(x)
+			last := n == len(hops)-1 && i == len(hop.index)-1
+			if !field.IsExported() && (last || !field.Anonymous) {
+				return nil
+			}
+			t = field.Type
+		}
+	}
+	return t
 }
 
 // Decode decodes a map[string][]string to a struct.
