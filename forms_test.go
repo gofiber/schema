@@ -282,6 +282,7 @@ type (
 		Customs map[string]formText   `schema:"customs"`
 		CodeTo  map[formKey]*formCode `schema:"codeto"`
 		CodesBy map[string][]formCode `schema:"codesby"`
+		Marks   map[formMark]int      `schema:"marks"`
 		Times   map[string]time.Time  `schema:"times"`
 		Name    string                `schema:"name"`
 		Rows    []mapsForm            `schema:"rows"`
@@ -305,6 +306,7 @@ type (
 	formCode   struct{ formText }
 	formAmount int64
 	formPair   []string
+	formMark   string // for the keys of a map
 	// deepForm leads to itself in each way that a key can go.
 	deepForm struct {
 		V  int            `schema:"v"`
@@ -594,6 +596,15 @@ func newForms(store *metaStore, typ reflect.Type, config int) *forms {
 			return reflect.ValueOf(10 * n), err
 		})
 		d.RegisterConverter(formPair(nil), func(value string) reflect.Value { return reflect.ValueOf(strings.SplitN(value, ",", 2)) })
+		d.RegisterConverter(formMark(""), func(value string) reflect.Value {
+			switch {
+			case value == "move":
+				move(f.current.Elem())
+			case len(value) > 4:
+				return reflect.Value{}
+			}
+			return reflect.ValueOf("mark " + value)
+		})
 		d.IgnoreUnknownKeys(config&1 != 0)
 		d.ZeroEmpty(config&2 != 0)
 		d.ExactNames(config&4 != 0)
@@ -678,7 +689,7 @@ func (f *forms) decode(t *testing.T, left int, keys, values []string, files map[
 	how, got, same := "DecodeValues", f.pairs, reflect.DeepEqual(err, wantErr)
 	clear(buffer)                      // which the errors share
 	_, several := wantErr.(MultiError) //nolint:errorlint // it is not wrapped
-	f.ordered = f.ordered || left < maxAllocBytes || wantErr != nil && !several || slices.Contains(values, "move") || orderCounts(keys)
+	f.ordered = f.ordered || left < maxAllocBytes || wantErr != nil && !several || slices.Contains(values, "move") || strings.Contains(strings.Join(keys, "&"), ".move") || orderCounts(keys)
 	if !f.ordered && same && reflect.DeepEqual(got.Interface(), f.want.Interface()) {
 		how, got, f.current = "Decode", f.mapped, f.mapped
 		err = f.d.Decode(got.Interface(), pairsMap(keys, values), files)
@@ -753,11 +764,11 @@ var formTests = []struct {
 	{
 		"maps", mapsForm{}, 300, false,
 		". . . far. rows.0. rows.1. rows.1.far. more.0. more.1.",
-		"b.* u8.* int.* bits.* runes.* single.* filters.* captions.* captions2.* elevenths.* with_two_words_and_more.* ptrs.* lists.* boxed.* customs.* codeto.* codesby.* times.* b. filters. captions.a.b name nosuch.*",
+		"b.* u8.* int.* bits.* runes.* single.* filters.* captions.* captions2.* elevenths.* with_two_words_and_more.* ptrs.* lists.* boxed.* customs.* codeto.* codesby.* marks.* times.* b. filters. captions.a.b name nosuch.*",
 	},
 	{
 		"maps, little room", mapsForm{}, 200, true,
-		". far. far.far.", "b.* filters.* captions.* ptrs.* lists.* boxed.* customs.* codeto.* codesby.*",
+		". far. far.far.", "b.* filters.* captions.* ptrs.* lists.* boxed.* customs.* codeto.* codesby.* marks.*",
 	},
 }
 
@@ -885,6 +896,8 @@ func TestOddFormsDecodeAsKeyByKey(t *testing.T) {
 		{checkedForm{}, "links.0.attrs.a&links.0.attrs.b=x&links.0.id=1&rows.0.marks.a&rows.0.marks.b=x"},
 		// A converter moves the struct whose maps it gives entries.
 		{mapsForm{}, "far.codeto.a=move&far.codeto.b=1&far.codeto.c=1&far.codeto.d=1&far.codesby.a=move&far.codesby.b=1&far.codesby.c=1&far.codesby.d=1"},
+		{mapsForm{}, "far.marks.a=1&far.marks.move=1&far.marks.b=1&far.marks.c=1&far.marks.d=1&far.marks.e=1"},
+		{mapsForm{}, "rows.0.marks.move=1&rows.0.marks.b=1&rows.0.marks.c=1&rows.0.marks.d=1"},
 		// A converter moves the row that the keys before and after its own are for.
 		{listForm{}, "items.1.code=move&items.1.name=x&items.2.name=y&items.2.code=move&items.2.qty=5&items.0.lines.1.code=move&items.0.lines.1.name=z"},
 		{chainForm{}, "items.1.code=move&items.1.name=x&items.2.name=y&items.2.code=move&items.2.qty=5&items.0.items.1.code=move&items.0.items.1.name=z"},

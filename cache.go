@@ -604,7 +604,9 @@ func (c *cache) spelledOther(key string, parts []pathPart, info *structMeta) boo
 
 // spelledExactly reports whether p, a path parsePathInfo resolves, names each
 // field as ExactNames wants. That is by its tag as written, never by the name
-// of an embedded struct, and with each index in plain digits.
+// of an embedded struct, and with each index in plain digits. If the decoder was
+// reconfigured since p was parsed, the names in p can lead elsewhere now. Then
+// spelledExactly reports false for a path that no longer leads to a field.
 func (c *cache) spelledExactly(p string, info *structMeta) bool {
 	for keyStart := 0; ; {
 		keyEnd, segment, _ := nextPathSegment(p, keyStart) //nolint:errcheck // p parsed already
@@ -617,14 +619,18 @@ func (c *cache) spelledExactly(p string, info *structMeta) bool {
 		}
 		t := indirectType(f.typ)
 		if f.takesIndex() {
-			keyEnd, segment, _ = nextPathSegment(p, keyEnd+1) //nolint:errcheck // p parsed already
-			if c := segment[0]; c == '+' || c == '-' || (c == '0' && len(segment) > 1) {
+			var err error
+			keyEnd, segment, err = nextPathSegment(p, keyEnd+1)
+			if err != nil || segment[0] == '+' || segment[0] == '-' || segment[0] == '0' && len(segment) > 1 {
 				return false
 			}
 			t = indirectType(t.Elem())
 		}
 		if keyEnd == len(p) {
 			return true
+		}
+		if t.Kind() != reflect.Struct {
+			return false
 		}
 		keyStart, info = keyEnd+1, c.get(t).structMeta
 	}
@@ -1566,7 +1572,7 @@ func (c *cache) createMapField(field reflect.StructField, alias, canonicalAlias 
 	if field.IsExported() && f.defaultValue == "" {
 		f.ptr = reflect.Zero(reflect.PointerTo(t)).Interface()
 		f.stringMap = value.fastKind == reflect.String && t.Key() == reflect.TypeFor[string]() && t.Elem() == reflect.TypeFor[string]()
-		f.entriesAlike = value.fastKind|value.pointee|value.elems != reflect.Invalid
+		f.entriesAlike = f.mapKey == nil && value.fastKind|value.pointee|value.elems != reflect.Invalid
 	}
 	f.resolveDefault()
 	return f
@@ -1984,8 +1990,8 @@ type fieldInfo struct {
 	// stringMap is set for an exported map field without a default option whose values are
 	// plain strings.
 	stringMap bool
-	// entriesAlike is set for a map field whose values are decoded without running the
-	// code of a converter or of an UnmarshalText, which could do anything.
+	// entriesAlike is set for a map field whose keys and values are decoded without running
+	// the code of a converter or of an UnmarshalText, which could do anything.
 	entriesAlike bool
 }
 

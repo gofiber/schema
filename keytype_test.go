@@ -91,8 +91,10 @@ func TestDecoderKeyType(t *testing.T) {
 			t.Errorf("KeyType of %v = %v, want nil", typ, got)
 		}
 	}
-	if got := new(Decoder).KeyType(reflect.TypeFor[form](), "ids"); got != nil {
-		t.Errorf("KeyType of a Decoder without a cache = %v, want nil", got)
+	for _, d := range []*Decoder{nil, {}} {
+		if got := d.KeyType(reflect.TypeFor[form](), "ids"); got != nil {
+			t.Errorf("KeyType of a Decoder that NewDecoder did not make = %v, want nil", got)
+		}
 	}
 	if allocs := testing.AllocsPerRun(100, func() { d.KeyType(reflect.TypeFor[form](), "ids") }); allocs != 0 {
 		t.Errorf("KeyType allocates %v times", allocs)
