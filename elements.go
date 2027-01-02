@@ -347,15 +347,21 @@ func appendElementID(id []byte, hops []pathHop, index int) []byte {
 		return append(id, byte(hops[0].index[0]+1), 0, byte(index)) // a field of the struct, a small index
 	}
 	for _, h := range hops {
-		for _, x := range h.index {
-			if x < 0x7f {
-				id = append(id, byte(x+1))
-			} else {
-				id = binary.AppendUvarint(id, uint64(x)+1) // holds no zero byte
-			}
-		}
+		id = appendFieldID(id, h.index)
 	}
 	return appendIndex(append(id, 0), index)
+}
+
+// appendFieldID appends the field index chain of a hop to an identity.
+func appendFieldID(id []byte, chain []int) []byte {
+	for _, x := range chain {
+		if x < 0x7f {
+			id = append(id, byte(x+1))
+		} else {
+			id = binary.AppendUvarint(id, uint64(x)+1) // holds no zero byte
+		}
+	}
+	return id
 }
 
 // appendIndex appends index to an identity that ends in a zero byte.

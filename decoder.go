@@ -186,10 +186,21 @@ func (d *Decoder) Decode(dst any, src map[string][]string, files ...map[string][
 	if info == nil {
 		return err
 	}
+	err = d.decodeMapInto(dst, info, meta, base, src, multipartFiles)
+	if meta.checksPointees() {
+		return d.missingInPointees(info, dst, slices.Collect(maps.Keys(src)), src, err)
+	}
+	return err
+}
+
+// decodeMapInto is Decode for the struct at base, which dst points to and info, with its
+// meta, describes. The keys of the files are in src.
+func (d *Decoder) decodeMapInto(dst any, info *structInfo, meta *structMeta, base unsafe.Pointer, src map[string][]string, multipartFiles map[string][]*multipart.FileHeader) error {
 	if meta.allSettable && len(multipartFiles) == 0 {
 		var p pairs // none, but for what the keys of src came to
 		var errs MultiError
 		if meta.custom {
+			var err error
 			errs, _, err = d.decodeGuarded(meta, base, &p, src)
 			if err != nil {
 				return err
@@ -244,6 +255,20 @@ func (d *Decoder) decodePairs(dst any, keys, values []string, files map[string][
 	if info == nil {
 		return err
 	}
+	err = d.decodePairsInto(dst, info, meta, base, keys, values, files)
+	if meta.checksPointees() {
+		distinct, grouped := groupValues(keys, values)
+		for key, fhs := range files {
+			grouped[key] = valuesOfFileKey(fhs)
+		}
+		return d.missingInPointees(info, dst, distinct, grouped, err)
+	}
+	return err
+}
+
+// decodePairsInto is decodePairs for the struct at base, which dst points to and info, with
+// its meta, describes.
+func (d *Decoder) decodePairsInto(dst any, info *structInfo, meta *structMeta, base unsafe.Pointer, keys, values []string, files map[string][]*multipart.FileHeader) error {
 	// Set up field by field where it lies. Go puts a literal for a variable
 	// whose address is taken together elsewhere and copies it over, and the copy
 	// reads back in wide loads the words just stored in narrow ones, which
