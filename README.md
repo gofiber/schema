@@ -77,6 +77,8 @@ A `required` field that the decoder cannot set, such as an unexported one, is re
 
 In a slice of structs, a `required` field applies to every element that a key names. Given `Phones []Phone`, where `Phone` has a required `number`, sending only `phones.1.label=home` fails because `phones.1.number` is missing. `phones.0` is not checked, since no key names it.
 
+A `required` field of a struct behind a pointer field is not checked, neither when the pointer stays nil nor when a key sets it. Given `Shipping *Address`, where `Address` has a required `street`, sending only `shipping.city=x` leaves `Shipping.Street` empty without an error, and so does `shipping.street=`. A struct held by value is checked, and so is an embedded one, also if it is embedded as a pointer. Below such a pointer field, only slice elements are checked. Hold the struct by value if the section is mandatory, or else check it after the decode when the pointer is not nil.
+
 A required slice can lead back to its element's own struct, such as `Kids []Tree` in `Tree`. Requiring it of every element would never end, so it is required only of the destination.
 
 The supported field types in the struct are:
