@@ -10854,3 +10854,77 @@ func TestDecodeKeyNamesNoField(t *testing.T) {
 		})
 	}
 }
+
+// readScope only accepts the text "read", in any case.
+type readScope string
+
+func (s *readScope) UnmarshalText(text []byte) error {
+	if *s = readScope(strings.ToLower(string(text))); *s != "read" {
+		return fmt.Errorf("no scope %q", text)
+	}
+	return nil
+}
+
+func TestDecodeMapFieldKeyTypeDecodesTheKey(t *testing.T) {
+	t.Parallel()
+	type color string
+	type scopes struct {
+		Flags  map[readScope]bool    `schema:"flags"`
+		Names  map[readScope]string  `schema:"names"`
+		Lists  map[readScope][]int64 `schema:"lists"`
+		Colors map[color]string      `schema:"colors"`
+		Plain  map[string]string     `schema:"plain"`
+	}
+	d := NewDecoder()
+	d.RegisterConverter(color(""), func(s string) reflect.Value {
+		if s != "red" {
+			return reflect.Value{}
+		}
+		return reflect.ValueOf(color("RED"))
+	})
+	decoders := map[string]func(dst any, keys, values []string) error{
+		"Decode": func(dst any, keys, values []string) error {
+			src := map[string][]string{}
+			for i, key := range keys {
+				src[key] = append(src[key], values[i])
+			}
+			return d.Decode(dst, src)
+		},
+		"DecodeValues": func(dst any, keys, values []string) error { return d.DecodeValues(dst, keys, values) },
+	}
+	for name, decode := range decoders {
+		var s scopes
+		err := decode(&s,
+			[]string{"flags.READ", "names.read", "lists.Read", "lists.Read", "colors.red", "plain.Any"},
+			[]string{"true", "n", "1", "2", "c", "p"})
+		want := scopes{
+			Flags: map[readScope]bool{"read": true}, Names: map[readScope]string{"read": "n"},
+			Lists: map[readScope][]int64{"read": {1, 2}}, Colors: map[color]string{"RED": "c"}, Plain: map[string]string{"Any": "p"},
+		}
+		if err != nil || !reflect.DeepEqual(s, want) {
+			t.Errorf("%s: got %+v, %v; want %+v", name, s, err, want)
+		}
+
+		// More than manyEntries of one map take a path of their own.
+		for _, field := range []string{"flags", "names", "colors"} {
+			for _, count := range []int{1, 2, 8} {
+				var s scopes
+				keys, values := make([]string, count), make([]string, count)
+				for i := range keys {
+					keys[i], values[i] = field+".admin"+strconv.Itoa(i), "1"
+				}
+				var multi MultiError
+				if err := decode(&s, keys, values); !errors.As(err, &multi) || len(multi) != count {
+					t.Errorf("%s: %d keys of %s: err = %v, want one for each", name, count, field, err)
+				}
+				var conversion ConversionError
+				if !errors.As(multi[keys[0]], &conversion) || conversion.Key != keys[0] {
+					t.Errorf("%s: %s: err = %#v, want a ConversionError", name, keys[0], multi[keys[0]])
+				}
+				if len(s.Flags)+len(s.Names)+len(s.Colors) != 0 {
+					t.Errorf("%s: %d refused keys of %s set entries: %+v", name, count, field, s)
+				}
+			}
+		}
+	}
+}

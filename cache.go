@@ -1557,6 +1557,12 @@ func (c *cache) createMapField(field reflect.StructField, alias, canonicalAlias 
 		mapValue:       []pathPart{startPlace.part(value)},
 		entries:        newMapEntryPool(t),
 	}
+	if t.Key() != reflect.TypeFor[string]() { // a converter for string itself is for values only
+		if key := c.createField(reflect.StructField{Name: field.Name, Type: t.Key()}, "", tag); key.fastKind == reflect.Invalid {
+			part := startPlace.part(key)
+			f.mapKey = &part
+		}
+	}
 	if field.IsExported() && f.defaultValue == "" {
 		f.ptr = reflect.Zero(reflect.PointerTo(t)).Interface()
 		f.stringMap = value.fastKind == reflect.String && t.Key() == reflect.TypeFor[string]() && t.Elem() == reflect.TypeFor[string]()
@@ -1966,6 +1972,9 @@ type fieldInfo struct {
 	// part that decode fills a map value with, and describes the map's value
 	// type as a field of its own. It is nil for every other field.
 	mapValue []pathPart
+	// mapKey describes the map's key type in the same way if a converter or an
+	// UnmarshalText of its own decodes it, and is nil otherwise.
+	mapKey *pathPart
 	// mapRoot is the path of an entry named by the bare alias, the same for every key.
 	mapRoot []pathPart
 	// far is what goFar gives a part that leads from the struct to this field, if
