@@ -1566,7 +1566,7 @@ func (c *cache) createMapField(field reflect.StructField, alias, canonicalAlias 
 	if field.IsExported() && f.defaultValue == "" {
 		f.ptr = reflect.Zero(reflect.PointerTo(t)).Interface()
 		f.stringMap = value.fastKind == reflect.String && t.Key() == reflect.TypeFor[string]() && t.Elem() == reflect.TypeFor[string]()
-		f.entriesAlike = value.fastKind|value.pointee|value.elems != reflect.Invalid
+		f.entriesAlike = f.mapKey == nil && value.fastKind|value.pointee|value.elems != reflect.Invalid
 	}
 	f.resolveDefault()
 	return f
@@ -1984,8 +1984,8 @@ type fieldInfo struct {
 	// stringMap is set for an exported map field without a default option whose values are
 	// plain strings.
 	stringMap bool
-	// entriesAlike is set for a map field whose values are decoded without running the
-	// code of a converter or of an UnmarshalText, which could do anything.
+	// entriesAlike is set for a map field whose keys and values are decoded without running
+	// the code of a converter or of an UnmarshalText, which could do anything.
 	entriesAlike bool
 }
 
