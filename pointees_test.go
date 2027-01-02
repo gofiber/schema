@@ -275,8 +275,11 @@ func TestRequiredBehindNamedPointerIsBounded(t *testing.T) {
 	type node struct {
 		Name  string `schema:"n"`
 		Need  string `schema:"r,required"`
-		Left  *node  `schema:"l"`
-		Right *node  `schema:"x"`
+		Needs struct {
+			A, B, C, D string `schema:",required"`
+		} `schema:"s"`
+		Left  *node `schema:"l"`
+		Right *node `schema:"x"`
 	}
 	for _, count := range []int{300, 2000} {
 		keys, values := make([]string, count), make([]string, count)
